@@ -14,8 +14,8 @@ It reads the game out loud through your screen reader (NVDA, JAWS, Narrator, ZDS
 - Objects named from the game's own words for them: signs and what they say, statues, gravestones, books and more.
 - Auto walk: pick anything in the list and the mod walks you there, round walls and furniture and people, up stairs, up and down ladders and across big fields, with a beep that gets faster as you get close. It stands you where a sign can be read, in front of a chest, and heads off monsters that run away. If a monster stops you, the walk carries on after the battle.
 - Sailing: at sea the list has the world's towns and other places; pick one and the mod sails you round the land to the coast where you can go ashore by it, and says when a place cannot be reached by ship. Once ashore, the Vehicles list has your ship wherever it is docked, even after Zoom or a chimaera wing has moved it, and walks you to its side.
-- 3D beacon: if you'd rather walk yourself, follow a knock placed all round you on headphones (OpenAL Soft with HRTF). It leads you round obstacles, turn by turn. There are spoken step-by-step routes too.
-- Story guide: where to go next in the story, worked out from the game's own story progress, and what opens each locked door where you are. Dungeons with a walkthrough (Brigadoom, Tywll Cave, the Tower of Trades, the Heights of Loneliness and the Bad Cave so far) are read step by step for the part you are in.
+- 3D beacon: if you'd rather walk yourself, follow a knock placed all round you on headphones (Steam Audio), muffled when a wall is in the way. It leads you round obstacles, turn by turn. There are spoken step-by-step routes too.
+- Story guide: where to go next in the story, worked out from the game's own story progress, and what opens each locked door where you are. Dungeons with a walkthrough (Brigadoom, Tywll Cave, the Tower of Trades, the Heights of Loneliness, the Bad Cave, the Plumbed Depths, the Old School, Gerzuun, the Bowhole, the Magmaroo, the Gortress, the Realm of the Almighty, Gittingham Palace, the Oubliette and the Realm of the Mighty so far) are read step by step for the part you are in.
 - The game window's menu bar from the keyboard: Alt, or Alt and a menu's letter, opens it so your screen reader reads it (not in fullscreen).
 - Mod settings (at the end of the game's Misc. menu): the volume of each of the mod's sounds, a beacon test and the alerts.
 - Updates itself: it checks for a new version each time the game starts.
@@ -66,7 +66,8 @@ Press C in the game while the problem is on screen: that saves a snapshot to dq9
 ## Credits and licences
 
 - [Prism](https://github.com/ethindp/prism) for screen reader and Windows voice support (MPL 2.0)
-- [OpenAL Soft](https://openal-soft.org/) for the 3D sound (LGPL)
+- [Steam Audio](https://valvesoftware.github.io/steam-audio/) for the 3D sound (phonon.dll, Apache 2.0)
+- [OpenAL Soft](https://openal-soft.org/) for the sound output (LGPL)
 - NVDA Controller Client for speech through NVDA
 - [Lua 5.4](https://www.lua.org/) (MIT licence, Lua.org, PUC-Rio)
 - The mod's part of the game's code changes DQIX Enhanced, so it is under the same licence, the GNU GPL version 3.

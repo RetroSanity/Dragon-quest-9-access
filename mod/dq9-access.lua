@@ -48,7 +48,7 @@
 -- Anything read from memory is checked before it is spoken; a check that fails stays silent.
 
 ------------------------------------------------------------------------------ settings ------
-MOD_VERSION = "0.57"
+MOD_VERSION = "0.58"
 MENU_DEBUG = false   -- true: log the menu buffer and look for the yes/no box in snapshots
 WALK_DEBUG = false   -- true: log auto walk's route and position (in the speech log)
 -- (what the mod last pressed for you, for that log)
@@ -64,6 +64,7 @@ KEYS = {
 SAY_POSITION_IN_MENUS = true   -- add "2 of 6" after a menu option
 ALERTS_ON = true               -- wall bumps
 NEARBY_ALERTS = false          -- people and monsters coming close (true: say them)
+SCENE_DESC_ON = false          -- (scene description: taken out on request; the movies are still described)
 DIR = ACCESS_DIR or (DQIX_PC and "access/" or "")   -- the mod's folder (the PC game says where it is)
 -- the mod's sounds (Mod settings, at the end of the Misc. menu; kept in dq9-access-settings.txt)
 WALK_BEEP_ON = true
@@ -189,10 +190,26 @@ local last_said, frame = "", 0
 SPEECH_LOG = DIR .. "dq9-access-speech.txt"
 local speech_log_on = false   -- turned on when a file called dq9-access-debug.txt is in this folder
 do local f = io.open(DIR .. "dq9-access-debug.txt", "r") if f then speech_log_on = true f:close() end end
+-- (kept open, not opened and closed for every line, and started afresh once it gets big: the
+-- old one had grown to 7 MB, and a virus checker can look the whole file through each time it
+-- is closed)
+do
+	if speech_log_on then
+		local f = io.open(SPEECH_LOG, "r")
+		local size = f and f:seek("end") or 0
+		if f then f:close() end
+		if size > 1500000 then
+			os.remove(SPEECH_LOG .. ".old")
+			os.rename(SPEECH_LOG, SPEECH_LOG .. ".old")
+		end
+	end
+end
+SPEECH_LOG_FILE = nil
 local function log_line(text)
 	if not speech_log_on then return end
-	local f = io.open(SPEECH_LOG, "a")
-	if f then f:write(os.date("%H:%M:%S "), text, "\n") f:close() end
+	if not SPEECH_LOG_FILE then SPEECH_LOG_FILE = io.open(SPEECH_LOG, "a") end
+	local f = SPEECH_LOG_FILE
+	if f then f:write(os.date("%H:%M:%S "), text, "\n") f:flush() end
 end
 -- DLG_SPOKEN_FRAME: when a message was last read; USER_INPUT_FRAME: when you last pressed a
 -- button or key. Something that comes up on its own after a message (the options, a yes or no,
@@ -295,7 +312,12 @@ local last_menu_frame = -1000
 local last_menu_spoken = -1000
 -- A battle is running while the game holds a battle object in the second actor slot.
 -- 1 = walking about, 3 = a battle waiting for your command, 4 = a battle turn playing out
-local function battle_phase() return mainmemory.read_u8(0x02109DA6 - 0x02000000) end
+-- (the phase byte can stay at 3 after a story battle, as after Barbarus's attack on the way to
+-- Wormwood Creek; the word at 0x0210876C says the field's code is loaded, so no battle then)
+local function battle_phase()
+	if mainmemory.read_u32_le(0x0210876C - 0x02000000) == 0x00ECC080 then return 0 end
+	return mainmemory.read_u8(0x02109DA6 - 0x02000000)
+end
 local function in_battle() local p = battle_phase() return p >= 2 and p <= 8 end
 
 -- Monster letters in a battle's target lists. The game's list shows each group as a name and a
@@ -534,6 +556,7 @@ local function read_dialogue()
 	-- (battle messages, cut scenes) waits its turn behind whatever is being said.
 	local pressed_recently = frame - last_button_frame < 45
 	if new_message and experience_fix then text = experience_fix(text) end
+	if new_message and heal_note then text = heal_note(text) end
 	-- an information window (experience, attributes going up) that just came up is not cut off
 	if new_message and (not pressed_recently or frame - last_info_frame < 90) then queue(text) else say(text, true) end
 	DLG_SPOKEN_FRAME = frame
@@ -638,6 +661,47 @@ end
 -- they are kept by name.
 SPELL_TABLE_FIELD = 0x02304E38
 spell_cost = {}
+-- What a spell or ability does: its number is +4 in its record (the low 10 bits), and the game
+-- keeps a table of (number, pointer to its description) pairs, starting with 0 and "DUMMY",
+-- in its help text, near 0x0211E394.
+spell_id = {}
+function spell_desc_table()
+	if SPELL_DESC_T and u32(SPELL_DESC_T) == 0 and cstring(u32(SPELL_DESC_T + 4), 6) == "DUMMY" then return SPELL_DESC_T end
+	SPELL_DESC_T, SPELL_DESC_MAP = nil, nil
+	local from, len = 0x02100000, 0x40000
+	local s = mem_str(from, len)
+	local i = s:find("\0DUMMY\0", 1, true)
+	while i do
+		local p = from + i
+		local pat = string.char(0, 0, 0, 0, p & 0xFF, (p >> 8) & 0xFF, (p >> 16) & 0xFF, (p >> 24) & 0xFF)
+		local j = s:find(pat, 1, true)
+		if j then SPELL_DESC_T = from + j - 1 return SPELL_DESC_T end
+		i = s:find("\0DUMMY\0", i + 1, true)
+	end
+	return nil
+end
+function spell_desc_of(name)
+	if not name or name == "" then return nil end
+	local id = spell_id[name:lower()]
+	if not id then return nil end
+	local t = spell_desc_table()
+	if not t then return nil end
+	if not SPELL_DESC_MAP then
+		SPELL_DESC_MAP = {}
+		local a = t
+		for _ = 1, 600 do
+			local k, p = u32(a), u32(a + 4)
+			if k > 0x3FF or not inram(p, 2) then break end
+			SPELL_DESC_MAP[k] = p
+			a = a + 8
+		end
+	end
+	local p = SPELL_DESC_MAP[id]
+	if not p then return nil end
+	local d = clean(cstring(p, 200))
+	if d == "" or d == "DUMMY" then return nil end
+	return d
+end
 costscan = { co = nil, battle = false, addr = nil, first = nil }
 function learn_cost_table(a)
 	local function rec_ok(r)
@@ -655,6 +719,7 @@ function learn_cost_table(a)
 			local c = u8(a + 8)
 			if not first then first = a end
 			if name ~= "" and (spell_cost[name] == nil or (spell_cost[name] == 0 and c > 0)) then spell_cost[name] = c end
+			if name ~= "" and not spell_id[name] then spell_id[name] = u16(a + 4) & 0x3FF end
 			if c > 0 then n = n + 1 end
 		end
 		a, guard = a + 0x3C, guard + 1
@@ -735,15 +800,14 @@ function battle_member_hp(name)
 	if not name or name == "" or not in_battle() or not BATTLE_FIGHTER0 then return nil end
 	local want = name:lower()
 	if not party_records_g then return nil end
-	for _, r in ipairs(party_records_g()) do
+	local members = party_records_g()
+	for i, r in ipairs(members) do
 		if r.name:lower() == want then
-			for k = 0, 3 do
-				local b = BATTLE_FIGHTER0 + k * 0x448
-				if u32(b - 8) - u32(b - 4) == 0x18 and u16(b) == r.maxhp and u16(b + 2) == r.maxmp then
-					local hp = u16(b + 4)
-					if hp == 0 then return "dead" end
-					return "HP " .. hp .. " of " .. r.maxhp
-				end
+			local b = battle_fighter_of(members, i)
+			if b then
+				local hp = u16(b + 4)
+				if hp == 0 then return "dead" end
+				return "HP " .. hp .. " of " .. r.maxhp
 			end
 			if r.hp == 0 then return "dead" end
 			return "HP " .. r.hp .. " of " .. r.maxhp
@@ -1188,6 +1252,9 @@ local function read_menu()
 		local c, h = MP_REQ.cost, MP_REQ.have
 		local mp = c == 0 and "no MP needed" or (c .. " MP, you have " .. h .. (h < c and ", not enough" or ""))
 		text = text:gsub("^(.-), %d+ MP", "%1", 1):gsub("^([^,]+)", function(n) return n .. ", " .. mp end, 1)
+		-- and what it does (the game shows no description for a spell out in the world)
+		local okd, d = pcall(spell_desc_of, it.text and clean(it.text):gsub(",.*$", ""))
+		if okd and d then SPELL_DESC_SAY = d end
 	end
 	-- party tricks: say the screen's name on arriving, and which row a trick is being picked for
 	if tkind ~= TRICK_KIND then
@@ -1238,6 +1305,7 @@ local function read_menu()
 	end
 	last_menu_spoken_prev = last_menu_spoken
 	last_menu_spoken = frame
+	local prev_item = last_menu_item
 	last_menu_item = it.text
 	local prev_count = last_menu_count
 	last_menu_count = count
@@ -1249,11 +1317,20 @@ local function read_menu()
 		RECENT_DSC = RECENT_DSC or {}
 		RECENT_DSC[clean_text_g(dsc)] = frame
 	end
+	if SPELL_DESC_SAY then
+		if not dsc then dsc = SPELL_DESC_SAY end
+		SPELL_DESC_SAY = nil
+	end
 	if same_menu then
 		say(text, true)
 		if dsc then queue(dsc) end
 	else
-		if title then text = title .. (title:find("[%.%?!:]$") and " " or ". ") .. text end
+		-- (the title, unless it is the item just picked, or was said a moment ago: "Spells &
+		-- Abilities. retro" each time left or right went to the next person)
+		if title and title ~= prev_item and not (title == LAST_TITLE_SAID and frame - (last_menu_spoken_prev or -1000) < 1800) then
+			text = title .. (title:find("[%.%?!:]$") and " " or ". ") .. text
+		end
+		if title then LAST_TITLE_SAID, LAST_TITLE_F = title, frame end
 		-- left and right turn the page of a long list (titles, countries)
 		-- (not in battle: left and right there move between monsters)
 		if not title and not in_battle() and frame - last_button_frame < 40 and (last_button_name == "right" or last_button_name == "left")
@@ -1660,9 +1737,9 @@ MAPIDS = {
 	[119]={"C01M19","Interior Lv 2 - Princess"}, [120]={"C01M20","Interior Lv 3"},
 	[121]={"C01M21","Interior Lv 3 - Treasure Room"}, [123]={"C01M23","Well"},
 	[124]={"C01M24","Underground Passage"}, [125]={"C01M25","Sealed Room"}, [198]={"C01M98","Exterior"},
-	[200]={"C02","Gleeba"}, [201]={"C02M01"}, [202]={"C02M02","Palace Lv 1-1"},
-	[203]={"C02M03","Palace Lv 1-2"}, [204]={"C02M04","Palace Lv 1-3"}, [205]={"C02M05","Palace Lv 2-1"},
-	[206]={"C02M06","Palace Lv 2-2"}, [207]={"C02M07","Palace Lv 3"}, [208]={"C02M08"}, [209]={"C02M09"},
+	[200]={"C02","Gleeba"}, [201]={"C02M01"}, [202]={"C02M02","Mirage Mahal, floor 1"},
+	[203]={"C02M03","Mirage Mahal, floor 1, side room"}, [204]={"C02M04","Mirage Mahal, floor 1, back hall"}, [205]={"C02M05","Mirage Mahal, floor 2"},
+	[206]={"C02M06","Mirage Mahal, floor 2, side room"}, [207]={"C02M07","Mirage Mahal, floor 3, the dome"}, [208]={"C02M08"}, [209]={"C02M09"},
 	[210]={"C02M10","New Well"}, [211]={"C02M11","Inn"}, [212]={"C02M12","Inn Lv 2"},
 	[213]={"C02M13","Barracks"}, [214]={"C02M14","Barracks Lv 2"}, [215]={"C02M15","Dried-Up Well"},
 	[216]={"C02M16"}, [217]={"C02M17","Casino Lv 1 (Old)"}, [218]={"C02M18","Casino Lv 2 (Old)"},
@@ -1695,10 +1772,10 @@ MAPIDS = {
 	[1916]={"M09M16","x Marion Bloome garden (Sepia)"}, [2000]={"M10","Batsureg"}, [2001]={"M10M01"},
 	[2002]={"M10M02"}, [2003]={"M10M03","Yurt A"}, [2004]={"M10M04","Yurt B"}, [2005]={"M10M05"},
 	[2006]={"M10M06","Yurt C (Batzorig)"}, [2007]={"M10M07","Village Head's Yurt"},
-	[2100]={"M11","Swinedimples Academy"}, [2101]={"M11M01","School Hall"}, [2102]={"M11M02","Corridor"},
-	[2103]={"M11M03","Main Building@"}, [2104]={"M11M04","Chapel"}, [2105]={"M11M05","Main Building@Lv 2"},
-	[2106]={"M11M06","Roof (Small Room A)"}, [2107]={"M11M07","Dormitory Lv 1 (Cafeteria)"},
-	[2108]={"M11M08","Dormitory Lv 2"}, [2109]={"M11M09","Dormitory Lv 3 (Small Room B)"},
+	[2100]={"M11","Swinedimples Academy"}, [2101]={"M11M01","Swinedimples Academy, school hall"}, [2102]={"M11M02","Swinedimples Academy, corridor"},
+	[2103]={"M11M03","Swinedimples Academy, main building, floor 1"}, [2104]={"M11M04","Swinedimples Academy, chapel"}, [2105]={"M11M05","Swinedimples Academy, main building, floor 2"},
+	[2106]={"M11M06","Swinedimples Academy, small room on the main building's roof"}, [2107]={"M11M07","Swinedimples Academy, dormitory, floor 1, the cafeteria"},
+	[2108]={"M11M08","Swinedimples Academy, dormitory, floor 2"}, [2109]={"M11M09","Swinedimples Academy, dormitory, floor 3, small room"},
 	[2200]={"M12","Wormwood Creek"}, [2201]={"M12M01"}, [2202]={"M12M02"}, [2203]={"M12M03"},
 	[2204]={"M12M04"}, [2205]={"M12M05"}, [2206]={"M12M06"}, [2207]={"M12M07","x Exterior (Sepia)"},
 	[2208]={"M12M08","x House (Sepia)"}, [2209]={"M12M09","x Church (Sepia)"}, [2210]={"M12M10"},
@@ -1755,16 +1832,16 @@ MAPIDS = {
 	[7704]={"D07M04","Heights of Loneliness - Lv 4"}, [7705]={"D07M05","Heights of Loneliness - Lv 5"},
 	[7706]={"D07M06","Heights of Loneliness - Lv 6"}, [7707]={"D07M07","Heights of Loneliness - Lv 7"},
 	[7708]={"D07M08","Heights of Loneliness, ladder room off floor 1"}, [7709]={"D07M09","Heights of Loneliness, outside"},
-	[7802]={"D08M02","Interior - B1-A"}, [7803]={"D08M03","Interior - B1-B"},
-	[7804]={"D08M04","Interior - B1 Room"}, [7805]={"D08M05","Interior - B2"}, [7806]={"D08M06","Interior - B3"},
-	[7807]={"D08M07","Interior - B1 Dungeon"}, [7808]={"D08M08","Interior - B2 Graves"},
-	[7809]={"D08M09","Interior - B3 Boss Room"}, [7900]={"D09","The Bad Cave"}, [7901]={"D09M01","The Bad Cave - Lv 1"},
+	[7802]={"D08M02","The Plumbed Depths, B1, the start"}, [7803]={"D08M03","The Plumbed Depths, B1, the main floor"},
+	[7804]={"D08M04","The Plumbed Depths, B1, the ghost king's room"}, [7805]={"D08M05","The Plumbed Depths, B2, the watery floor"}, [7806]={"D08M06","The Plumbed Depths, B3, where the Queen is"},
+	[7807]={"D08M07","The Plumbed Depths, B1, the jail"}, [7808]={"D08M08","The Plumbed Depths, B2, the graves"},
+	[7809]={"D08M09","The Plumbed Depths, B3, the boss's room"}, [7900]={"D09","The Bad Cave"}, [7901]={"D09M01","The Bad Cave - Lv 1"},
 	[7902]={"D09M02","The Bad Cave, the caves under Lv 1"}, [7903]={"D09M03","The Bad Cave - Lv 1, side room"}, [7904]={"D09M04","The Bad Cave - B1"},
 	[7905]={"D09M05","The Bad Cave - B2"}, [7906]={"D09M06","The Bad Cave - B2, the boss's lair"}, [8201]={"D12M01"},
 	[8202]={"D12M02"}, [8203]={"D12M03"}, [8204]={"D12M04"}, [8205]={"D12M05"},
 	[8206]={"D12M06","Gerzuun - Underground Passage"}, [8207]={"D12M07","Hidden Passage"},
-	[8208]={"D12M08","Depths"}, [8301]={"D13M01","Interior - B1 Library"}, [8302]={"D13M02"},
-	[8303]={"D13M03","Interior - B2 Classroom"}, [8400]={"D14","The Bowhole"}, [8401]={"D14M01","Cave 2 -"},
+	[8208]={"D12M08","Depths"}, [8301]={"D13M01","Swinedimples Old School, B1, the library"}, [8302]={"D13M02","Swinedimples Old School, B2, the way to the classroom"},
+	[8303]={"D13M03","Swinedimples Old School, B2, the classroom"}, [8400]={"D14","The Bowhole"}, [8401]={"D14M01","Cave 2 -"},
 	[8402]={"D14M02","Cave 3 - B1"}, [8403]={"D14M03","Cave 4 -"}, [8404]={"D14M04","Cave 5 - B2"},
 	[8405]={"D14M05","Cave 6 - B3"}, [8406]={"D14M06","Cave 7 - B4"}, [8407]={"D14M07","Cave 8 - B4 Interior"},
 	[8602]={"D16M02"}, [8603]={"D16M03","Exterior - Lv 2"}, [8604]={"D16M04","Interior - Lv 3"},
@@ -2443,6 +2520,37 @@ function item_desc_of(text)
 	local d = id and ITEM_DESC[id]
 	return d and clean_text_g(d) or nil
 end
+-- What kind of gear an item is, from its number: the game numbers its gear in blocks of a
+-- hundred, one block per kind ("copper sword" 20004 is a sword, "oak staff" 20403 a wand)
+ITEM_KINDS = {
+	[190] = "knife", [191] = "hammer", [200] = "sword", [201] = "fan", [202] = "axe", [203] = "whip",
+	[204] = "wand", [205] = "spear", [206] = "staff", [207] = "boomerang", [208] = "claws", [209] = "bow",
+	[210] = "shield", [211] = "shield", [212] = "shield", [213] = "shield",
+	[121] = "head gear", [122] = "head gear", [124] = "head gear", [125] = "head gear", [126] = "head gear",
+	[127] = "head gear", [128] = "head gear", [129] = "head gear",
+	[130] = "body armour", [131] = "body armour", [132] = "body armour", [133] = "body armour",
+	[134] = "body armour", [135] = "body armour", [136] = "body armour", [137] = "body armour",
+	[150] = "arm gear", [151] = "arm gear", [152] = "arm gear",
+	[160] = "leg gear", [161] = "leg gear", [162] = "leg gear", [163] = "leg gear",
+	[170] = "foot gear", [171] = "foot gear", [173] = "foot gear", [174] = "foot gear",
+	[180] = "accessory",
+}
+-- the kind of the item named at the start of a line, or nil (not gear, or the name says it:
+-- "copper sword" is not told "sword" again)
+function item_kind_of(text)
+	if not text or text == "" then return nil end
+	item_desc_of("x")      -- builds ITEM_ID_BY_NAME
+	local name = (text:match("^([^,]+)") or text):lower():gsub("%s+$", "")
+	local id = ITEM_ID_BY_NAME[name]
+	if not id then return nil end
+	if name == "falcon knife earring" or name == "falcon knife earrings" then return "accessory" end
+	local k = ITEM_KINDS[id // 100]
+	if not k then return nil end
+	local w = k:match("^(%a+)")
+	if name:find(w, 1, true) or (w == "claws" and name:find("claw", 1, true))
+		or (w == "head" and name:find("helm", 1, true)) or (w == "body" and name:find("armour", 1, true)) then return nil end
+	return k
+end
 -- Alchemy. The recipe book lives in memory as entries of 0x20 bytes, each pointing at itself
 -- plus 4: +4 its number, +6 the item it makes, +8 / +10 / +12 up to three ingredients, +14 how
 -- many of each (a nibble each, the first in the lowest).
@@ -2540,6 +2648,9 @@ function recipe_text(name)
 end
 -- story event spots: map number -> { first chapter, step, last chapter, step, box x1, z1, x2, z2, event }
 EVENT_SPOTS = {
+	-- the Temple of the Almighty's top floor, story step 1502: the light on the raised platform,
+	-- where the fyggs are offered (put in by hand: not in the game's list of event spots)
+	[4304] = { {15,2,15,2,-1.5,-2.0,1.5,-6.0,900,0.6,1.6} },
 	[200] = { {11,2,11,2,-7.19,-35.95,-23.97,-45.34,302} },
 	[406] = { {1,1,19,99,5.06,-10.43,4.06,-11.43,314} },
 	[1100] = { {1,3,1,4,3.57,0.44,0.78,-4.05,17} },
@@ -2567,7 +2678,9 @@ end
 local function map_name()
 	local n = cstring(MAPNAME, 40)
 	-- ("Tower of Trades -???": the room the game has no name for yet)
-	if printable(n) then return (clean(n):gsub("%s*%-%s*%?+$", "")) end
+	-- ("None": a scene with no place, the dream after the Alltrades Abbey inn, said as
+	-- "None, inside")
+	if printable(n) and clean(n) ~= "None" then return (clean(n):gsub("%s*%-%s*%?+$", "")) end
 	return nil
 end
 
@@ -2646,6 +2759,33 @@ EXIT_NAMES = { [4107] = "stairs up to the Great Hall",       -- Observatory leve
 EXIT_NAMES_AT = {
 	["X01M01|4103"] = "Stairs to tree 1",      -- Observatory level 1-2 outside: the stairs up to level 3 (Exterior 3)
 	["X01M02|4104"] = "Stairs to tree 2",      -- Observatory level 3 outside (map X01M02): the stairs up to Exterior 4
+	-- the Realm of the Almighty: the steps each side of the temple door go into the same hall as
+	-- the door (the door is the easy way in)
+	["X03M02|4303"] = "side steps into the Temple of the Almighty, the same hall as its door",
+	["X03M03|4304"] = "stairs up to the temple's top floor, the way on",
+	["X03M03|4302"] = "way back out to the square in front of the temple",
+	-- Gittingham Palace, the rooms off the grounds: the stairs up, and the way down to the
+	-- Oubliette, sealed by a shining barrier until King Godwyn is beaten
+	["C04M06|407"] = "stairs up to level 2",
+	-- the Realm of the Mighty's outside: each way in named for the part it leads into, and where
+	["X04M00|4408"] = "way into L2, Interior 2, up on the ledge above the doors",
+	["X04M12|4400"] = "way back out to the walled garden",
+	["X04M11|4400"] = "way out, south, to the outside high up, by the top of the long vine",
+	["X04M11|4409"] = "way down to L3, into Goreham-Hogg's big room",
+	["X04M04|4400"] = "way back outside, to the Starflight Express",
+	["X04M04|4407"] = "door into Interior 1-C, L1's other part",
+	["X04M04|4405"] = "way down to B1, Interior 1-A",
+	["X04M04|4406"] = "way down to B2, Interior 1-B",
+	["X04M04|4408"] = "stairs up to L2, Interior 2, from L1's upper part",
+	["X04M00|4409"] = "way into L3, Interior 3, high up",
+	["X04M00|4410"] = "way into L4, Interior 4, higher still",
+	["X04M00|4411"] = "way into L5, Interior 5, near the top",
+	["X04M00|4412"] = "way into the room off the walled garden, at the bottom of the long vine",
+	["X04M00|4413"] = "way into L6, Interior 7, at the top, by the long vine",
+	["C04M01|400"] = "front door, out to the palace entrance",
+	["C04M04|403"] = "door back to the West part",
+	["C04M04|402"] = "door back to the East part",
+	["C04M06|8701"] = "way down to the Oubliette, sealed by a shining barrier until King Godwyn is beaten",
 	["M08M05|1808"] = "stairs down to the secret shop, in the item shop's shut-off back room (the shop's upper door outside, with the Ultimate Key)",
 }
 -- names for one door in one place, as for exits above
@@ -2653,11 +2793,78 @@ DOOR_LABELS_AT = { ["T01|9001"] = "tower door, it opens with the Bow party trick
 	-- Dourbridge's item shop: its back room, with the door up to the bridge and the stairs down to
 	-- the secret shop, is shut off from the shop; it is reached by the upper door outside, which
 	-- the Ultimate Key opens
+	-- the Starflight Express' front carriage: its back door says Mountain Pass (where the train
+	-- once lay) but leads to carriage 3
+	["S14M01|5101"] = "door to the back carriage",
+	-- Gittingham Palace: the throne room door, which Goresby-Purrvis guards
+	["C04|409"] = "door to the throne room, guarded by Goresby-Purrvis",
+	["C04|407"] = "door into level 2's walled in middle walkway, with stairs up to level 3",
+	["X04|4404"] = "left door, into L1, Interior 1: the way in",
+	["X04M02|4419"] = "door back into Disc 5, at the top of the roof",
+	["X04M22|4423"] = "middle door, into the palace at the summit: the way on",
+	["X04M22|4424"] = "door high up, to the palace's top floor, where Corvus is (you get there from inside)",
+	["X04M12|4400"] = "door out to the front, the right door of the two: the shortcut back towards the Starflight, it opens from this side",
+	-- (open once you have been out through it from the room behind it)
+	["X04|4412"] = function()
+		local ok, l = pcall(door_lock, u16(MAPID), door_gids_at(6.2, -20.0, 0.6))
+		if ok and l then return "right door, locked: you open it from inside later, as a shortcut" end
+		return "right door, the shortcut, open now: into the room off the walled garden, and through it to the garden"
+	end,
+	["X04|6401"] = "door back into the Starflight Express",
+	["S14M01|4504"] = "door out of the train, onto the Observatory's top floor",
 	["M08M05|1800"] = "door up to the bridge, in the shop's shut-off back room; that is reached by the shop's upper door outside, which opens with the Ultimate Key" }
 -- names for exits told apart by where they are, for maps with several exits that the game's
 -- names cannot tell apart ("exit outside" three times on Tywll Cave's 2nd floor):
 -- map code (first 6 letters) -> { x, z, name }, the nearest within 3 steps
 EXIT_NAMES_XY = {
+	X04M01 = { { -2.9, -44.1, "way back into L6, at the foot of the ladder: the way on, back in at the bottom" },
+	           { 6.1, -44.9, "way back into L6, upstairs, north east" } },
+	X04M22 = { { -7.8, -75.4, "way into the palace, up on the west side, on the ledge by the top door" },
+	           { 7.0, -75.4, "way into the palace, up on the east side, on the ledge by the top door" },
+	           { 0.0, -50.0, "exit back down to Disc 7" } },
+	X04M13 = { { 9.5, -31.5, "exit outside, north east, upstairs: the way on, to the blue stairs and Hootingham-Gore" },
+	           { -0.3, 4.2, "exit outside, south, to the red vine and its blue chest" },
+	           { 19.1, -14.5, "exit back out to the top of the long vine, east" } },
+	X04M10 = { { 11.2, 8.9, "way down to L3, the nearer one, by the south entrance" },
+	           { 14.0, -15.1, "way down to L3, north east corner" },
+	           { 13.0, 17.5, "way out, south east, to the ledge outside" },
+	           { -15.0, 17.0, "way out, south west, to the ledge outside" } },
+	X04M04 = { { -13.4, -29.0, "door into Interior 1-C, on top of the raised block west of the fork" },
+	           { -25.9, -28.4, "door into Interior 1-C, far west" },
+	           { -20.1, -38.4, "door into Interior 1-C, north west" },
+	           { -15.2, -45.0, "door into Interior 1-C, north, high up" },
+	           { -27.9, -9.4, "way down to B1, Interior 1-A, the lower one" },
+	           { -30.7, -15.5, "way into B1, Interior 1-A, the upper one" } },
+	X04M00 = { { 6.0, -28.5, "way into L3, Interior 3, the lower of its two, high up" },
+	           { 10.4, -33.0, "way into L3, Interior 3, the upper of its two" },
+	           { -0.5, -34.3, "way into L4, Interior 4, the east one of its two, higher still" },
+	           { -4.7, -37.0, "way into L4, Interior 4, the west one of its two, higher still" } },
+	C04M09 = { { 0.2, 10.5, "way back down to the top of the palace grounds, where Goresby-Purrvis stood" } },
+	C04M08 = { { 0.0, 1.7, "stairs down to level 2's middle walkway, the way round to the ramparts and level 2's middle door" },
+	           { 6.3, -3.4, "stairs down to level 2's north side, in the walled off part of level 3 with the bookshelves; the main part of level 3 does not reach them" },
+	           { -7.4, 8.1, "way out onto the raised middle of the palace grounds, west side, up towards the throne room" },
+	           { 7.4, 8.2, "way out onto the raised middle of the palace grounds, east side, up towards the throne room" } },
+	C04M06 = { { -10.6, 11.9, "way out to the palace grounds' west yard" },
+	           { 10.7, 12.0, "way out to the palace grounds' east yard" },
+	           { 1.6, -19.0, "stairs up to level 2, to the room behind its middle door" },
+	           { 12.1, -8.7, "stairs up to level 2, by the healing light" } },
+	C04M07 = { { 6.5, -8.4, "stairs up to level 3's walled off bookshelf room (recipes), which leads nowhere else" },
+	           { 0.0, 2.0, "stairs up to level 3, in the middle" },
+	           { 8.6, -3.6, "stairs down to level 1, by the healing light" },
+	           { -0.1, -13.3, "stairs down to level 1's middle, by the priest and the way down to the Oubliette" },
+	           { 0.0, 14.5, "door out south, onto the palace grounds' walkway, the way round to the ramparts" },
+	           { -13.5, -3.0, "way out west, onto the west rampart" },
+	           { 13.5, -3.0, "way out east, onto the east rampart, towards the seed of skill chest" } },
+	C04M04 = { { -10.6, 4.3, "stairs up to North level 2's west side, which does not reach the bookshelf" },
+	           { 10.6, 4.3, "stairs up to North level 2's east side, where the bookshelf is" } },
+	C04M05 = { { 0.8, 5.2, "hole in the floor in the middle: drop through it, down into the walled middle of the North part, among its six chests" },
+	           { -13.0, 6.3, "stairs down to the North part's west half" },
+	           { 12.8, 6.4, "stairs down to the North part's east half" },
+	           { -21.0, 16.2, "door out onto the outer west rampart, which leads only to the roof chest" } },
+	C04 = { { -10.4, 7.1, "passage on the ground, into the west room off the palace grounds" },
+	        { 10.6, 7.1, "passage on the ground, into the east room off the palace grounds" },
+	        { -11.4, -4.5, "passage up on the west rampart, into level 2" },
+	        { 11.4, -4.5, "passage up on the east rampart, into level 2" } },
 	M07 = { { 14.2, -16.65, "door to the north east house, where the slime is" },
 	        { 16.8, -16.7, "stairs down to the cellar, beside the north east house" },
 	        { 0.5, -1.56, "doorway by the big stone tree" },
@@ -2724,12 +2931,102 @@ EXIT_NAMES_XY = {
 	T01M07 = { { 0.0, 0.4, "stairs down to the 6th floor" },
 	           { 0.0, -21.0, "shining gate to the Ceremonial Chamber, where the boss is, north" } },
 	T01M08 = { { 0.0, 9.0, "exit back to the 7th floor" } },
+	-- Gleeba's Mirage Mahal: floor 1 (the ground floor), floor 2, and floor 3, the dome on the
+	-- roof; the outside part has the front terrace (by floor 2's south door) and the roof
+	C02 = { { 0.0, -17.1, "Mirage Mahal's main door, into floor 1" },
+	        { -10.6, -28.7, "Mirage Mahal's upper door, west, into floor 2" }, { 10.6, -28.7, "Mirage Mahal's upper door, east, into floor 2" } },
+	C02M02 = { { 10.9, 0.0, "stairs up to floor 2, east" }, { -10.8, 0.0, "stairs up to floor 2, west" } },
+	C02M04 = { { -4.8, -29.0, "way down into the dried-up well" } },
+	C02M05 = { { 10.0, 3.1, "stairs down to floor 1, east" }, { -9.8, 2.6, "stairs down to floor 1, west" },
+	           { 0.0, 6.3, "stairs up to floor 3, the dome" },
+	           { 14.0, 13.3, "way out to the front terrace, east" }, { -14.0, 13.4, "way out to the front terrace, west" },
+	           { 14.2, 3.0, "stairs up to the roof, east" }, { -14.2, 3.0, "stairs up to the roof, west" } },
+	C02M01 = { { 0.0, -27.0, "south door into the dome, floor 3" },
+	           { 0.0, -34.9, "north door into the dome, to the room with the red chest" },
+	           { 10.5, -29.0, "way back in from the terrace to floor 2, east" }, { -10.5, -29.0, "way back in from the terrace to floor 2, west" },
+	           { 10.6, -33.0, "stairs down from the roof to floor 2, east" }, { -10.6, -33.0, "stairs down from the roof to floor 2, west" } },
+	C02M07 = { { 0.0, 6.8, "south door out to the roof" }, { 0.0, -6.2, "north door out to the roof" },
+	           { 0.0, 3.0, "stairs down to floor 2" } },
+	C02M15 = { { 0.0, -5.2, "jump into the well, down to the Plumbed Depths" } },
+	-- the Plumbed Depths (D08), under Gleeba: B1's upper part, through the ghost king's room
+	-- (in by its roof, out by its south door) to B1's lower part, up the ladder to the stairs
+	-- down to B2, down the ladder in B2's hole to B3, where the Queen and the boss are
+	D08M02 = { { 1.4, 12.2, "way back up to the dried-up well" }, { 1.4, -15.2, "way on, north, into B1" } },
+	D08M03 = { { -16.0, 15.5, "way back south, to the start" },
+	           { 0.6, -0.9, "stairs up onto the roof of the ghost king's room, and down into it, the way on" },
+	           { -3.5, -17.1, "stairs down to B2, the way on, at the top of the ladder" } },
+	D08M04 = { { 1.7, -5.7, "stairs back up to the roof" } },
+	D08M07 = { { -13.2, 4.8, "stairs down, west, to the graves and a chest" } },
+	D08M08 = { { 14.0, -1.0, "stairs back up to the jail" } },
+	D08M05 = { { 1.9, 17.9, "stairs back up to B1" } },
+	-- Swinedimples Academy (M11): the grounds, the school hall and corridor to the west, the
+	-- main building (floors 1 and 2, the chapel behind it, a small room on its roof), and the
+	-- dormitory to the east (the cafeteria, floors 2 and 3)
+	M11 = { { 0.0, 39.5, "way out of the Academy, to the fields" } },
+	M11M01 = { { -38.2, 36.0, "way out to the Academy grounds" } },
+	M11M02 = { { -25.5, -7.0, "way east, to the main building" }, { -38.0, 13.5, "way west, to the school hall" } },
+	M11M03 = { { 0.0, 20.4, "front door, out to the Academy grounds" },
+	           { -5.0, -14.0, "stairs up to floor 2, west" }, { 5.0, -14.0, "stairs up to floor 2, east" } },
+	M11M04 = { { 0.0, -15.0, "way out of the chapel, to the main building" } },
+	M11M05 = { { -7.0, -14.2, "stairs down to floor 1, west" }, { 7.0, -14.2, "stairs down to floor 1, east" },
+	           { 1.2, -14.5, "stairs up to the small room on the roof" } },
+	M11M06 = { { 0.0, -0.5, "stairs down to the main building, floor 2" } },
+	M11M07 = { { 3.5, -8.0, "stairs up to the dormitory, floor 2" }, { 3.0, 12.5, "way out to the Academy grounds" } },
+	M11M08 = { { 1.5, -7.8, "stairs down to the cafeteria" }, { 4.5, -5.4, "stairs up to floor 3" } },
+	D13M01 = { { 12.2, -17.4, "stairs down to B2, the way on" }, { 18.0, 21.0, "stairs back up to the Academy, by the grave" } },
+	D13M02 = { { 19.1, -16.7, "stairs back up to B1" }, { 4.2, 9.6, "open door in the wall past the beds, to the classroom, where the boss is" } },
+	D13M03 = { { 4.1, 12.8, "way back out to B2" } },
+	M11M09 = { { 0.5, 0.6, "stairs down to the dormitory, floor 2" }, { 0.0, 5.2, "way out, onto the grounds' upper level by the dormitory" } },
 }
+-- ladders that lead to another floor though the game counts them as part of this one (the
+-- Plumbed Depths' ladder down the hole on B2 takes you to B3): map code -> { x, z, height of
+-- the end you start at, name }. They are listed with the exits; the other end is left out.
+LADDER_EXITS = {
+	D08M05 = { { 0.0, -7.2, 0.5, "ladder down the hole to B3, the way on" } },
+	D08M06 = { { 0.0, 14.0, 0.1, "ladder back up to B2" } },
+}
+-- names for doors told apart by where they are, as for exits above
+DOOR_NAMES_XY = {
+	C04M07 = { { 0.0, -6.3, "middle door, behind a shining barrier until King Godwyn is beaten: the way down to the Oubliette" } },
+	C02M02 = { { 0.0, 26.3, "main door, out to Gleeba" }, { 0.0, -6.0, "door north, to the back hall with the way down to the dried-up well" },
+	           { -14.2, -13.1, "side room door, west" }, { 14.2, -13.0, "side room door, east" } },
+	C02M03 = { { -14.1, -13.5, "door back to floor 1's hall" }, { 14.1, -13.5, "door back to floor 1's hall" } },
+	C02M04 = { { 0.0, -7.0, "door back to floor 1's hall" } },
+	C02M05 = { { 0.0, 16.7, "door south, out to the front terrace" },
+	           { -10.1, -12.5, "west room door" }, { 10.1, -12.5, "east room door" } },
+	C02M06 = { { -10.2, -13.6, "door back to floor 2's hall" }, { 10.1, -13.7, "door back to floor 2's hall" } },
+	C02M01 = { { 0.0, -23.0, "door from the front terrace into floor 2" } },
+	D08M03 = { { -2.3, 5.0, "ghost king's room, south door" }, { -8.6, -11.1, "purple door to the jail" } },
+	D08M04 = { { -2.5, 5.0, "south door, out to B1's lower part, the way on" } },
+	D08M07 = { { 3.5, 8.6, "door back out to B1" } },
+	M11 = { { 21.0, 21.0, "dormitory door, to the cafeteria" }, { 21.2, 11.0, "dormitory's upper door, to floor 3" },
+	        { 0.0, -1.6, "main building's front door" }, { -18.5, 15.6, "school hall door" },
+	        { 0.0, 32.6, "Academy gate" }, { -2.3, -7.3, "door into the small room on the main building's roof" } },
+	M11M01 = { { -38.2, 14.0, "door to the corridor and the main building" } },
+	M11M03 = { { -25.4, -7.0, "door west, to the corridor and the school hall" }, { 0.0, -12.0, "chapel door, north" } },
+	M11M06 = { { -3.2, 4.6, "door out onto the main building's roof" } },
+}
+-- places whose exit names are written for each floor's own code, never borrowed from the file
+-- the floors share
+OWN_FLOOR_NAMES = { C04 = true }
+function door_name_xy(x, z)
+	local saved = EXIT_NAMES_XY
+	EXIT_NAMES_XY = DOOR_NAMES_XY
+	local ok, nm = pcall(exit_name_xy, x, z)
+	EXIT_NAMES_XY = saved
+	return ok and nm or nil
+end
 function exit_name_xy(x, z)
 	-- (by the floor's own code first: the file's can be shared by several floors)
 	local here = here_map_code()
 	local list = here and EXIT_NAMES_XY[here:sub(1, 6)]
-	if not list then here = map_code() list = here and EXIT_NAMES_XY[here:sub(1, 6)] end
+	if not list then
+		local own = here
+		here = map_code()
+		list = here and EXIT_NAMES_XY[here:sub(1, 6)]
+		-- (not another floor of a place whose names go by each floor's own code)
+		if list and own and OWN_FLOOR_NAMES[own:sub(1, 3)] and here:sub(1, 6) ~= own:sub(1, 6) then list = nil end
+	end
 	-- (the outside of a place, "M07M0000" in memory: listed under its bare code, "M07")
 	if not list then
 		local m = MAPIDS[u16(MAPID)]
@@ -2747,6 +3044,10 @@ function exit_name_here(id)
 	local own = here_map_code()
 	if own and EXIT_NAMES_AT[own:sub(1, 6) .. "|" .. id] then return EXIT_NAMES_AT[own:sub(1, 6) .. "|" .. id] end
 	local here = map_code()
+	-- (not another floor of a place listed in OWN_FLOOR_NAMES: Gittingham Palace's floors all
+	-- share the file C04M01, and the throne room's way down was called the entrance hall's
+	-- front door)
+	if here and own and OWN_FLOOR_NAMES[own:sub(1, 3)] and here:sub(1, 6) ~= own:sub(1, 6) then return nil end
 	return here and EXIT_NAMES_AT[here:sub(1, 6) .. "|" .. id]
 end
 -- the door into a named room of a building: "Princess" is the Princess's room
@@ -2770,8 +3071,22 @@ function tidy_floor(name, door)
 	if door and name:match(".+ Lv 1$") then return (name:gsub(" Lv 1$", "")) end
 	return (name:gsub("(.+) Lv (%d+)$", "%1, floor %2"):gsub("(.+) B1$", "%1, basement"))
 end
+-- the Realm of the Mighty's parts all share its name ("exit to Realm of the Mighty"): say which
+-- floor, as the game's own place names do ("L4, Interior 4"), so the walkthrough can name them
+X04_FLOORS = { [4400] = "outside", [4404] = "L1, Interior 1", [4405] = "B1, Interior 1-A", [4406] = "B2, Interior 1-B",
+	[4407] = "L1's other part, Interior 1-C", [4408] = "L2", [4409] = "L3", [4410] = "L4", [4411] = "L5",
+	[4412] = "the room off the walled garden", [4413] = "L6",
+	[4403] = "the stairs of light", [4414] = "Disc 1", [4416] = "Disc 2", [4417] = "Disc 3", [4418] = "Disc 4", [4419] = "Disc 5", [4420] = "Disc 6", [4421] = "Disc 7",
+	[4422] = "the outside of the palace at the summit", [4423] = "the palace at the summit", [4424] = "the palace's top floor, where Corvus is" }
 local function door_name(id, kind)
 	if kind == 0 and exit_name_here(id) then return exit_name_here(id) end
+	local cur = MAPIDS[u16(MAPID)]
+	local curc = ((cur and cur[1]) or map_code() or "")
+	if X04_FLOORS[id] and curc:sub(1, 3) == "X04" and (kind == 0 or not DOOR_LABELS_AT[curc:sub(1, 6) .. "|" .. id]) then
+		local f = X04_FLOORS[id]
+		if f == "outside" then return kind == 1 and "door outside" or "exit outside" end
+		return (kind == 1 and "door to " or "exit to ") .. f
+	end
 	local m = MAPIDS[id]
 	local name = (m and m[2]) or learned[id]
 	if name and (not m or #m[1] > 3) then name = tidy_floor(name, kind == 1) end
@@ -2838,6 +3153,7 @@ local function door_name(id, kind)
 	do
 		local mm = MAPIDS[u16(MAPID)]
 		local dn = DOOR_LABELS_AT[((mm and mm[1]) or map_code() or ""):sub(1, 6) .. "|" .. id]
+		if type(dn) == "function" then local okd, v = pcall(dn) dn = okd and v or nil end
 		if dn then return dn end
 	end
 	-- a part of a building with a name of its own after the dash ("Interior Lv 2 - Princess",
@@ -2876,12 +3192,16 @@ function door_name_plain(id, kind, name)
 	end
 	return name .. " door"
 end
-function door_gimmick_near(x, z, id)
+function door_gimmick_near(x, z, id, y0, y1)
 	local base, n = u32(0x020FB480), u32(0x020FB484)
 	if n == 0 or n > 200 or not inram(base, n * 0x74) then return id == nil end
 	for k = 0, n - 1 do
 		local g = base + k * 0x74
-		if u32(g + 4) == 2 and math.abs(s32(g + 8) / 4096 - x) < 2 and math.abs(s32(g + 0x10) / 4096 - z) < 2 then
+		-- (asked with the exit's heights: only a door at that height; the Gortress' tower has
+		-- the cells' door at the bottom right under the way in at the top)
+		local gy = s32(g + 0x0C) / 4096
+		if u32(g + 4) == 2 and math.abs(s32(g + 8) / 4096 - x) < 2 and math.abs(s32(g + 0x10) / 4096 - z) < 2
+			and (not y0 or (gy > y0 - 1 and gy < y1 + 0.5)) then
 			-- (asked with a map: only a door that leads there)
 			-- (also says where the door itself stands)
 			if id == nil or u16(g + 0x30) == id then return true, s32(g + 8) / 4096, s32(g + 0x10) / 4096 end
@@ -2914,14 +3234,16 @@ function doors_raw()
 		if kind <= 1 and x1 >= x0 and z1 >= z0 then
 			-- an exit with a real door in front of it that leads to the same place is a door
 			-- (otherwise it would be listed twice, once in each list)
-			if kind == 0 and door_gimmick_near((x0 + x1) / 2, (z0 + z1) / 2, u16(S + 0x1C)) then kind = 1 end
+			local ey0, ey1 = s32(S + 0x14) / 4096, s32(S + 8) / 4096
+			if kind == 0 and door_gimmick_near((x0 + x1) / 2, (z0 + z1) / 2, u16(S + 0x1C), ey0, ey1) then kind = 1 end
 			-- the thin side of the box is the way through it
 			local nx, nz = 0, 1
 			if (x1 - x0) < (z1 - z0) then nx, nz = 1, 0 end
 			local label = door_name(u16(S + 0x1C), kind)
 			local cx, cz = (x0 + x1) / 2, (z0 + z1) / 2
-			if kind == 0 then label = exit_name_xy(cx, cz) or label end
-			local has, gx, gz = door_gimmick_near(cx, cz)
+			if kind == 0 then label = exit_name_xy(cx, cz) or label
+			else label = door_name_xy(cx, cz) or label end
+			local has, gx, gz = door_gimmick_near(cx, cz, nil, ey0, ey1)
 			if label == "door" and not has then
 				label = "entrance"      -- a way in with no door, such as a well or a trapdoor
 			end
@@ -2946,8 +3268,70 @@ function doors_raw()
 			list[#list + 1] = e
 		end
 	end
+	-- ways in that a story scene opens and the game keeps out of its list of exits
+	local ok, now = pcall(story_now)
+	for _, se in ipairs(STORY_EXITS[u16(MAPID)] or {}) do
+		if ok and now and now >= se.from and (not se["until"] or now < se["until"]) then
+			list[#list + 1] = { label = se.label, x = se.x, z = se.z, kind = 0, id = se.id,
+			                    x0 = se.x - 0.8, x1 = se.x + 0.8, z0 = se.z - 0.8, z1 = se.z + 0.8, y0 = se.y, y1 = se.y + 2, story_exit = true }
+		end
+	end
 	return list
 end
+OBS_HALL = { [4105] = true, [4505] = true }
+OBS_ROOMS = { [4106] = true, [4506] = true }
+function observatory_doors(list)
+	local id = u16(MAPID)
+	if OBS_ROOMS[id] then
+		for _, e in ipairs(list) do
+			if e.kind == 1 then
+				if e.label:find("second door out", 1, true) then e.label = "door to the next room"
+				else e.label = "door back to the main hall" end
+				-- (the other rooms' doors: no way to them from in here)
+				e.hide_away = true
+			elseif e.kind == 0 then e.hide_away = true end
+		end
+		return
+	end
+	if not OBS_HALL[id] then return end
+	-- the ways in on the hall's upper floor, up its stairs: the one straight ahead is the big
+	-- room behind the hall (Apus Major's, with the stairs down and two chests)
+	for _, e in ipairs(list) do
+		if e.kind == 0 and (e.id == 4107 or e.id == 4507) then
+			e.label = "way into the big room behind the hall, up the hall's stairs, where Apus Major is"
+		elseif e.kind == 0 and OBS_ROOMS[e.id] then
+			e.label = "way into a room on the " .. (e.x < 0 and "left" or "right") .. ", up the hall's stairs"
+		end
+	end
+	local sides = { left = {}, right = {}, ahead = {} }
+	for _, e in ipairs(list) do
+		if e.kind == 1 and e.z < 20 then
+			local side = e.x < -1.5 and "left" or e.x > 1.5 and "right" or "ahead"
+			table.insert(sides[side], e)
+		end
+	end
+	local ords = { "1st", "2nd", "3rd", "4th", "5th", "6th" }
+	for side, t in pairs(sides) do
+		-- nearest the way in (the south, high z) first
+		table.sort(t, function(a, b) return a.z > b.z end)
+		for k, e in ipairs(t) do
+			local what = (e.label or ""):gsub("^door to ", "")
+			if what == "door" or what == "" then what = nil end
+			local name
+			if side == "ahead" then name = (#t > 1 and (ords[k] .. " door straight ahead") or "door straight ahead")
+			else name = (ords[k] or (k .. "th")) .. " door on the " .. side end
+			e.label = name .. (what and (", " .. what) or "")
+			e.obs_named = true
+		end
+	end
+end
+-- map id -> { from story step (chapter * 100 + step), x, z, height, map it leads to, name }
+STORY_EXITS = {
+	-- Swinedimples Academy: after Fred runs off at midnight, stairs open at Sir Sternivus
+	-- Swinedimple's grave, east of the main building, down into the Old School (you come back
+	-- up at 20.86, -9.43, just south of them)
+	[2100] = { { from = 1205, x = 20.86, z = -11.4, y = 0.5, id = 8301, label = "stairs down into the Old School, at the founder's grave" } },
+}
 
 -- Your own marks, saved per map in dq9-access-places.txt, one per line:  mapcode|mark|x|z|label
 local places = {}
@@ -3066,7 +3450,7 @@ local function track_map()
 			elseif d and d.kind == 0 and map_name() and (d.label == "exit" or d.label == "exit to the open field") then
 				learn_name(d.id, map_name())       -- the exit had no name: now we know where it goes
 			end
-			if not settled or label ~= settled.label then queue(label) end
+			if (not settled or label ~= settled.label) and not (label:find("^somewhere new") and not map_name()) then queue(label) end
 			settled = { code = code, label = label }
 			pending, near_door = nil, nil
 		end
@@ -3243,7 +3627,10 @@ NPC_NAMES = {
 -- the person's name from the table above: the map's area and the number in their placement record
 -- someone who is something else for part of the story (Marion, after the Bad Cave: only her
 -- doll, by the grave in her garden)
-NPC_STORY_NAMES = { M09 = { [35] = { map = 1906, from = 904, to = 904, name = "Marion's doll, by the grave" } } }
+-- (and someone only named here: the prisoner in Coffinwell's well, behind the door the Ultimate
+-- Key opens, who gives quest 11, The Not-So-Great Escape)
+NPC_STORY_NAMES = { M09 = { [35] = { map = 1906, from = 904, to = 904, name = "Marion's doll, by the grave" } },
+	M03 = { [205] = { map = 1313, from = 0, to = 99999, name = "prisoner locked in the cell, who has a side quest; the door opens with the Ultimate Key" } } }
 function npc_game_name(o)
 	local r = u32(o + 0x0C)
 	if not inram(r, 0x20) then return nil end
@@ -3293,6 +3680,9 @@ function boss_name()
 	return nil
 end
 SPECIAL_MODELS = { ["M07:z000a"] = "slime" }
+-- story models that are scenery, not people: left out of the lists (s132, the fire bowls each
+-- side of the Gortress' throne)
+STORY_SCENERY = { ["S07:s132"] = true }
 local function characters()
 	local list = {}
 	local n = u32(OBJ_COUNT)
@@ -3329,7 +3719,9 @@ local function characters()
 				local label = key and people[key]
 				-- a person the game has a name for: that name, even before you talk to them
 				local gname = (person or story) and npc_game_name(o)
-				if gname and (not label or label:find("^someone who says")) then label = gname end
+				-- (a story character always: a name learned from what was said there before is
+				-- someone else's, "Stella" said on the train for Sterling standing there now)
+				if gname and (not label or label:find("^someone who says") or story) then label = gname end
 				local look = person and not story and npc_look(model)
 				if not person and label then
 					if label:find("reads the sign", 1, true) then label = "sign"
@@ -3360,7 +3752,7 @@ local function characters()
 				if key and object_name(key) then label = object_name(key) end
 				-- some story models are things to pick up, not people (the lost ring in the grass)
 				local sthing = story and STORY_THINGS[model:sub(1, 4)]
-				if skip then
+				if skip or STORY_SCENERY[(map_code() or ""):sub(1, 3) .. ":" .. model:sub(1, 4)] then
 					-- (left out)
 				elseif sthing then
 					list[#list + 1] = { label = sthing, x = x, z = z, obj = o, key = key, thing = true, item = true, posoff = 0x64 }
@@ -3394,6 +3786,10 @@ end
 -- Each is a small box with a kind number; doors are kind 2 and are already in the door list.
 GIMMICK_PTR, GIMMICK_COUNT = 0x020FB480, 0x020FB484
 local searched = searched_load  -- things you have already opened or looked in, kept in the places file
+-- A chest the map lists but the game has not put out (Gerzuun's, against the slanting rock on
+-- the first floor): you can walk right through its spot, so once you have stood on it, it is
+-- left out of the list for the rest of the session.
+NOT_THERE = {}
 GIMMICK_NAMES = { [0] = "pot or barrel", [1] = "treasure chest", [5] = "cupboard", [6] = "barrel", [8] = "bookshelf", [9] = "ladder" }
 -- Ladders (kind 9): one marker at each end, the same spot at two heights (Dourbridge's from the
 -- walkway by the river up to the street). On one, up on the D-pad climbs and down goes down.
@@ -3408,8 +3804,12 @@ function ladder_list()
 	for i, a in ipairs(ends) do
 		for j = i + 1, #ends do
 			local b = ends[j]
-			if math.abs(a.x - b.x) < 1.0 and math.abs(a.z - b.z) < 1.0 and math.abs(a.y - b.y) > 1.0 then
-				out[#out + 1] = { x = a.x, z = a.z, bot = math.min(a.y, b.y), top = math.max(a.y, b.y) }
+			-- (the two ends of one ladder; a ladder down into a hole leans, and its ends are a step
+			-- apart: the Plumbed Depths' on B2. The ladder is between them; each end is kept too)
+			if math.abs(a.x - b.x) < 1.6 and math.abs(a.z - b.z) < 1.6 and math.abs(a.y - b.y) > 1.0 then
+				local t, o = a, b
+				if b.y > a.y then t, o = b, a end
+				out[#out + 1] = { x = (a.x + b.x) / 2, z = (a.z + b.z) / 2, bot = o.y, top = t.y, tx = t.x, tz = t.z, bx = o.x, bz = o.z }
 			end
 		end
 	end
@@ -3432,10 +3832,68 @@ function on_ladder(px, py, pz)
 	end
 	return nil
 end
+-- The game's chain of things you can check with A (pots, chests ...), from 0x02108E94: nodes of
+-- 0x18 bytes, { id, kind, x, y, z, next }, how many at 0x02108E98. Kind 8 is a treasure chest.
+-- A chest a story scene puts there (the Mirage Mahal's red chest with the Magic Key) is only
+-- in this chain, not in the map's list of things.
+CHECK_HEAD, CHECK_COUNT = 0x02108E94, 0x02108E98
+function check_chests()
+	local out = {}
+	local p, n = u32(CHECK_HEAD), u16(CHECK_COUNT)
+	if n > 100 then return out end
+	for _ = 1, n do
+		if not inram(p, 0x18) then break end
+		-- (bit 8: a chest not yet opened; 0x10 and 0x20 mark other things, beds and the Mahal's
+		-- floor tiles. With 0x40 the record is the spot to stand on to open the chest, and its
+		-- top half the way to face, with the chest a step that way: the chests up on Gerzuun's
+		-- walkways, and the check spot in front of a chest in the map's list.)
+		-- Opened chests stay in the chain with bit 8 cleared, and a chest in the map's list has
+		-- its record here too, often not on the chest but where you stand to open it, up to two
+		-- steps off (the Wormwood Creek armour shop's chest by the wall).
+		local w = u32(p + 4)
+		local f = w & 0xFF
+		if (f & 0x30) == 0 then
+			local x, y, z = s32(p + 8) / 4096, s32(p + 0x0C) / 4096, s32(p + 0x10) / 4096
+			local open = (f & 0x08) == 0
+			if (f & 0x40) ~= 0 then
+				local a = (w >> 16) / 65536 * 2 * math.pi
+				out[#out + 1] = { x = x + 1.3 * math.sin(a), y = y, z = z + 1.3 * math.cos(a), stand = { x, z }, sx = x, sz = z, open = open }
+			else
+				out[#out + 1] = { x = x, y = y, z = z, sx = x, sz = z, open = open }
+			end
+		end
+		p = u32(p + 0x14)
+	end
+	return out
+end
 local function map_items()
 	local list = {}
+	local cok, checks = pcall(check_chests)
+	checks = cok and checks or {}
 	local base, n = u32(GIMMICK_PTR), u32(GIMMICK_COUNT)
-	if n == 0 or n > 200 or not inram(base, n * 0x74) then return list end
+	if n > 200 or not inram(base, n * 0x74) then n = 0 end
+	-- each chest's record in the chain of things to check, the nearest pairs first, each record
+	-- for one chest only (Gittingham Palace's six chests stand two steps apart, and a record can
+	-- sit a step off its chest: one chest took its opened neighbour's record)
+	local rec_of = {}
+	do
+		local pairs_ = {}
+		for k = 0, n - 1 do
+			local g = base + k * 0x74
+			if u32(g + 4) == 1 then
+				local x, z = s32(g + 8) / 4096, s32(g + 0x10) / 4096
+				for ci, c in ipairs(checks) do
+					local d = math.min((c.x - x) ^ 2 + (c.z - z) ^ 2, (c.sx - x) ^ 2 + (c.sz - z) ^ 2)
+					if d < 4.0 then pairs_[#pairs_ + 1] = { k = k, ci = ci, d = d } end
+				end
+			end
+		end
+		table.sort(pairs_, function(a, b) return a.d < b.d end)
+		local taken = {}
+		for _, pr in ipairs(pairs_) do
+			if not rec_of[pr.k] and not taken[pr.ci] then rec_of[pr.k], taken[pr.ci] = checks[pr.ci], true end
+		end
+	end
 	for k = 0, n - 1 do
 		local g = base + k * 0x74
 		local kind = u32(g + 4)
@@ -3444,7 +3902,15 @@ local function map_items()
 			local x, z = s32(g + 8) / 4096, s32(g + 0x10) / 4096
 			local key = place_key() .. ":" .. math.floor(x + 0.5) .. ":" .. math.floor(z + 0.5)
 			local label = GIMMICK_NAMES[kind] or "something to search"
-			if searched[key] and kind ~= 9 then label = label .. (kind == 1 and ", opened" or ", searched") end
+			local opened = searched[key]
+			if kind == 1 then
+				-- its record in the chain of things to check says whether it has been opened (and
+				-- the game's word goes before the mod's own note of where you pressed A: by two
+				-- chests a step apart that note can be on the wrong one)
+				local best = rec_of[k]
+				if best then best.used = true opened = best.open or nil end
+			end
+			if opened and kind ~= 9 then label = label .. (kind == 1 and ", opened" or ", searched") end
 			local leads_off = nil
 			if kind == 9 then
 				-- which end: the other marker of the pair is above or below this one
@@ -3472,7 +3938,37 @@ local function map_items()
 					end
 				end
 			end
-			list[#list + 1] = { label = label, x = x, z = z, item = true, gkind = kind, key = key, fy = s32(g + 0x0C) / 4096, leads_off = leads_off }
+			local skip = false
+			if kind == 9 then
+				-- (a ladder known to lead to another floor: in the exits list, by its name, from
+				-- the end you start at; its other end is left out)
+				local code = ((here_map_code and here_map_code()) or map_code() or ""):sub(1, 6)
+				for _, e in ipairs(LADDER_EXITS[code] or {}) do
+					if math.abs(e[1] - x) < 1.2 and math.abs(e[2] - z) < 1.2 then
+						local y = s32(g + 0x0C) / 4096
+						if math.abs(y - e[3]) < 0.5 then label, leads_off = e[4], true else skip = true end
+					end
+				end
+			end
+			if kind == 1 and NOT_THERE[key] then skip = true end
+			if not skip then
+			list[#list + 1] = { label = label, x = x, z = z, item = true, gkind = kind, key = key, fy = s32(g + 0x0C) / 4096, leads_off = leads_off, gimmick = true }
+			end
+		end
+	end
+	-- chests only in the game's chain of things to check (put there by a story scene)
+	for _, c in ipairs(checks) do
+		local dup = c.used or c.open
+		for _, it in ipairs(list) do
+			if dup then break end
+			if it.gkind == 1 and ((it.x - c.x) ^ 2 + (it.z - c.z) ^ 2 < 4.0
+				or (it.x - c.sx) ^ 2 + (it.z - c.sz) ^ 2 < 4.0) then dup = true end
+		end
+		if not dup then
+			local key = place_key() .. ":" .. math.floor(c.x + 0.5) .. ":" .. math.floor(c.z + 0.5)
+			local label = "treasure chest"
+			if searched[key] then label = label .. ", opened" end
+			list[#list + 1] = { label = label, x = c.x, z = c.z, item = true, gkind = 1, key = key, fy = c.y, stand = c.stand }
 		end
 	end
 	return list
@@ -3498,6 +3994,50 @@ local function mark_searched()
 	if best and bd < nearest_person and not searched[best.key] then
 		SEARCH_PENDING = { it = best, serial = msg_serial or 0, frame = frame }
 	end
+end
+-- Standing on a chest's spot (level with it, not up on its lid): it is not really there.
+function chest_not_there(px, py, pz)
+	local base, n = u32(GIMMICK_PTR), u32(GIMMICK_COUNT)
+	if n > 200 or not inram(base, n * 0x74) then return end
+	for k = 0, n - 1 do
+		local g = base + k * 0x74
+		if u32(g + 4) == 1 then
+			local x, y, z = s32(g + 8) / 4096, s32(g + 0x0C) / 4096, s32(g + 0x10) / 4096
+			-- (well inside it: by a real chest turned at a slant you can get half a step from its
+			-- middle; and a chest with a record in the chain of things to check is out)
+			local real = false
+			if (x - px) ^ 2 + (z - pz) ^ 2 < 0.25 * 0.25 and math.abs(py - y) < 0.35 then
+				local ok, cs = pcall(check_chests)
+				for _, c in ipairs(ok and cs or {}) do
+					if (c.sx - x) ^ 2 + (c.sz - z) ^ 2 < 4.0 then real = true break end
+				end
+			end
+			if not real and (x - px) ^ 2 + (z - pz) ^ 2 < 0.25 * 0.25 and math.abs(py - y) < 0.35 then
+				local key = place_key() .. ":" .. math.floor(x + 0.5) .. ":" .. math.floor(z + 0.5)
+				if not NOT_THERE[key] then
+					NOT_THERE[key] = true
+					-- (a chest the game knows of a couple of steps off: the real one, the Magmaroo's
+					-- seed of defence chest listed by the map two steps from where it stands)
+					local near = false
+					local ok, cs = pcall(check_chests)
+					for _, c in ipairs(ok and cs or {}) do
+						if (c.sx - x) ^ 2 + (c.sz - z) ^ 2 < 9.0 then near = true break end
+					end
+					return { key = key, near = near }
+				end
+			end
+		end
+	end
+end
+function watch_not_there()
+	if in_battle() then return end
+	local px, py, pz = player_pos()
+	if not px or not py then return end
+	local it = chest_not_there(px, py, pz)
+	if not it then return end
+	local m = it.near and "The treasure chest is not on this spot but a step or two off: the other treasure chest in the items list is it. This one is taken off the list."
+		or "There is no treasure chest here after all: you are standing on the spot the game lists it at. It is taken off the items list."
+	if WALK_ITEM_KEY and WALK_ITEM_KEY() == it.key then STOP_WALK(m) else say(m, true) end
 end
 local function confirm_searched()
 	local sp = SEARCH_PENDING
@@ -3557,7 +4097,9 @@ function town_doors_raw()
 			-- the map the door leads to (a shop, a house ...) is kept at +0x30
 			local id = u16(g + 0x30)
 			local label = (MAPIDS[id] or learned[id]) and door_name(id, 1) or "door"
-			if not dup then list[#list + 1] = { label = label, x = x, z = z, kind = 1, gdoor = true, id = id, fy = s32(g + 0x0C) / 4096 } end
+			label = door_name_xy(x, z) or label
+			if not dup then list[#list + 1] = { label = label, x = x, z = z, kind = 1, gdoor = true, id = id, fy = s32(g + 0x0C) / 4096,
+				sx = s32(g + 0x14) / 4096, sz = s32(g + 0x1C) / 4096 } end
 		end
 	end
 	return list
@@ -3583,7 +4125,18 @@ EVENT_LABELS = {
 	-- the Bad Cave: the end of the kidnappers' ledge, where you overhear them; until then the
 	-- chair at their table will not let you sit
 	["7901:359"] = "end of the ledge, above the kidnappers' door: walk here to overhear the kidnappers",
+	-- Gleeba: the shady spot by the north western tree, behind the Mirage Mahal, where Drak, the
+	-- Queen's lost lizard, hides; a clap there scares him out (walking in does nothing)
+	["200:302"] = "shady spot by the north western tree, where Drak the lizard hides: stand here and use the Clap party trick",
+	-- put in by hand: the Temple of the Almighty's top floor
+	["4304:900"] = "the light, up on the raised platform: walk into it, then examine it and offer the fyggs",
+	-- Gittingham Palace, the rooms off the grounds: the healing light on its low platform, between
+	-- the door from the west room and the stairs up (the one spot here live all story long)
+	["406:314"] = "blue healing light, on a low platform: walk into it to get your HP and MP back",
 }
+-- spots that walking into does not use up (something has to be done there, or it can be used
+-- again and again)
+EVENT_NO_WALK = { ["200:302"] = true, ["406:314"] = true }
 -- spots the game itself records: seen once this holds (a door_cond code), not when walked into
 -- (the overhearing sets slot flag 2); and spots that do nothing until something else is done
 -- (slot flag 1: the ghost and the gravestone in Bloomingdale)
@@ -3597,7 +4150,7 @@ local function event_spots()
 	local list = {}
 	local spots = EVENT_SPOTS[u16(MAPID)]
 	if not spots then return list end
-	local now = u8(STORY_PROGRESS) * 100 + u8(STORY_PROGRESS + 1)
+	local now = story_now()      -- (the two bytes at the start can lag behind)
 	for _, e in ipairs(spots) do
 		if now >= e[1] * 100 + e[2] and now <= e[3] * 100 + e[4] then
 			local key = u16(MAPID) .. ":" .. e[9] .. ":" .. math.floor(e[5]) .. ":" .. math.floor(e[6]) .. (e[10] and (":y" .. math.floor(e[10])) or "")
@@ -3607,7 +4160,7 @@ local function event_spots()
 			local x0, x1 = math.min(e[5], e[7]), math.max(e[5], e[7])
 			local z0, z1 = math.min(e[6], e[8]), math.max(e[6], e[8])
 			local need = EVENT_NEEDS[base]
-			list[#list + 1] = { label = "story event" .. (seen and ", already seen" or ""),
+			list[#list + 1] = { label = (EVENT_LABELS[base] or "story event") .. (seen and ", already seen" or ""),
 			                    x = (x0 + x1) / 2, z = (z0 + z1) / 2, event = true, key = key,
 			                    self_tracked = EVENT_SEEN_IF[base] and true or nil,
 			                    not_yet = (not seen and need and not door_cond(need[1])) and need[2] or nil,
@@ -3621,7 +4174,7 @@ local function watch_events()
 	local px, py, pz = player_pos()
 	if not px then return end
 	for _, e in ipairs(event_spots()) do
-		if not events_done[e.key] and not e.self_tracked and px >= e.x0 - 0.5 and px <= e.x1 + 0.5 and pz >= e.z0 - 0.5 and pz <= e.z1 + 0.5
+		if not events_done[e.key] and not e.self_tracked and not EVENT_NO_WALK[e.key:match("^(%d+:%d+)")] and px >= e.x0 - 0.5 and px <= e.x1 + 0.5 and pz >= e.z0 - 0.5 and pz <= e.z1 + 0.5
 			and (not e.y0 or (py >= e.y0 - 0.3 and py <= e.y1 + 0.3)) then
 			events_done[e.key] = true
 			local f = io.open(PLACES_FILE, "a")
@@ -3644,7 +4197,7 @@ local function monsters()
 			local name = inram(e, 4) and clean(cstring(u32(e), 40)) or ""
 			if name == "" or not printable(name) then name = "monster" end
 			if math.abs(x) < 1000 and math.abs(z) < 1000 and not (px and math.abs(x - px) < 0.05 and math.abs(z - pz) < 0.05) then
-				list[#list + 1] = { label = name, x = x, z = z, obj = o, posoff = 0x44, monster = true }
+				list[#list + 1] = { label = name, x = x, z = z, my = s32(o + 0x48) / 4096, obj = o, posoff = 0x44, monster = true }
 			end
 		end
 	end
@@ -3901,17 +4454,20 @@ GUIDE = {
 	{ ch = { 10, 11 }, areas = { "F23", "S11", "F22", "D12" }, text = "Talk to the ghost in the cave on Mount Ulbaruun, then go east to Mount Ulzuun. In its north, go into the cave, Gerzuun; the ghost opens the door. Find the Bodura grass at the underground spring. Then go back to Batsureg, rest at the inn, and talk to Batzorig at the southern Hunters' Yurt." },
 	{ ch = { 10, 11 }, areas = {}, boss = "Larstastnaras", text = "Heal up, then step onto the raised ground in the middle of Batsureg to fight the boss, Larstastnaras. Afterwards rest, and go back to the grave where you met Batzorig and his ape." },
 	{ ch = { 11, 12 }, areas = { "F20", "F16", "M11" }, text = "Go to Swinedimples Academy: from the Urdus Marshland head east to Hermany, then north twice. Talk to the man at the gate. In the east dormitory, listen to the students on the second floor, then go into their room. Talk to Fred behind the western house, then rest in your dormitory room. At night, examine the statue on the third floor balcony of the main building." },
-	{ ch = { 12, 12 }, areas = { "D13" }, boss = "Dreadmaster", text = "Go to the old underground school in the north east of the academy grounds. On the second floor down, talk to the ghost teacher, the Dreadmaster, to fight him. Then fly to Alltrades Abbey and go to the glimmering tree in the west to ride the Starflight Express to the Observatory." },
+	{ ch = { 12, 12 }, areas = { "D13" }, boss = "Dreadmaster", text = "Go down to the Old School, under the academy: the stairs opened at the founder's grave, east of the main building (stairs down into the Old School, in the exits list). On the second floor down, talk to the ghost teacher, the Dreadmaster, to fight him. Then fly to Alltrades Abbey and go to the glimmering tree in the west to ride the Starflight Express to the Observatory." },
 	{ ch = { 12, 13 }, areas = { "M12", "F26", "H17" }, text = "In Wormwood Creek, buy new gear, rest at the inn until night, then talk to the Mayor at the church. Then go to the cave north of town, squeeze through the small hole in the wall for the Lucida Shard, and talk to Wallace. On the way out the ghost Serena asks for something from town: examine the guardian statue by the weapon shop, then the stone in the church's north east corner, and take her the Serene Necklace." },
 	{ ch = { 13, 13 }, areas = { "F27", "H19", "D14" }, boss = "Gadrongo", text = "From Wormwood Creek go north, then west, to Western Wormwood and the Bowhole. The boss at the bottom is Gadrongo, whose attack can paralyse. Take the Wyrmlight Bow from the pedestal." },
 	{ ch = { 13, 14 }, areas = { "F28", "F29", "F30", "F32", "F33", "M13" }, text = "Go west from Wormwood Creek to Wormwood Canyon, stand on the dragon's face and fire the Wyrmlight Bow to make a bridge of light. Go round the mountains to Upover, in the middle of the Wyrmsmaw region. Talk to the Mayor in the north east, then the guard outside the cave to the right of the Mayor's house." },
-	{ ch = { 13, 14 }, areas = { "D16" }, boss = "Greygnarl", text = "Go through the Magmaroo, five floors, to the boss, Greygnarl. Afterwards, leave the area for a scene and go back to Upover. Talk to the man in purple armour at the town's entrance." },
+	{ ch = { 13, 14 }, areas = { "D16" }, boss = "Greygnarl", text = "Go through the Magmaroo, six floors and the summit, to the boss, Greygnarl. Afterwards, leave the area for a scene and go back to Upover. Talk to the man in purple armour at the town's entrance." },
 	{ ch = { 14, 14 }, areas = {}, text = "Leave your companions at Stornway's inn: the next part is on your own. In Upover, talk to the old woman at the Magmaroo entrance; she wants Drunken Dragon from the brewery down the stairs west of her. Take it to her, then fly to Magmaroo Peak, beat the beast on the southern path, and talk to Greygnarl. Wear the dragon warrior armour he gives you and ride him." },
 	{ ch = { 14, 14 }, areas = { "S07" }, text = "In Gortress, examine the door of your cell, go upstairs and talk to Sterling. Visit the graveyard, examine the barrier, and talk to the soldiers in the east corner and the south corner, then Sterling by the middle bridge. The next day, go to the gallows in the north. Then fly to Stornway to get your companions back." },
 	{ ch = { 14, 14 }, areas = {}, boss = "Goreham-Hogg", text = "Back in Gortress, go up the watch tower, beat the armour guarding the shield generator and turn it off. Sterling opens the way to the boss, Goreham-Hogg, on the first floor; heal at the blue light first. His chest holds the Ultimate Key: use it on the prison doors downstairs, then talk to Sterling." },
-	{ ch = { 14, 15 }, areas = { "X01", "X03" }, text = "At the Observatory, talk to Apus Major on the second floor, then go up to the fourth floor, talk to him again by the Starflight Express and board it. In the Realm of the Almighty, go to the top of the second floor, step into the light and offer the fyggs. Then talk to Stella and Sterling, and take the train to Alltrades Abbey." },
-	{ ch = { 15, 16 }, areas = { "F34", "C04" }, boss = "Godwyn", text = "Travel east from Gortress through the Gittish Empire to Gittingham Palace. Bosses: Hootingham-Gore with two Bad Karmours at the entrance (beat the Karmours first, and use attacks, not spells, on him), Goresby-Purrvis at the top of the outdoor part, then King Godwyn upstairs, who attacks twice a turn and removes your buffs: bring Multiheal or two healers." },
-	{ ch = { 16, 17 }, areas = { "D17" }, text = "On the second floor of Gittingham Palace, the sealed door is now open. Go through it into the Oubliette, down to the sixth floor below, where Corvus is chained in the middle room. Free him; the battle you cannot win and a long scene follow. At the Observatory, take the fygg from the great tree, board the Starflight Express, talk to Sterling, eat the fygg, and talk to him again; the Realm of the Mighty is the last dungeon." },
+	-- (story steps 1501-1502: to the Realm of the Almighty; 1503 on: back, and on to Gittingham Palace)
+	{ ch = { 15, 15 }, st = { 1501, 1502 }, areas = { "X01", "X03", "X05", "S14" }, text = "All the fyggs are back. Board the Starflight Express: it waits on the 4th floor of the Observatory, at the top. In the front carriage, talk to Sterling and ask for the Realm of the Almighty. There, go north up the glowing stairs to the Temple of the Almighty, talk to Apus Major, Stella and Sterling, then on up to the top of the temple, step into the light and offer the fyggs. Press the guide key in the Realm for the way." },
+	{ ch = { 15, 15 }, st = { 1503, 1599 }, areas = { "X01", "X03", "X05", "S14" }, text = "Back at the Observatory after the Realm of the Almighty. Talk to Stella and Sterling, and board the Starflight Express: it waits on the 4th floor, at the top. In the front carriage, talk to Sterling, then talk to him again and choose Gittingham Palace. You land by a blue tree: walk north until an evil barrier stops you; Celestria takes it away. Go on north into Gittingham Palace." },
+	{ ch = { 14, 15 }, st = { 1400, 1500 }, areas = { "X01", "X03" }, text = "At the Observatory, talk to Apus Major on the second floor: he is in the big room behind the main hall of the 1st floor. In the hall, take the exit called way into the big room behind the hall, where Apus Major is: auto walk goes up the stairs just inside the door outside and along the upper walkway to it. Then go up to the fourth floor, talk to him again by the Starflight Express and board it. In the Realm of the Almighty, go to the top of the second floor, step into the light and offer the fyggs. Then talk to Stella and Sterling, and take the train to Alltrades Abbey." },
+	{ ch = { 15, 16 }, st = { 1500, 1601 }, areas = { "F34", "C04" }, boss = "Godwyn", text = "Travel east from Gortress through the Gittish Empire to Gittingham Palace. Bosses: Hootingham-Gore with two Bad Karmours at the entrance (beat the Karmours first, and use attacks, not spells, on him), Goresby-Purrvis at the top of the outdoor part, then King Godwyn upstairs, who attacks twice a turn and removes your buffs: bring Multiheal or two healers." },
+	{ ch = { 16, 17 }, areas = { "D17", "C04" }, text = "King Godwyn is beaten. On level 2 of Gittingham Palace, the middle door's shining barrier is gone (the floor in front of it hurts: Safe Passage stops that). Go through it and down the stairs, past the priest, into the Oubliette, and down to its sixth floor, where Corvus is chained in the middle room. Free him; the battle you cannot win and a long scene follow. At the Observatory, take the fygg from the great tree, board the Starflight Express, talk to Sterling, eat the fygg, and talk to him again; the Realm of the Mighty is the last dungeon." },
 	{ ch = { 17, 18 }, areas = { "X04" }, boss = "Corvus", text = "The Realm of the Mighty: level 43 or more is a good idea. Goreham-Hogg is on the third floor, Hootingham-Gore on the eighth; at the fork after him the main way is west. Jump into the purple pit at the end of the red carpet. Then Goresby-Purrvis, and Corvus on the throne. Go back out of the double red doors; at the second one a scene drops you in the middle, where touching the big glowing red ball starts Barbarus. Heal first: after him comes Corvus, the last boss. Keep Multiheal and Magic Barrier going." },
 	{ ch = { 19, 99 }, areas = {}, text = "The story is finished. Next: in Porth Llaffan, find Jona in the shack in the far south east, stay at the inn until night, talk to the ghost on the shore and say no. Then wear a flowing dress from Wormwood Creek, a watermaul wand from Gleeba and a silver shield from Stornway, see Jona, and follow her to Tywll Cave to fight Lleviathan again. You get Sterling's Whistle, to call the Starflight Express anywhere and fly to new places. Treasure map grottos are the main thing to do after the story." },
 }
@@ -3924,6 +4480,8 @@ KEY_FROM = {
 -- doors the story keeps shut, by where they are: when they open
 STORY_DOORS = {
 	{ code = "C01", label = "treasure room", text = "King Schott opens it as your reward, once you have dealt with the Wight Knight's business at Brigadoom" },
+	{ code = "C04", label = "throne room", text = "talk to him and beat him, and it opens" },
+	{ code = "C04", label = "middle door", text = "the shining barrier goes once King Godwyn is beaten" },
 }
 guide = { prog = {}, loaded = false, boss = nil, boss_story = 0, boss_step = nil }
 GUIDE_FILE = DIR .. "dq9-access-guide.txt"
@@ -4063,6 +4621,193 @@ end
 -- beaten (the story number moves past "before"). Door notes: what opens a locked door (by map
 -- number and door part number). The words are from walkthroughs of each dungeon.
 DUNGEON_GUIDE = {
+	-- The Gortress (S07), chapter 14: the same steps in all its parts, by how far the story has
+	-- gone (1404 the first days in the prison, 1405 after Sterling's plan, 1406 the break out).
+	S07 = { name = "The Gortress", before = 1499 },
+	-- The Realm of the Mighty (X04), chapter 17: Corvus's realm, from the Starflight to the summit
+	-- (from walkthroughs, fitted to the maps: the outside is 4400, Interior 1 is L1 behind the left
+	-- door, Interior 2 to 7 are L2 to L6, the discs and the summit above)
+	X04 = { name = "the Realm of the Mighty", before = 1799,
+		M00 = function()
+			local _, py = player_pos()
+			local t = {
+				"Outside, at the bottom, where the Starflight lands. Step on the blue panel on the ground (blue panels are not in the lists): stairs appear up to the terrace. On the terrace, in Doors, take left door, into L1, Interior 1: the way in. Right door is the shortcut into the room off the walled garden, locked until you open it from inside, after L5. Two chests on the terrace to the west, one a mini medal.",
+				"The walled garden, at the bottom of the long vine, after L5: treasure chest 4 holds a seed of life. In Exits, way into the room off the walled garden; in there, in Doors, door out to the front, the right door of the two: walk into it to open the shortcut. After that, from the garden, auto walk to anything at the front goes through the room by itself. To go on: in Exits, way into L6, Interior 7, at the top, by the long vine (auto walk climbs the vine first).",
+				"Higher up, outside: blue panels make bridges and stairs appear, and red vines are the ladders in Items. From L1's other part's exit outside: step on the blue panel, cross the bridge east, climb the ladder to a seed of skill, come back down, north up the ramp and west, step on the next blue panel and climb its stairs, then in Exits, way into L2, Interior 2, up on the ledge above the doors. From L2's exit outside, east up the blue stairs to way into L3, Interior 3, the lower of its two, high up.",
+			}
+			if x04_in_garden(player_pos()) then t[1], t[2] = t[2], t[1] end
+			if py and py > 20 then
+				t[1] = "Outside, at the top, after L5. In Items, treasure chest 4: auto walk climbs down the long vine to the walled garden (a seed of life). Then the room off the garden and its door, the shortcut (step 2). Then in Exits, way into L6, Interior 7, at the top, by the long vine."
+			end
+			return t
+		end,
+		M04 = function()
+			local px, py, pz = player_pos()
+			local t = {
+				"L1, Interior 1. In Exits, door into Interior 1-C, far west: the way on, into L1's other part. The other doors into Interior 1-C cannot be reached from the ground. Treasure chest 3, east behind the railing, comes later (step 2).",
+				"L1's upper part, the north east, which you come down to from L2. Down the ramp to the east, then in Items, ladder, bottom end; up it onto the walkway, and south along it to treasure chest 3. Back up to L2: in Exits, stairs up to L2, Interior 2, from L1's upper part.",
+			}
+			if pz and pz < -38 or (px and px > 20 and pz and pz < -27 and py and py < 2.6) then
+				t[1], t[2] = t[2], t[1]
+			end
+			return t
+		end,
+		M05 = { "B1, Interior 1-A. Follow the path north and up the stairs: in Exits, the one to L1." },
+		M06 = { "B2, Interior 1-B. North to a chest with a seed of magic, then the stairs on the room's west side: in Exits, the one to B1, Interior 1-A." },
+		M07 = {
+			"L1's other part, Interior 1-C, the first time, from L1: east and up the stairs, west to a chest with mirror armour; back, south through the stone arch, as far south as you can: in Exits, the one to B2, Interior 1-B.",
+			"Back up from B1: north, east along the path, and down the stairs: in Exits, exit outside. Outside: step on the blue panel, cross the bridge east, climb the ladder to a seed of skill, come back down, north up the ramp and west, step on the next blue panel and climb its stairs, then in Exits, way into L2, Interior 2, up on the ledge above the doors.",
+		},
+		M08 = { "L2. Go east, then all the way south to a blue chest in the south east corner (pots to the west). Then the south west corner: in Exits, exit outside. Outside, east up the blue stairs to way into L3, Interior 3, the lower of its two, high up. Side trip: the stairs down to L1 lead to L1's upper part, and treasure chest 3 behind the railing." },
+		M09 = {
+			"L3. Go north east and follow the path south: in Exits, exit outside, to a chest with Yggdrasil dew. Come back in. Lieutenant Goreham-Hogg, a boss, is in the list of people. Heal first. Light hurts him most, ice too; fire and darkness barely touch him.",
+			"After him: the south west corner has a chest with a mini medal. The way on: in Doors, door to a big room with stairs up, another door and a treasure chest; then in Exits, the stairs up to L5. The exits to L4 lead to a side trip.",
+		},
+		M10 = {
+			"L4 is a side trip. The way on is L5: in Exits, way down to L3, the nearer one, by the south entrance; in L3, in Doors, door to a big room with stairs up, another door and a treasure chest; then in Exits, the stairs up to L5.",
+			"L4's side trip, for two blue chests: in Exits, way down to L3, north east corner; then south, unlock the door, north east to a blue chest. Back up on L4, south to a way out to the ledge outside, and west over the blue bridge to another blue chest.",
+		},
+		M11 = { "L5. The way on: in Exits, way out, south, to the outside high up, by the top of the long vine. First, the chests: east over the blue bridge, south to a chest with a ruby of protection. Then north to the north east island, west to the north west island, over the bridge at its south east end going east, along the path to a red vine; climb it and follow the path. At the fork, north to treasure chest 1, a blue chest at the tip of the walled path; then south, east over a blue bridge, and south to the way out." },
+		M12 = { "The room off the walled garden. North to a blue chest, treasure chest in Items. Then in Doors, door out to the front, the right door of the two: walk into it to open the shortcut back to where the Starflight lands, if you want to leave and heal. To go on: in Exits, way back out to the walled garden, then way into L6, Interior 7, at the top, by the long vine (auto walk climbs the long vine)." },
+		M13 = {
+			"L6, Interior 7. In Exits, exit outside, south, to the red vine and its blue chest. Outside, climb the red vine, the ladder in Items, to a blue chest, come back down, and back in at the bottom. Then north, west, north up the stairs, and west to the cells, the rooms behind the doors in a row upstairs. A blue chest in one cell, and east of it a red chest with a seed of therapeusis.",
+			"Out of the cells: in Exits, exit outside, north east, upstairs: the way on, to the blue stairs and Hootingham-Gore. Outside, west up the blue stairs, through the door, and talk to Hootingham-Gore, a boss, in the list of people. Heal first. He often casts Bounce, so hit him rather than cast spells at him; light hurts him most.",
+		},
+	},
+	-- The Oubliette (D17), under Gittingham Palace, after King Godwyn: six floors down to the
+	-- prisoner in the last cell (from walkthroughs; the floors are B1 to B6, maps 8701 to 8706)
+	D17 = { name = "the Oubliette", before = 1699,
+		M01 = {
+			"The first floor of the Oubliette. One path only: from the stairs go east, then south, then west past a couple of cells, then north, and follow the path to the stairs down at its end.",
+		},
+		M02 = {
+			"Go east to a hole in the wall: a hidden tunnel leads to two chests, battler's bracers and a mini medal. Come back through the tunnel.",
+			"The stairs down are in the south west corner.",
+		},
+		M03 = {
+			"The prison floor. North first: the bookshelves have recipes. Then on north to the cells: open every cell door and talk to every Celestrian inside; they are the captives you came for.",
+			"When they are all free, the stairs down are in the north east corner.",
+		},
+		M04 = {
+			"Follow the straight path to the middle area, then go east and follow the path to its end, to the stairs down.",
+		},
+		M05 = {
+			"A winding path. At the fork keep going north, to an island with a hole in its middle; go west round it, then on to the stairs down in the north east corner.",
+		},
+		M06 = {
+			"The last floor. Follow the straight path to a broken bridge, then go to the east wall and cross the boxes, going south. The path leads to a room in the south: go in and head east, opening the blue chest on the way.",
+			"At the end is a cell. Heal first, then open it and talk to the one chained in the middle, Corvus, Aquila's teacher. Answer however you like: the battle that follows cannot be won, none of your attacks touch him, so just get through it. A long scene follows, and you end up back at the Observatory.",
+		},
+		M07 = {
+			"Talk to the one chained in the middle, Corvus. Answer however you like: the battle that follows cannot be won, so just get through it. A long scene follows, and you end up back at the Observatory.",
+		},
+	},
+	-- Gittingham Palace (C04), chapter 16, until King Godwyn is beaten (the story stays at 1601
+	-- the whole way through). Parts: the palace grounds outside (C04), South, East, West and North
+	-- on level 1, North Lv 2, the rooms off the courtyard (M06), Lv 2, Lv 3 and Lv 4, the throne
+	-- room. The way is from walkthroughs, fitted to the doors and exits the game has here.
+	C04 = { name = "Gittingham Palace", before = 1602,
+		M00 = function()
+			local _, py, pz = player_pos()
+			if py and pz and py < -2.5 and pz > 25 then
+				return {
+					"You are at the front of Gittingham Palace. The way in is straight ahead: South door, in the doors list. Everything else here is behind it.",
+					"Inside, the South part of level 1, the hall splits in two. The right hand corridor leads to the East part, then through its North door into the North part, where six chests are, and on out into the palace grounds: the way on. The left hand corridor leads to the West part and the west half of the North part, which does not reach the chests; its stairs go up to North level 2, with a bookshelf and a way out onto the roof above this door, to a chest with a mini medal.",
+					"The route after that: back through the East part and out into the palace grounds, the rooms off the grounds, up through levels 2 and 3, then up to Goresby-Purrvis at the top. Press the guide key in each part for its steps.",
+				}
+			end
+			return {
+				"The palace grounds, outside. The ground is two long yards, east and west, joined at the south end; ramparts run above them, and the middle is the highest part, with the throne room door at its top.",
+				"Coming out of the East part by the East door: the two passages on the ground at the inner edge of the yards lead into rooms. The east one has a chest with a seed of deftness; the west one has a chest with a dark shield. From there go north through a door to a blue healing light, then take the stairs up to level 2.",
+				"From level 2, leave by its east exit onto the ramparts. Go north round the wall to a chest with a seed of skill, in the items list.",
+				"Then, up in the middle, one of the two doors called door inside, to a room with stairs, two treasure chests and a second door out: that is level 3, with a red chest and a blue one, one of them a mini medal. Go out by its other door and up the central stairs to the top.",
+				"At the top, Lieutenant Goresby-Purrvis stands in front of the door to the throne room. Heal first. Talk to him to fight: his multislash hits everyone, and his upward slice can hit very hard. When he is beaten, the door opens: go through, cross the bridge north and climb the stairs to King Godwyn.",
+				"King Godwyn has two forms. The second attacks twice a turn, uses fire spells and a wave that cancels your buffs: keep healing rather than buffing, and have sage's elixirs ready.",
+			}
+		end,
+		M01 = {
+			"The South part of level 1, the entrance hall. It splits into two corridors. The right hand one, north east, leads to the East door, into the East part: the way on, and the way to the North part's six chests.",
+			"The left hand one, north west, leads to the West door, into the West part, and from there into the west half of the North part, which is walled off from the chests. Its stairs lead up to North level 2: a bookshelf with Secrets of the Supreme Sage, and a way out onto the roof above the front door to a chest with a mini medal. Optional.",
+		},
+		M02 = {
+			"The East part of level 1. Two chests here, in the items list: a mini medal and a reckless necklace.",
+			"The North door, in the north west corner, leads into the east half of the North part, where six chests stand in a walled square open on its east side: a mini medal, a celestial spear and 5000 gold among them. From there, stairs lead up to North level 2, with the book Secrets of the Supreme Sage on a shelf (optional: it starts the quest that opens up the Sage vocation).",
+			"When you are done, the way on is the other door, the one out into the palace grounds. Outside, the two passages on the ground lead into rooms with a seed of deftness and a dark shield, then on to a healing light and the stairs up to level 2.",
+		},
+		M03 = {
+			"The West part of level 1, off the left hand corridor of the entrance hall. Its North door leads into the west half of the North part, which is walled off from the six chests; stairs there lead up to North level 2, with a bookshelf and a way out onto the roof to a chest with a mini medal.",
+			"For the chests and the way on: back out by the exit to the South part, through the entrance hall to its East door, the East part, and that part's North door.",
+		},
+		M04 = function()
+			local px = player_pos()
+			local chests = "Six chests stand in a walled square in the middle, three red and three blue, among them a mini medal, a celestial spear and 5000 gold; the square is open only on its east side."
+			if px and px < -4 then
+				return {
+					"The west half of the North part, where you come in from the West part. " .. chests .. " This half does not lead to them.",
+					"The quick way to them: the stairs up here, to North level 2's west side, and drop through the hole in the floor up there: you land among the chests. Then walk out of their square on its east side and take the east stairs up to North level 2 again, for the bookshelf with Secrets of the Supreme Sage (it starts the quest for the Sage vocation).",
+					"The long way: back out by exit to West, through the entrance hall to the East part, and through its North door: you come in on the east side. Up on North level 2's west side, a door also leads out onto the west rampart, to a chest with a mini medal above the front door.",
+				}
+			end
+			return {
+				"The east half of the North part, where you come in from the East part. " .. chests .. " Open them all from the items list.",
+				"Then go back out by exit to East, and in the East part take its other door, out into the palace grounds: the way on.",
+				"Optional: the stairs up to North level 2's east side, on this side, lead to a bookshelf, Secrets of the Supreme Sage, that starts the quest for the Sage vocation.",
+			}
+		end,
+		M05 = function()
+			local px = player_pos()
+			if px and px < 0 then
+				return {
+					"North level 2, the west side. A big hole in the middle of the floor looks down on the North part's six chests; the bookshelf, with Secrets of the Supreme Sage, is across it on the east side, and no way leads round.",
+					"To get to both: drop through the hole (hole in the floor, in the exits list). You land among the six chests below: open them. Walk out of their square on its east side, then take the stairs up to North level 2's east side; the bookshelf is beside the top. Examine it to start the quest for the Sage vocation.",
+					"The door out onto the palace grounds' west rampart, here on the west side, leads round the wall to a chest with a mini medal, above the front door. Optional.",
+				}
+			end
+			return {
+				"North level 2, the east side. Examine the bookshelf: Secrets of the Supreme Sage, the start of the quest for the Sage vocation (it is in the objects list).",
+				"Nothing here leads on. Take the stairs back down, then exit to East, and in the East part its other door out into the palace grounds.",
+			}
+		end,
+		M06 = {
+			"The rooms off the palace grounds, on the ground floor. One side has a chest with a seed of deftness, the other a chest with a dark shield (the items list).",
+			"Go north through the door to the blue healing light: walk into it to get your HP and MP back. Then the stairs up, to level 2. (After King Godwyn, a priest is here to save with.)",
+		},
+		M07 = {
+			"Level 2. A bookshelf on the west side has recipes; stairs on the east side lead up to more bookshelves with recipes, level 3's north room. Both are optional.",
+			"The way on is the exit on the east side, out onto the ramparts: north round the wall to a chest with a seed of skill, then into the middle by one of the doors to a room with stairs and two treasure chests, up towards Goresby-Purrvis.",
+			"A door here with a shining barrier is kept shut until King Godwyn is beaten; it then leads down to the Oubliette.",
+		},
+		M08 = {
+			"Level 3, in the middle of the palace. A red chest and a blue chest here, one of them a mini medal: go round the room to them.",
+			"Then go out by the other door and up the central stairs to the top, where Goresby-Purrvis guards the throne room door. Heal before you talk to him.",
+		},
+		M09 = {
+			"The way to the throne room. Cross the bridge north and climb the stairs; King Godwyn is at the top. Heal and get ready before you talk to him: two forms, the second attacks twice a turn and cancels your buffs.",
+		},
+	},
+	-- The Realm of the Almighty (X03), chapter 15, before the fyggs are offered
+	X03 = { name = "The Realm of the Almighty", before = 1502,
+		M01 = {
+			"The Realm of the Almighty, the lower part, where the Starflight Express sets you down. The way on is north, up the long glowing stairs: stairs to Realm of the Almighty 2, in the exits list. The doors at the top open as you come.",
+		},
+		M02 = {
+			"The upper part of the Realm: the long stairs up from where you come in, then a square at the top. Straight ahead, north, is the Temple of the Almighty. Go in by its door: Temple of the Almighty door, in the doors list. (The side steps on either side of the door lead into the same hall, but the door is the easy way.)",
+			"Side trips, optional: on the right, east, exit to Small Temple 2, a small temple with three inscriptions on the walls telling the Almighty's story. A guide also tells of a small temple off the west side with a red chest, a white knight's shield.",
+			"The way on is inside the temple: Apus Major, Stella and Sterling wait just inside the door, and the way up is further in, at the north end of the hall.",
+		},
+		M03 = {
+			"The Temple of the Almighty. Apus Major, Stella and Sterling wait just inside the door; talk to them. The way on is up: stairs up to the temple's top floor, the way on, in the exits list. There are two, on the raised sides of the hall, left and right; from whichever side you are on, pick the one you can get to. Up there, walk to the light.",
+		},
+		M04 = {
+			"The temple's top floor, the grassy room. The light is up on the raised platform in the middle, north of the stairs you came up: it is in the objects list. Walk to it. Apus Major gives you the fyggs: examine the light and offer them. A long scene follows, and you are taken back to the Observatory.",
+		},
+		M05 = {
+			"A small temple, off the west side of the Realm's upper part. Its red chest holds a white knight's shield. Then back out the way you came.",
+		},
+		M06 = {
+			"A small temple, off the east side of the Realm's upper part, with three inscriptions on the walls, in the objects list, telling the Almighty's story. Nothing else is here: exit to Realm of the Almighty 2 takes you back out. The way on is the stairs up beside the Temple of the Almighty's door.",
+		},
+	},
 	-- Tywll Cave (D06): the shore and the high ledge outside, the 1st floor with two side caves,
 	-- the 2nd floor in two parts that do not join, the far side, then Cuddiedig Cliff (S05),
 	-- where Lleviathan is. The exits are named in EXIT_NAMES_XY.
@@ -4303,6 +5048,198 @@ DUNGEON_GUIDE = {
 			}
 		end,
 	},
+	-- The Plumbed Depths (D08), under Gleeba, through the well in the Queen's bathing chamber.
+	-- B1 is in three parts: the upper part where you come in; the lower part, reached only
+	-- through the ghost king's room (in by its roof, out by its south door); and a ledge at the
+	-- top of a ladder with the stairs down to B2. Then B2, its ladder down a hole to B3, and the
+	-- boss, the Grand Lizzier (Drak). The names are in EXIT_NAMES_XY and DOOR_NAMES_XY.
+	D08 = { name = "The Plumbed Depths", before = 1104,
+		M02 = {
+			"The Plumbed Depths, B1: the start, under the dried-up well in the Queen's bathing chamber. The way on is north: way on, north, into B1, in the exits list.",
+		},
+		M03 = function()
+			local n = nav_ready()
+			local px, py, pz = player_pos()
+			local R = n and px and reach_region3(n, px, py, pz, {}, 12000, 0.25)
+			local function has(x, z, y) return R and reach_near3(R, n, x, z, y) end
+			if has(-3.5, -17.1, 0.8) and not has(-16.3, -5.8, 0.5) then
+				return { "B1, at the top of the ladder. The way on is the stairs down to B2, in the exits list. Optional: a pot here, in the items list." }
+			end
+			if has(-16.3, -5.8, 0.5) then
+				return {
+					"B1's lower part, out of the ghost king's room. Optional: the red chest to the south west, in the items list, has an enchanted stone.",
+					"North of here, under the stone bridge, is the purple door to the jail, in the doors list. The Magic Key opens it, the key from the red chest in the Mirage Mahal's dome. Inside, the cells are locked; the stairs down, west, to the graves lead to a chest with mythril ore. Optional too.",
+					"The way on is the ladder in the north east, on the wall of a passage reached through the low archway under the stone bridge, east of the king's room: pick ladder, bottom end, in the items list, and auto walk takes you there and climbs it. Or pick the stairs down to B2 in the exits list, and it goes by the ladder. At the top, take the stairs down to B2.",
+				}
+			end
+			return {
+				"B1, the upper part, where you came in. Optional: a barrel and pots along the way, in the items list. Monsters wander here.",
+				"The way on goes through the small room in the middle, where the ghost of the old king is: take the stairs up onto the roof of the ghost king's room, and down into it, the way on, in the exits list. The two pots on its roof are optional.",
+				"The chest, the purple door, the ladder and the stairs to B2 are all in B1's lower part, which the lists say you cannot reach from here: it is only reached through the ghost king's room, out of its south door.",
+			}
+		end,
+		M04 = {
+			"The ghost king's room. Talk to the ghost, in the people list: it is Aqeus, the old king of Gleeba and the Queen's father, who asks you to save her. The bookshelf beside him has alchemy recipes.",
+			"Then go out by the south door, out to B1's lower part, the way on, in the doors list.",
+		},
+		M07 = {
+			"The jail, behind the purple door. The cells are locked and stay shut. Take the stairs down, west, to the graves and a chest, in the exits list: the chest in the north of that room has mythril ore.",
+			"Then come back and go out by the door back out to B1. The way on is the ladder in the north east of B1's lower part, through the low archway under the stone bridge.",
+		},
+		M08 = {
+			"The graves under the jail. The chest in the north of the room, in the items list, has mythril ore. Then take the stairs back up to the jail, and out to B1: the way on is the ladder in the north of B1's lower part.",
+		},
+		M05 = {
+			"B2, the watery floor. The way on is the ladder down the hole to B3, the way on, in the exits list, north of the middle: pick it, and auto walk takes you there and climbs down it.",
+			"Optional chests first, all in the items list: two blue chests in a side room to the south east, a red chest with a mini medal through an archway to the north west, and a red chest with a magic shield through the arch north of the ladder. Barrels to the south east.",
+			"Heal before you climb down: the boss is on B3.",
+		},
+		M06 = {
+			"B3. The Queen is calling for help. The way to the left is blocked: go round the other way, to the north west corner, where the Queen and Drak are.",
+			"Heal everyone first. Drak has grown huge: he is the boss, the Grand Lizzier. He acts once a turn, with Fire Breath on everyone, Intimidating Scream, which can stop someone acting for a turn, and plain attacks. Keep everyone's HP up; Dragon Slash, a sword skill, does extra damage to him.",
+			"After the fight, watch the scene: you get the fifth fygg. Press this again for where the story goes next.",
+		},
+		M09 = {
+			"The boss's room. The boss is the Grand Lizzier, Drak grown huge. He acts once a turn, with Fire Breath on everyone, Intimidating Scream, which can stop someone acting for a turn, and plain attacks. Keep everyone's HP up; Dragon Slash, a sword skill, does extra damage to him.",
+			"After the fight, watch the scene: you get the fifth fygg.",
+		},
+	},
+	-- The Old School (D13), under Swinedimples Academy, down the stairs at the founder's grave
+	D13 = { name = "The Old School", before = 1206,
+		M01 = {
+			"The Old School, B1: a library of tall bookshelves. The way on is the stairs down to B2, the way on, in the exits list, at the far end. The way climbs over the shelves, by stairs made of books and two ladders: pick the stairs and auto walk finds the way, by the ladders where it needs them.",
+			"Optional chests, in the items list: a blue chest; a red chest with a brainy bracer, down a ladder and through a door; and a red chest with a seed of therapeusis, past a wooden plank across the shelves.",
+		},
+		M02 = {
+			"The Old School, B2. Optional: the bookshelves through the door to the west have recipes, and a red chest to the south has an Einh�nder.",
+			"The way on is the open door in the wall past the beds, to the classroom, in the exits list. It is the long way round, through the west: a pot blocks the narrow passage there, and auto walk smashes it on the way. Heal before you go in: the boss is inside.",
+		},
+		M03 = {
+			"The classroom. The missing pupils are being lectured by the ghost of Sir Sternivus Swinedimple, the founder. Talk to the ghost, in the people list, and he becomes the boss, the Dreadmaster.",
+			"He casts Zammle on everyone, Crackle, Double Trouble, which lets him act twice, and Psych Up, which makes his next attack far stronger: heal after it, or defend. Keep everyone's HP up. After the fight you get the last fygg.",
+		},
+	},
+	-- The Bowhole (D14): the hollow outside (D14), the first cave with its three holes (M01),
+	-- four floors down (M02, M04, M05, M06), a short cut room (M03), and the boss's hall (M07).
+	D14 = { name = "The Bowhole", before = 1399,
+		M00 = {
+			"The Bowhole, outside. The way in is the cave mouth at the north end, exit to Cave 2 - in the exits list; Serena's prayer has cleared the barrier there.",
+			"Optional first: three chests to the east, in the items list. The locked door in the north east, Cave 4 - door, opens from inside the cave later, as a short cut back here.",
+		},
+		M01 = {
+			"Cave 2, the first cave. Optional: the ghost at the north end, Dr Earlybird, in the people list, teaches you the party trick Weird Dance.",
+			"The way down is one of three holes in the floor, each in the exits list as exit to Cave 3 -, basement. All three drop to the same floor, so walk into whichever is nearest.",
+		},
+		M02 = {
+			"Cave 3, the first basement. Chests, all in the items list: a few in the north west, a red one with a mini medal; one in the south west; a prayer ring to the south; and gold in the far east.",
+			"Optional short cuts: in the far south east, stairs up to Cave 4 -, a little room with a door out to the hollow by the entrance; open it and it stays open, a quick way back in after a rest. Two doors in the middle of the floor open only from one side, from the north.",
+			"The way on: the stairs down in the north east, exit to Cave 5 - B2 in the exits list.",
+		},
+		M03 = {
+			"Cave 4, the short cut room. One exit goes back down into Cave 3; the other is the door out to the hollow outside, by the entrance. Go through it once and it stays open.",
+		},
+		M04 = {
+			"Cave 5, the second basement. Chests, in the items list: one far to the north, with a holy talisman; one in the north west; and two together in the south east, one with light gauntlets.",
+			"The way on: the stairs down in the south west, exit to Cave 6 - B3 in the exits list.",
+		},
+		M05 = {
+			"Cave 6, the third basement. Chests, in the items list: a blue chest to the north, and a red chest with a gold bar down a side passage in the east.",
+			"Liquid metal slimes turn up on this floor: a lot of experience, but they run, so hit hard and fast. The guides suggest being around level 33 for the boss.",
+			"The way on: the stairs down on the west side, exit to Cave 7 - B4 in the exits list.",
+		},
+		M06 = {
+			"Cave 7, the fourth basement. Go straight north to the building at the far end, exit to Cave 8 - B4 Interior. Heal first: the boss is inside.",
+		},
+		M07 = {
+			"The boss's hall. Examine the stone statue to start the fight with Gadrongo, a beast.",
+			"He acts once a turn. His Ground Pound hits the whole party hard, or one member very hard; Heart Breaker can paralyse; he sometimes uses Burning Breath. Keep one person on healing, and use skills strong against beasts. Sleep, paralysis and the like do not work on him.",
+			"After the fight, examine the pedestal for the Wyrmlight Bow. Then Evac out, go back to Wormwood Creek, and cross the bridge opposite the way in to Wormwood Canyon: stand on the panel there and use the bow.",
+		},
+	},
+	-- The Magmaroo (D16): the game's floors L1 to L6 are its maps Lv 1 to Lv 7 (L1 is M02 and M03,
+	-- L2 is M04, L3 is M05 to M07, L4 M08, L5 M09 and M10, L6 M11), then the summit (M12) and
+	-- Greygnarl's lair (M13).
+	D16 = { name = "The Magmaroo", before = 1499,
+		M02 = {
+			"The Magmaroo, L1. Optional: north east, then east, then south to a way outside, with a blue chest out there.",
+			"The way up: the stairs in the north west, in the exits list.",
+		},
+		M03 = {
+			"Outside on L1: a blue chest, in the items list. Then go back in and take the stairs up in the north west.",
+		},
+		M04 = {
+			"L2. Chests, in the items list: one with 1,500 gold to the north west, across the lava (each step on lava hurts a little); and a seed of defence in the south east corner.",
+			"A red chest with a mini medal stands up on a ledge in the north, where the list says no way there. You get to it from L3: its stairs in the north come down onto that ledge.",
+			"The way on: the stairs to the 4th floor that you can reach, in the exits list. The other one, out of reach, is the way down to the ledge from above.",
+		},
+		M05 = {
+			"L3. Optional: the stairs down in the north go to L2's ledge, with the red chest and its mini medal.",
+			"The way on: south to the way outside. Out there, go west, then south where you can, for a red chest with saint's ashes; then on west to the stairs up to L4.",
+		},
+		M06 = {
+			"L3, past the way outside. Go west; where you can turn south, a red chest with saint's ashes, in the items list. Then on west to the stairs up to L4, in the exits list.",
+		},
+		M07 = {
+			"L3, on the way to L4. The way on is the stairs up to L4, in the exits list. The red chest with saint's ashes is south of the way west, if you have not opened it.",
+		},
+		M08 = {
+			"L4, a tangle of stairs. Left from where you come in, stairs go up onto a high platform; a walkway under it only has pots.",
+			"On the platform, go west and take the stairs down. South, then east down a slope onto the dirt path at the level of the lava, and follow it east to a red chest with a Hades' helm. It is cursed: do not wear it.",
+			"The way on: follow the dirt path back west, past where you came down, then round to the north west and up the next stairs. North across an empty area, past stairs, then down stairs on the right onto another dirt path. Follow it north to stairs up, then east along the top to the stairs up to L5. The walls keep you off the lava; auto walk knows the way.",
+		},
+		M09 = {
+			"L5. Optional: south, past the stairs up, to a room outside at the far south, with a chest of safety boots.",
+			"The way on: the stairs up.",
+		},
+		M10 = {
+			"The room outside on L5: the chest with safety boots, in the items list. Then go back in and take the stairs up.",
+		},
+		M11 = {
+			"L6: go south and out to the summit.",
+		},
+		M12 = {
+			"The summit. Follow the path round, with a blue chest on the way, into the middle to Greygnarl's lair. Heal first.",
+		},
+		M13 = {
+			"Greygnarl's lair. He is a dragon: Fire Breath hits everyone, Blinding Light makes your attacks miss more, and he hits hard. Dragon Slash, a sword skill, does extra damage to him.",
+			"After the fight he will not help. Leave, Zoom back to Upover, and talk to the man in purple armour by the entrance; the story guide has the rest.",
+		},
+	},
+	-- Gerzuun (D12): the ruined village inside Mount Ulzuun (M01), its huts and cellar (M02 to
+	-- M06), and the way to the Bodura grass: the Hidden Passage (M07) and the Depths (M08). No
+	-- boss; the steps stay for the optional chests.
+	D12 = { name = "Gerzuun", before = 99999,
+		M01 = {
+			"Gerzuun, the ruined village inside Mount Ulzuun. You come in at the south east, through the gate Bayarmaa opened. The way to the Bodura grass is the door in the north cave wall: exit to Hidden Passage, in the exits list. Everything else here is optional.",
+			"Optional, on the east side: exit to basement, north of the gate, goes down to the old jail, with two chests: a sober ring and Hephaestus' flame. Exit to Church, further north, has only pots.",
+			"Optional, in the west: exit to Yurt A, in the south west, has two cupboards to search. The Well, at the far west, goes down to a chest, a cupboard and pots. Exit to Gerzuun - Underground Passage, in the far north west, is not a passage, just a small hut, with a red chest with a mini medal, and a cupboard.",
+			"The chests outside are in the items list: some on the ground between the huts, and some a level higher, up on the walkways at the ends of the bridges; a slime crown and a resurrock are among those. Auto walk finds the way up. A chest the list may show by the slanting rock, north of the middle, is not really there: stand on its spot and it is taken off the list.",
+			"When you are ready, go through exit to Hidden Passage, in the north cave wall.",
+		},
+		M02 = {
+			"The Church: a small hut with two pots and nothing else. Go back out by the way out in the exits list.",
+		},
+		M03 = {
+			"The old jail under the village. The cells are locked and stay shut. At the north end of the room, a little to the west of where you came in, are two chests, in the items list: a sober ring and Hephaestus' flame. Then go back up by the way out in the exits list.",
+		},
+		M04 = {
+			"Yurt A: two cupboards to search for something random, and nothing else. Go back out by the way out in the exits list.",
+		},
+		M05 = {
+			"The bottom of the well: a chest, a cupboard and two pots close by, in the items list. Then climb back out by the way out in the exits list.",
+		},
+		M06 = {
+			"A small hut in the north west of the village: a red chest with a mini medal, and a cupboard, both in the items list. Then go back out by the way out in the exits list.",
+		},
+		M07 = {
+			"The Hidden Passage: a long way north. The ghosts of the villagers are here, in the people list; talking to them is optional.",
+			"At the far north end are the stairs down to the Depths, in the exits list. Take them.",
+		},
+		M08 = {
+			"The Depths, the underground spring. No monsters come here. From the stairs, go south to the strange grass by the water, in the items list, and press A at it to pick the Bodura grass.",
+			"Then leave: Evac takes you straight out of Gerzuun, or go back up the stairs, south through the Hidden Passage, and out of the village by the gate in the south east. Take the grass to Batzorig, in the southern Hunters' Yurt.",
+		},
+	},
 	-- Zere Rocks (M07): the slime in the north east house starts the boss, Garth Goyle
 	M07 = { name = "Zere Rocks", before = 803,
 		M00 = {
@@ -4354,6 +5291,90 @@ DUNGEON_GUIDE = {
 		doors = { [7301] = { [8] = "it opens from the inside: you unlock it from the western tower. Go down to the basement, up into the western tower, then south to this door; after that it is a short cut." } },
 	},
 }
+-- The Realm of the Mighty above L6: the discs and the summit, one route for all of them
+do
+	local disc = {
+		"After Hootingham-Gore: east, down the stairs at the end and east again to a chest with a rusty sword; then west to a ladder and up. Up the short ladder to a chest with a spellward circlet, south out of the room, east through a door, up the stairs and the ladder; then west and up the stairs.",
+		"On the next floor go south and walk off the edge of the red carpet: you drop into an air vent. East to a chest with an elfin elixir, then west to Goresby-Purrvis, a boss: wind, blast and darkness hurt him; fire, ice and light barely do.",
+		"After him go north into the palace, east or west up the stairs, and through the middle door. Heal, then talk to Corvus. He attacks twice a turn and builds up tension: light hurts him most. After the scene, go north and examine the sphere: Barbarus, then Corvus again, the last battles of this part.",
+	}
+	for k = 14, 25 do DUNGEON_GUIDE.X04[string.format("M%02d", k)] = disc end
+	-- the summit: the outside of the palace, and the palace
+	DUNGEON_GUIDE.X04.M22 = {
+		"The outside of the palace at the summit, after Goresby-Purrvis. In Doors, middle door, into the palace at the summit: the way on. The two ways in up on the east and west sides are on the ledge by the top door, which you come out on from the palace's top floor.",
+		disc[3],
+	}
+	-- after Corvus at the top of the palace: out of the palace's middle door, a scene, and you are
+	-- by the stairs of light up to the dark sphere (map 4403)
+	DUNGEON_GUIDE.X04.M03 = function()
+		local _, py = player_pos()
+		if story_now() >= 1702 and py and py < 72 then
+			return { "The room under the stairs of light, up the ladder from Disc 5: a dead end, the stairs of light are far above. In Exits, exit to Disc 5, back down the ladder. Then in Disc 5, the one to Disc 1; in Disc 1, the one to Disc 2; in Disc 2, the one to Disc 3; and in Disc 3, the one to the stairs of light, down its ladder. That brings you out by the stairs of light, below the dark sphere." }
+		end
+		if story_now() >= 1702 then
+			return { "The stairs of light, north, up to the dark sphere. In People, Corvus, the boss: auto walk takes you straight up the stairs to it. Heal, then press A at the sphere: Barbarus, then Corvus again, the last battles of this part." }
+		end
+		return disc
+	end
+	DUNGEON_GUIDE.X04.M23 = {
+		"Inside the palace at the summit. Go up the stairs on the east or the west side, then through the middle door at the top, to the palace's top floor. Heal first: Corvus is there. Talk to him; he attacks twice a turn and builds up tension, and light hurts him most.",
+		"After the scene, go north and examine the sphere: Barbarus, then Corvus again, the last battles of this part.",
+	}
+	DUNGEON_GUIDE.X04.M24 = function()
+		if story_now() >= 1702 then
+			return { "Corvus is beaten, for now, and waits for you below. Leave the palace at the bottom: in Doors, door to the outside of the palace at the summit, out onto the ledge by the top door; then in Exits, way into the palace, up on the west side (or east), back in on the ground floor; then in Doors, door to the outside of the palace at the summit, the middle door. Outside a short scene takes you to the stairs of light; in People, Corvus, the boss, is the dark sphere at the top. Heal before you press A at it: Barbarus, then Corvus again." }
+		end
+		return { DUNGEON_GUIDE.X04.M23[1], DUNGEON_GUIDE.X04.M23[2] }
+	end
+	-- back to the dark sphere after Corvus at the top of the palace (beaten, or after a wipe): Disc 1,
+	-- 2, 3, then Disc 3's ladder down to the stairs of light
+	local SPHERE_WAY = {
+		M14 = "Back to the dark sphere: in Exits, exit to Disc 2.",
+		M16 = "Back to the dark sphere: in Exits, the one to Disc 3.",
+		M17 = "Back to the dark sphere: in Exits, the one to the stairs of light, down its ladder.",
+		M19 = "Back to the dark sphere: in Exits, the one to Disc 1; then in Disc 1, the one to Disc 2; in Disc 2, the one to Disc 3; in Disc 3, the one to the stairs of light. The ladder up from here only leads to a dead end under them.",
+	}
+	-- Disc 1, where Hootingham-Gore was: its three exits, as the lists name them
+	DUNGEON_GUIDE.X04.M14 = {
+		"L8, Disc 1, after Hootingham-Gore. A side trip first: in Exits, exit to Disc 5, east; down the stairs at the end and east again to a chest with a rusty sword, then come back. The way on is west: in Exits, exit to Disc 2.",
+		disc[1]:gsub("^After Hootingham%-Gore: east, down the stairs at the end and east again to a chest with a rusty sword; then west", "From Disc 1's exit to Disc 2: west"),
+		disc[2], disc[3],
+	}
+	for k, line in pairs(SPHERE_WAY) do
+		local base = DUNGEON_GUIDE.X04[k]
+		DUNGEON_GUIDE.X04[k] = function()
+			local b = type(base) == "function" and base() or base
+			if story_now() >= 1702 then
+				local t = { line }
+				for _, x in ipairs(b) do t[#t + 1] = x end
+				return t
+			end
+			return b
+		end
+	end
+end
+-- Gittingham Palace after King Godwyn (story 1602): the way down to the Oubliette, from each part
+do
+	local after_way = "Level 2's middle door is reached from level 2's north side, and the way onto that side is up from the ramparts, which the raised middle of the palace grounds does not reach. From the top, go down the central stairs and into level 3 by one of the two doors (door inside, to a room with stairs, two treasure chests and a second door out). In level 3 take the stairs down to level 2's middle walkway, then the door out south, onto the palace grounds' walkway. From there take the passage up on the east or west rampart, into level 2: on its north side, go to the middle door; its shining barrier is gone now. The floor in front of it hurts; the Safe Passage spell stops that, or just walk across quickly. Behind it, stairs lead down to a room with a priest (save there), and from there the way down to the Oubliette. From the ground instead (out of the East part by its East door, into the palace grounds' east yard): walk round to the passage on the ground, into the west room off the palace grounds, then take the stairs up to level 2, by the healing light; that also brings you onto level 2's north side. The outer west rampart, where North level 2's west door comes out, leads to neither."
+	local after = {
+		M09 = { "King Godwyn is beaten. Stella says the Celestrians are held somewhere else in the palace: down in the Oubliette, under it. Take the exit here, back down to the top of the palace grounds.", after_way },
+		M00 = { "King Godwyn is beaten, and the captive Celestrians are down in the Oubliette, under the palace.", after_way },
+		M08 = { "Level 3. Take the stairs down to level 2's middle walkway, then its door out south, onto the palace grounds' walkway; from there take the passage up on the east or west rampart, into level 2, and you come in on its north side. (The other stairs here are in a walled off part with the bookshelves, and the ways out onto the raised middle of the grounds do not reach the ramparts.) On level 2's north side go to the middle door, whose shining barrier is gone now that King Godwyn is beaten. The floor in front of it hurts: Safe Passage stops that, or walk across quickly." },
+		M07 = { "Level 2. The door in the middle is open now that King Godwyn is beaten: go through it, and in the room behind it take the stairs down to level 1's middle, by the priest and the way down to the Oubliette. It is reached from level 2's north side; if you are on the walled in walkway in the middle, go out by its door out south, onto the palace grounds' walkway, and take the passage up on the east or west rampart, into level 2. The floor in front of it hurts; the Safe Passage spell stops that, or just walk across quickly. Behind it, stairs lead down to a room with a priest, where you can save, and then the way down to the Oubliette." },
+		M06 = { "This floor has the priest, to save with, and the way down to the Oubliette, now that King Godwyn is beaten: both are a few steps from the stairs up to level 2, to the room behind its middle door. Heal at the blue healing light first if you can reach it from here, then go down: the captive Celestrians are on the Oubliette's third floor, and the one Aquila asked you to free is at the very bottom." },
+	}
+	local rest = "King Godwyn is beaten, and the captive Celestrians are in the Oubliette, under the palace. Go to level 2's middle door, whose shining barrier is gone now: from the palace grounds, up through level 3 (the doors in the middle of the grounds) and down its stairs to level 2, or up the stairs from the rooms off the grounds."
+	local G = DUNGEON_GUIDE.C04
+	for _, k in ipairs({ "M00", "M01", "M02", "M03", "M04", "M05", "M06", "M07", "M08", "M09" }) do
+		local before_part = G[k]
+		local a = after[k] or { rest }
+		G[k] = function()
+			if story_now() >= 1602 then return a end
+			if type(before_part) == "function" then return before_part() end
+			return before_part
+		end
+	end
+end
 function dungeon_guide()
 	-- (the map's own number says which part it is: the code in memory is the file's, and the
 	-- eastern tower's file is "D03M02")
@@ -4401,6 +5422,82 @@ end
 -- each press: the next step of the part of the dungeon you are in; after the last one, the
 -- story's next step; then round again. A new part starts from its first step.
 guide_press = { code = nil, n = 0 }
+-- The walkthrough names exits and doors as the lists read them: after each one it names, where
+-- it is in that list from where you stand ("Exits, 7 of 8"). The lists go nearest first, so the
+-- numbers are worked out each time a step is read.
+function guide_numbers(text)
+	if not NEARBY_IN_CATEGORY then return nil end
+	local found = {}
+	for ci, cname in ipairs(CATEGORIES) do
+		if cname == "Exits" or cname == "Doors" or cname == "Items" then
+			local l = NEARBY_IN_CATEGORY(ci)
+			-- (the part before the first comma, when nothing else in the list starts the same:
+			-- "way into the room off the walled garden", "treasure chest 4" when it is opened)
+			local heads = {}
+			local nns = {}
+			for _, it in ipairs(l) do
+				local h = (it.label or ""):match("^([^,]+)") if h then heads[h] = (heads[h] or 0) + 1 end
+				local n2 = (it.label or ""):match("^(.-) %d+$") or (it.label or ""):match("^(.-) %d+,")
+				if n2 then nns[n2] = (nns[n2] or 0) + 1 end
+			end
+			for k, it in ipairs(l) do
+				local keys = {}
+				local lab = it.label or ""
+				keys[#keys + 1] = lab
+				local short = lab:gsub(", it goes %a+$", "")
+				if short ~= lab then keys[#keys + 1] = short end
+				-- (several alike, numbered "exit to Disc 2 1", "exit to Disc 2 2": the text names them
+				-- without the number, and each gets its place)
+				local nn = lab:match("^(.-) %d+$") or lab:match("^(.-) %d+,")
+				if nn and #nn >= 8 and (nns[nn] or 0) >= 2 then
+					local a, b = text:find(nn, 1, true)
+					-- (not when the text goes on with a number of its own: "treasure chest 4",
+					-- "exit to Disc 2")
+					if a and not text:sub(b + 1, b + 1):match("[%w]") and not text:sub(b + 1, b + 3):match("^ %d") then keys[#keys + 1] = nn end
+				end
+				local hd = lab:match("^([^,]+)")
+				if hd and hd ~= lab and heads[hd] == 1 and #hd >= 14 then
+					-- (only where the text does not go on with more of a longer name)
+					local a, b = text:find(hd, 1, true)
+					if a and not text:sub(b + 1, b + 1):match("[%w]") then keys[#keys + 1] = hd end
+				end
+				-- (named by where it leads: "the one to L5", "the stairs up to L5")
+				local f = X04_FLOORS and it.kind == 0 and X04_FLOORS[it.id]
+				if f then
+					for _, pre in ipairs({ "the one to ", "the ones to ", "the stairs up to ", "the stairs down to ", "the exits to " }) do keys[#keys + 1] = pre .. f end
+				end
+				for _, key in ipairs(keys) do
+					if #key >= 8 then
+						local a, b = text:find(key, 1, true)
+						if a then
+							found[b] = found[b] or { cat = cname, n = #l, idx = {} }
+							local fb = found[b]
+							if fb.cat == cname then
+								local dup = false
+								for _, x in ipairs(fb.idx) do if x == k then dup = true end end
+								if not dup then fb.idx[#fb.idx + 1] = k end
+							end
+							break
+						end
+					end
+				end
+			end
+		end
+	end
+	local ends = {}
+	for b in pairs(found) do ends[#ends + 1] = b end
+	if #ends == 0 then return nil end
+	table.sort(ends, function(x, y) return x > y end)
+	for _, b in ipairs(ends) do
+		local fb = found[b]
+		table.sort(fb.idx)
+		local nums = {}
+		for _, x in ipairs(fb.idx) do nums[#nums + 1] = tostring(x) end
+		local ns = #nums > 1 and (table.concat(nums, ", ", 1, #nums - 1) .. " and " .. nums[#nums]) or nums[1]
+		text = text:sub(1, b) .. " (" .. fb.cat .. ", " .. ns .. " of " .. fb.n .. ")" .. text:sub(b + 1)
+	end
+	return text
+end
 function say_guide()
 	local part, g, code = dungeon_guide()
 	if part then
@@ -4413,6 +5510,7 @@ function say_guide()
 			if code_unlocked_shortcut(g) and text:find("walk into it from this side to unlock it", 1, true) then
 				text = "They bring you out on the walkway behind the double door, which is unlocked now: your short cut back to the ruins and Zere."
 			end
+			do local okn, t2 = pcall(guide_numbers, text) if okn and t2 then text = t2 end end
 			local head = (i == 1 and (g.name .. " walkthrough, ") or "") .. "step " .. i .. " of " .. #part .. ". "
 			local tail = ""
 			if i == #part then
@@ -4436,6 +5534,33 @@ function say_guide()
 	if #doors > 0 then parts[#parts + 1] = "Locked doors here: " .. table.concat(doors, " ") end
 	say(table.concat(parts, " "), true)
 end
+-- the Gortress' steps, all its parts alike
+function gortress_steps()
+	local now = story_now()
+	if now <= 1404 then
+		return {
+			"The Gortress, the Empire's prison. Your companions have been taken, so you are on your own for now. In your cell, examine the cell door, then talk to the prisoner next door. After a night's sleep, leave the cell, go in at the door of the small tower in the middle, and up the stairs.",
+			"Up top, Sterling waits at the end of the bridge and joins you. On the left of the bridge, a priest saves your game, and a shifty-looking man sells items.",
+			"Sterling shows you round. Go to each of these for a short scene: the guards in the south corner; the gallows, north of the pit of cells; the slaves at work in the east corner, with their guard; the graveyard in the west corner; and up the stairs in the north, the glowing wall. Sterling has you walk through it: the Empire's mark on you lets you pass.",
+			"When you have seen them all, talk to Sterling by the bridge and tell him you are ready to work. Back in the cells he tells you his plan to escape: agree to help him.",
+		}
+	elseif now == 1405 then
+		return {
+			"Sterling has told you his plan. Next morning, go up to the main area: a prisoner is being led to the gallows in the north. Sterling goes for the guard, then tells you how to beat the glowing walls: turn off the machine that makes them, at the top of the watchtower.",
+			"First get your companions back. Leave by the exit in the south; the Gortress is now on your Zoom list. Zoom to Stornway, talk to Patty in the Quester's Rest and call your friends back into the party, then Zoom back to the Gortress.",
+		}
+	end
+	return {
+		"The break out. With your companions back, go to the watchtower in the north corner. Leave its lower door for now: go up the stairs, through the door, and up the next stairs.",
+		"At the top, a soldier guards the machine that makes the glowing walls. Beat him, a Lethal Armour, then examine the machine to turn it off. There is nothing else up there: go back down and outside.",
+		"Sterling goes in at the tower's lower door to free the prisoners: follow him. A blue light in a corner heals you all, and the priest outside saves your game. Downstairs, the bookshelves on the left teach you alchemy recipes.",
+		"Boss: Goreham-Hogg, in the throne room in the middle of that floor. He is a huge pig who hits hard and can psyche himself up; heal at the blue light before you go in. He drops a tough guy tattoo.",
+		"In the throne room are two red chests. Sterling takes a whistle from one; the other holds the Ultimate Key, which opens every lock in the Gortress, and later many other locked doors in the world.",
+		"Go left out of the throne room and down the stairs, and walk up to Sterling. Unlock each of the four cells there and examine the cocoon inside each to free who is in it. When all four are free, talk to Sterling.",
+		"Optional, with the Ultimate Key: back in your old block of cells, every cell opens now. In one of them, examining a skull finds a mini medal.",
+	}
+end
+for _, k in ipairs({ "M00", "M01", "M02", "M03", "M04", "M05", "M06", "M07" }) do DUNGEON_GUIDE.S07[k] = gortress_steps end
 -- Brigadoom's short cut: the door's lock rule says flag 126 opens it
 function code_unlocked_shortcut(g)
 	if g.name ~= "Brigadoom" then return false end
@@ -4573,6 +5698,11 @@ function name_doors(ds)
 	local named = {}
 	for _, d in ipairs(ds) do if d.dest_label then d.label = d.dest_label named[#named + 1] = d end end
 	rename_doors(ds)
+	-- the Observatory's 1st floor: a hall with ten doors round it, and ten rooms that the game
+	-- keeps on one map. In the hall, say which door each is, counted from the way in at the
+	-- south ("2nd door on the left, a room with bookshelves"); in the rooms, the door of the
+	-- one you are in is the door back to the hall, and the other rooms' doors are left out.
+	pcall(observatory_doors, ds)
 	-- the same name twice or more: say where each one is (among the ones you can walk to, and
 	-- apart from that among the ones in other rooms)
 	if reach_mark then pcall(reach_mark, ds) end
@@ -4724,6 +5854,39 @@ local function build_nearby()
 			end
 		end
 	end
+	-- Everything else with the same name gets a number each too ("treasure chest 1", "treasure
+	-- chest 2, opened", "exit to Gittingham Palace 1"), the same number for the same thing while
+	-- you are here: monsters by their place in the game's list, the rest by where they are.
+	-- (", opened" does not make a name different: the number stays when a chest is opened.)
+	do
+		local groups = {}
+		for _, it in ipairs(list) do
+			local person = it.obj and not it.thing and not it.item and not it.monster
+			if it.label and not person and not it.mark then
+				-- (a thing kept from one list to the next: start again from its own name)
+				if not it.nb_base or it.label ~= it.nb_label then it.nb_base = it.label end
+				local key = it.nb_base:gsub(", opened$", "")
+				local g = groups[key] or {}
+				groups[key] = g
+				g[#g + 1] = it
+			end
+		end
+		for _, g in pairs(groups) do
+			if #g > 1 then
+				table.sort(g, function(a, b)
+					if a.obj and b.obj and a.obj ~= b.obj then return a.obj < b.obj end
+					if math.abs(a.x - b.x) > 0.05 then return a.x < b.x end
+					return a.z < b.z
+				end)
+				for k, it in ipairs(g) do
+					local base = it.nb_base
+					local head, tail = base:match("^(.-)(, .*)$")
+					it.label = head and (head .. " " .. k .. tail) or (base .. " " .. k)
+					it.nb_label = it.label
+				end
+			end
+		end
+	end
 	for _, it in ipairs(list) do it.d = math.sqrt((it.x - px) ^ 2 + (it.z - pz) ^ 2) end
 	if reach_mark then reach_mark(list) end
 	-- things you can walk to first, nearest first; then the ones in other rooms
@@ -4743,7 +5906,9 @@ local function announce_selected()
 	it.code = here_code()
 	-- (a chest up a vine: auto walk climbs there, so not "no way there")
 	local how = ", no way there from here"
-	if it.unreachable and item_note(it) then how = ", " .. item_note(it)
+	if x04_garden_via(it) then how = ", through the room off the walled garden"
+	elseif it.unreachable and item_note(it) then
+		how = ", " .. ((it.item or it.kind == 0) and ladder_route_known(it) and "by ladders, " or "") .. item_note(it)
 	elseif it.unreachable and (it.item or it.kind == 0) and ladder_route_known(it) then how = ", by ladders" end
 	if it.elsewhere then say(it.label .. ". " .. selected .. " of " .. #nearby) return end
 	say(it.label .. ", " .. directions_to(it.x, it.z) .. (it.unreachable and ((it.level and ", " .. it.level or "") .. how) or "") .. ". " .. selected .. " of " .. #nearby)
@@ -4886,12 +6051,31 @@ function sea_avoid(px, pz)
 	local out = {}
 	local n = nav_ready()
 	if not n or u16(MAPID) ~= 10000 then return out end
+	-- (each bit of coast in short pieces, a box round each: one box round a long slanting bit of
+	-- coast covered a wide stretch of sea besides, and closed the channel west of Swinedimples
+	-- on the way to Batsureg)
+	local seen = {}
 	for _, w in ipairs(n.walls or {}) do
 		if w.land and w.land ~= 54 and w.land ~= SEA_LAND_TARGET then
-			local b = { x0 = math.min(w[1], w[3]) - 1.2, x1 = math.max(w[1], w[3]) + 1.2,
-			            z0 = math.min(w[2], w[4]) - 1.2, z1 = math.max(w[2], w[4]) + 1.2, pad = 0 }
-			-- (not one you are in already: just setting off from it)
-			if not (px > b.x0 and px < b.x1 and pz > b.z0 and pz < b.z1) then out[#out + 1] = b end
+			local x1, z1, x2, z2 = w[1], w[2], w[3], w[4]
+			if x1 > x2 or (x1 == x2 and z1 > z2) then x1, z1, x2, z2 = x2, z2, x1, z1 end
+			local key = string.format("%.1f %.1f %.1f %.1f", x1, z1, x2, z2)
+			if not seen[key] then
+				seen[key] = true
+				local len = math.sqrt((x2 - x1) ^ 2 + (z2 - z1) ^ 2)
+				local k = math.max(1, math.ceil(len / 1.5))
+				-- (most of a step and a bit clear: with more, a route through a narrow channel was
+				-- searched for in vain for half a minute before the ship moved)
+				local pd = SEA_AVOID_PAD or 0.9
+				for j = 0, k - 1 do
+					local ax, az = x1 + (x2 - x1) * j / k, z1 + (z2 - z1) * j / k
+					local bx, bz = x1 + (x2 - x1) * (j + 1) / k, z1 + (z2 - z1) * (j + 1) / k
+					local b = { x0 = math.min(ax, bx) - pd, x1 = math.max(ax, bx) + pd,
+					            z0 = math.min(az, bz) - pd, z1 = math.max(az, bz) + pd, pad = 0 }
+					-- (not one you are in already: just setting off from it)
+					if not (px > b.x0 and px < b.x1 and pz > b.z0 and pz < b.z1) then out[#out + 1] = b end
+				end
+			end
 		end
 	end
 	return out
@@ -5064,11 +6248,12 @@ local function nearby_in_category(cat)
 	local all = build_nearby()
 	local out = {}
 	for _, it in ipairs(all) do
-		if category_of(it) == CATEGORIES[cat] then out[#out + 1] = it end
+		if category_of(it) == CATEGORIES[cat] and not (it.hide_away and it.unreachable) then out[#out + 1] = it end
 	end
 	return out
 end
 
+NEARBY_IN_CATEGORY = nearby_in_category
 local function step_nearby(delta)
 	nearby = nearby_in_category(category)
 	if #nearby == 0 then
@@ -5125,6 +6310,15 @@ end
 -- The game's own collision walls for every map come from dq9-access-maps.bin (taken from the
 -- ROM). With them the script plans a real route around cliffs, fences and houses.
 NAV_FILE = DIR .. "dq9-access-maps.bin"
+-- Wormwood Creek: the lane north from the top of the slope in the middle of the village, to
+-- the item shop and the inn, has walls but no floor in the map file; you walk it level with the
+-- top of the slope.
+-- The Magmaroo's L4: the lava lake below the walkways is floor in the map file, and the
+-- route went down into it, where the game stops you at the edge.
+FLOOR_SKIP_BELOW = {}
+FLOOR_FILL = {
+	M12A0000 = { { -3.0, 7.5, -20.6, -4.4, 1.7 } },
+}
 local nav_index = nil          -- name -> { off, n }
 local nav = nil                -- walls and floors of the current map
 local nav_cache = nil
@@ -5216,7 +6410,10 @@ function nav_build(name)
 		local ny = v[10] / 4096
 		local sc = e.scale
 		local x1, z1, x2, z2, x3, z3 = v[1] / sc, v[3] / sc, v[4] / sc, v[6] / sc, v[7] / sc, v[9] / sc
-		if ny >= 0.5 then
+		local low = FLOOR_SKIP_BELOW[name] and (v[2] + v[5] + v[8]) / 3 / sc < FLOOR_SKIP_BELOW[name]
+		if ny >= 0.5 and low then
+			-- (a lava lake you cannot step down into)
+		elseif ny >= 0.5 then
 			local tri = { x1, z1, x2, z2, x3, z3, v[2] / sc, v[5] / sc, v[8] / sc }
 			n.nfloors = n.nfloors + 1
 			bucket_add(n.fb, math.min(x1, x2, x3), math.min(z1, z2, z3), math.max(x1, x2, x3), math.max(z1, z2, z3), tri)
@@ -5251,6 +6448,15 @@ function nav_build(name)
 				           math.max(w[1], w[3]) + 0.8, math.max(w[2], w[4]) + 0.8, w)
 				end
 			end
+		end
+	end
+	-- ground the map file has no floor for, where the game keeps you at the height you came in
+	-- at: a flat box, x0 x1 z0 z1 and the height
+	for _, fb in ipairs(FLOOR_FILL[name] or {}) do
+		local x0, x1, z0, z1, y = fb[1], fb[2], fb[3], fb[4], fb[5]
+		for _, tri in ipairs({ { x0, z0, x1, z0, x1, z1, y, y, y }, { x0, z0, x1, z1, x0, z1, y, y, y } }) do
+			n.nfloors = n.nfloors + 1
+			bucket_add(n.fb, x0, z0, x1, z1, tri)
 		end
 	end
 	return n
@@ -5429,7 +6635,7 @@ end
 
 -- A* over a half-step grid. Runs a little each frame (it is a coroutine) so the game never stalls:
 -- at most about 5 milliseconds of planning per frame.
-PLAN_SLICE = 0.006
+PLAN_SLICE = 0.004
 plan_clock = nil
 function plan_resume(co)
 	plan_clock = os.clock and os.clock() or nil
@@ -5562,6 +6768,17 @@ function floor_heights(n, x, z)
 			end
 		end
 	end
+	-- a floor with another one just above it has no room to stand: the lava lake under the
+	-- Magmaroo's walkways is floor in the map file a step below them
+	if #out > 1 then
+		local keep = {}
+		for _, y in ipairs(out) do
+			local room = true
+			for _, y2 in ipairs(out) do if y2 - y > 0.45 and y2 - y < 1.2 then room = false end end
+			if room then keep[#keep + 1] = y end
+		end
+		out = keep
+	end
 	return out
 end
 function floor_near(n, x, z, h, reach)
@@ -5597,12 +6814,14 @@ function wall_span_at(w, x, z)
 	return lo, hi
 end
 -- (a wall that starts a little above your head is not in the way: the Bad Cave's walls along the
--- ledge above you start just under where the band used to end)
+-- ledge above you start just under where the band used to end, and the archway under the stone
+-- bridge in the Plumbed Depths has its top 1.14 above the floor, which you walk under)
+WALL_BAND_TOP = 1.1
 function wall_in_band(w, h, x, z)
-	if w[5] >= h + 1.35 or w[6] <= h + 0.3 then return false end
+	if w[5] >= h + WALL_BAND_TOP or w[6] <= h + 0.3 then return false end
 	if not x then return true end
 	local lo, hi = wall_span_at(w, x, z)
-	return lo < h + 1.35 and hi > h + 0.3
+	return lo < h + WALL_BAND_TOP and hi > h + 0.3
 end
 function clear_at3(n, x, z, h, clear)
 	local k = math.floor(x / NB) * 100000 + math.floor(z / NB)
@@ -5666,6 +6885,34 @@ function in_avoid(avoid, x, z, h, pad)
 	return false
 end
 STEP_RISE = 0.6
+-- Whether a step between floors at heights h and nh goes under a floor: the lower of the two
+-- spots (its floors in lof) has another floor over it, above the lower but no higher than a step
+-- above the upper: a ramp's surface over the ground beneath it. You can't step off a ramp onto
+-- the floor under it (the way into the Realm of the Mighty's L1: the ramp up to the east
+-- terrace, said to lead down under itself to the ground beyond), nor off a terrace onto a lower
+-- floor that runs on under its edge.
+function step_under(lof, h, nh)
+	local lo, hi = math.min(h, nh), math.max(h, nh)
+	if hi - lo < 0.35 then return false end
+	for _, f in ipairs(lof) do
+		if f > lo + 0.7 and f <= hi + STEP_RISE then return true end
+	end
+	return false
+end
+-- Whether the floor goes on from height h to nh between two spots: within a step, or a steep
+-- slope that runs on smoothly between them (the floor halfway is halfway up), not a ledge. The
+-- Realm of the Mighty's Exterior 3: a sloping roof down to a chest, steeper than a step per
+-- half pace, that you walk straight down.
+function rise_ok(n, x0, z0, h, x1, z1, nh, d3)
+	local dh = math.abs(nh - h)
+	if dh <= STEP_RISE * d3 then return true end
+	if dh > 0.95 * d3 then return false end
+	local mid = (h + nh) / 2
+	for _, f in ipairs(floor_heights(n, (x0 + x1) / 2, (z0 + z1) / 2)) do
+		if math.abs(f - mid) < 0.12 then return true end
+	end
+	return false
+end
 function line_ok3(n, x0, z0, h0, x1, z1, clear, avoid, h1)
 	local d = math.sqrt((x1 - x0) ^ 2 + (z1 - z0) ^ 2)
 	local steps = math.max(1, math.ceil(d / 0.3))
@@ -5769,6 +7016,9 @@ function find_path3(n, sx, sy, sz, gx, gz, gy, clear, budget, avoid)
 				coroutine.yield()
 				plan_clock = os.clock and os.clock()
 			end
+			local sck = (i + 20000) * 40000 + (j + 20000)
+			local src_fhs = fh_memo[sck]
+			if not src_fhs then src_fhs = floor_heights(n, i * C, j * C) fh_memo[sck] = src_fhs end
 			for _, d in ipairs(NEIGH) do
 				local ni, nj = i + d[1], j + d[2]
 				local x, z = ni * C, nj * C
@@ -5782,7 +7032,8 @@ function find_path3(n, sx, sy, sz, gx, gz, gy, clear, budget, avoid)
 						ok_here = clear_at3(n, x, z, nh, clear)
 						clear_memo[ck * 64 + (math.floor(nh * 2 + 0.5) % 64)] = ok_here
 					end
-					if math.abs(nh - h) <= STEP_RISE * d[3] and ok_here
+					if ok_here and rise_ok(n, i * C, j * C, h, x, z, nh, d[3])
+						and not step_under(nh < h and fhs or src_fhs, h, nh)
 						and not wall_between3(n, i * C, j * C, x, z, math.max(h, nh))
 						and not in_avoid(avoid, x, z, nh, 0.6) then
 						local nk = key(ni, nj, nh)
@@ -5846,6 +7097,9 @@ function stairs_mark(list)
 				local name = (d.label:gsub("^exit to ", ""))
 				if name == "exit" or name == "passage" then name = nil end
 				if name == "exit outside" then name = "the outside" end      -- not "stairs up to exit outside"
+				-- (not "stairs to exit inside, to the next room")
+				local inside = name and name:match("^exit inside, to (.+)$")
+				if inside then name = inside end
 				local mid = sum / n
 				local way = ""
 				if py and mid > py + 1 then way = " up" elseif py and mid < py - 1 then way = " down" end
@@ -5936,6 +7190,24 @@ function avoid_list(tx, tz, px, pz)
 			                      y0 = d.fy and d.fy - 0.5, y1 = d.fy and d.fy + 2.0, pad = 0.05 }
 		end
 	end
+	-- a door that takes you to another map, standing in an open doorway with no box of its own
+	-- (the Realm of the Mighty's left door into L1, with a chest just behind it in the map):
+	-- walking through it takes you away, so keep out of the doorway unless it is where you are
+	-- going
+	-- (only there: elsewhere a door at the end of a narrow way, Exterior 3's door back into Disc
+	-- 5 at the end of the roof, came out unreachable, its own box filling the way to it)
+	local here_id = u16(MAPID)
+	for _, d in ipairs(here_id == 4400 and town_doors() or {}) do
+		local mine = tx and math.abs(d.x - tx) < 0.3 and math.abs(d.z - tz) < 0.3
+		if not mine and d.id and d.id ~= here_id and MAPIDS[d.id] then
+			local dd = math.sqrt((d.x - px) ^ 2 + (d.z - pz) ^ 2)
+			local rx, rz = math.max(0.9, math.min(2.5, d.sx or 0)), math.max(0.9, math.min(2.5, d.sz or 0))
+			if dd > math.max(rx, rz) + 0.4 then
+				avoid[#avoid + 1] = { x0 = d.x - rx, x1 = d.x + rx, z0 = d.z - rz, z1 = d.z + rz,
+				                      y0 = d.fy and d.fy - 0.5, y1 = d.fy and d.fy + 2.0, pad = 0.05 }
+			end
+		end
+	end
 	for _, b in ipairs(sea_avoid(px, pz)) do avoid[#avoid + 1] = b end
 	-- on the way to something: the other chests, pots and barrels are in the way too (the map's
 	-- walls do not have them). A chest next to the one you want, in a row, was walked into.
@@ -5944,8 +7216,12 @@ function avoid_list(tx, tz, px, pz)
 	end
 	return avoid
 end
+-- pots and barrels auto walk smashed on the way (this visit to this map): no longer in the way
+SMASHED, SMASHED_MAP = {}, nil
+function smashed_key(x, z) return math.floor(x * 4 + 0.5) .. ":" .. math.floor(z * 4 + 0.5) end
 function things_in_way(tx, tz, px, pz)
 	local out = {}
+	if SMASHED_MAP ~= u16(MAPID) then SMASHED, SMASHED_MAP = {}, u16(MAPID) end
 	local py = select(2, player_pos())
 	for _, it in ipairs(map_items()) do
 		-- (one on another level is no obstacle; the straight line check does not look at heights)
@@ -5953,9 +7229,9 @@ function things_in_way(tx, tz, px, pz)
 		local level = (not (it.fy and py) or math.abs(it.fy - py) < 1.5) and it.gkind ~= 9
 		local mine = not level or tx and math.abs(it.x - tx) < 0.3 and math.abs(it.z - tz) < 0.3
 		local here = math.abs(it.x - px) < 0.6 and math.abs(it.z - pz) < 0.6
-		if not mine and not here then
+		if not mine and not here and not SMASHED[smashed_key(it.x, it.z)] then
 			out[#out + 1] = { x0 = it.x - 0.4, x1 = it.x + 0.4, z0 = it.z - 0.4, z1 = it.z + 0.4,
-				y0 = it.fy, y1 = it.fy and (it.fy + 1.0), pad = 0.15, thing = true }
+				y0 = it.fy, y1 = it.fy and (it.fy + 1.0), pad = 0.15, thing = true, cx = it.x, cz = it.z, label = it.label }
 		end
 	end
 	-- and people standing close by: the walls do not show them, and two of them either side of you
@@ -6009,13 +7285,93 @@ function reach_key(i, j) return (i + 20000) * 40000 + (j + 20000) end
 function reach_region(n, px, py, pz, shut)
 	local C = REACH_CELL
 	local si, sj = math.floor(px / C + 0.5), math.floor(pz / C + 0.5)
-	local R = shut and REACH_SHUT or REACH
+	local R = REACH
+	if shut then R = REACH_SHUT end
+	-- (kept for a while only: one worked out as you arrived at the Magmaroo's summit, mid-scene,
+	-- had the rest of the summit cut off, and kept saying "no way there" after it)
+	-- (nor one worked out in the first three seconds in a place: you are still standing in the
+	-- way in, and the Gortress' people all came out "no way there" until it was worked out again)
+	reach_map_tick()
 	if R and R.n == n and math.abs((R.py or 0) - (py or 0)) < 1.5 then
+		local inside = R.truncated and (px - R.x) ^ 2 + (pz - R.z) ^ 2 < 64
 		for di = -1, 1 do for dj = -1, 1 do
-			if R.cells[reach_key(si + di, sj + dj)] then return R end
+			if R.cells[reach_key(si + di, sj + dj)] then inside = true end
 		end end
-		if R.truncated and (px - R.x) ^ 2 + (pz - R.z) ^ 2 < 64 then return R end
+		if inside then
+			local arriving = frame - (REACH_MAP_FRAME or 0) <= 180
+			local early = (R.at or 0) - (REACH_MAP_FRAME or 0) <= 180
+			-- (while you are still arriving, one worked out a moment ago is kept)
+			if arriving and frame - (R.at or 0) < 30 then return R end
+			-- (an old one is kept while a fresh one is worked out a little each frame, so the
+			-- lists don't stall the game)
+			if not arriving and not early then
+				if frame - (R.at or 0) >= 900 then reach_refresh(n, px, py, pz, shut) end
+				return R
+			end
+		end
 	end
+	return reach_compute(n, px, py, pz, shut)
+end
+-- the map you are on, and when you came to it
+function reach_map_tick()
+	-- (not in a battle or a fade: the battle's own map in between is not arriving somewhere new,
+	-- and the way you can walk would be worked out again after every fight)
+	if in_battle() or fading() then return end
+	local mid = u16(MAPID)
+	if mid ~= REACH_MAPID then
+		REACH_MAPID, REACH_MAP_FRAME = mid, frame
+		REACH_JOB = nil
+	end
+end
+-- working out where you can walk again, a little each frame
+REACH_JOB = nil
+function reach_refresh(n, px, py, pz, shut)
+	if REACH_JOB then return end
+	REACH_JOB = { n = n, map = REACH_MAPID, co = coroutine.create(function() return reach_compute(n, px, py, pz, shut) end) }
+end
+REACH_PRE_AT = -1000
+function reach_job_step()
+	local J = REACH_JOB
+	if not J then
+		-- worked out ahead, a few seconds after you arrive (or when you have walked out of the
+		-- part worked out), so the lists don't have to stop and work it out
+		if frame % 10 ~= 0 or frame - REACH_PRE_AT < 300 then return end
+		if frame - (REACH_MAP_FRAME or 0) <= 190 or frame - code_changed_frame < 150 or fading() or in_battle() or (walk_g and walk_g()) then return end
+		local n = nav_ready()
+		if not n or n.reach_big then return end
+		local px, py, pz = player_pos()
+		if not px then return end
+		local R = REACH
+		if R and R.n == n and (R.at or 0) - (REACH_MAP_FRAME or 0) > 180 and math.abs((R.py or 0) - py) < 1.5 then
+			if R.truncated then return end
+			local C = REACH_CELL
+			local si, sj = math.floor(px / C + 0.5), math.floor(pz / C + 0.5)
+			for di = -1, 1 do for dj = -1, 1 do
+				if R.cells[reach_key(si + di, sj + dj)] then return end
+			end end
+		end
+		REACH_PRE_AT = frame
+		reach_refresh(n, px, py, pz, false)
+		REACH_JOB.pre = true
+		return
+	end
+	if J.map ~= REACH_MAPID or nav_ready() ~= J.n then REACH_JOB = nil return end
+	plan_clock = os.clock and os.clock() or nil
+	REACH_IN_JOB = true
+	local ok = coroutine.resume(J.co)
+	REACH_IN_JOB = false
+	if not ok or coroutine.status(J.co) == "dead" then
+		REACH_JOB = nil
+		-- (too big to work out in one go: a field, worked out the other way)
+		if ok and J.pre and REACH and REACH.truncated and REACH.n == J.n then
+			J.n.reach_big = true
+			local px, py, pz = player_pos()
+			if px then pcall(reach_big_get, J.n, px, py, pz) end
+		end
+	end
+end
+function reach_compute(n, px, py, pz, shut)
+	local C = REACH_CELL
 	n.py = py
 	local avoid = avoid_list(nil, nil, px, pz)
 	if shut then
@@ -6075,8 +7431,11 @@ function reach_region(n, px, py, pz, shut)
 			end
 		end
 		if count > REACH_MAX then truncated = true break end
+		if REACH_IN_JOB and count % 32 == 0 and plan_clock and os.clock() - plan_clock > PLAN_SLICE and coroutine.isyieldable() then
+			coroutine.yield()
+		end
 	end
-	local res = { n = n, cells = cells, py = py, x = px, z = pz, truncated = truncated, count = count }
+	local res = { n = n, cells = cells, py = py, x = px, z = pz, truncated = truncated, count = count, at = frame }
 	if shut then REACH_SHUT = res else REACH = res end
 	return res
 end
@@ -6100,14 +7459,19 @@ function reach_region3(n, px, py, pz, avoid, maxc, room)
 		return f
 	end
 	local start = nil
-	for r = 0, 2 do
-		for di = -r, r do for dj = -r, r do
-			if not start then
-				for _, h in ipairs(fhs_at(si + di, sj + dj)) do
-					if not start and math.abs(h - sh) < 1.0 and clear_at3(n, (si + di) * C, (sj + dj) * C, h, room) then start = { si + di, sj + dj, h } end
+	-- (first a spot on your side of any wall: at the foot of the Old School library's ladder,
+	-- right against the wall it hangs on, the nearest spot of the grid is the far side of it)
+	for pass = 1, 2 do
+		for r = 0, 2 do
+			for di = -r, r do for dj = -r, r do
+				if not start then
+					for _, h in ipairs(fhs_at(si + di, sj + dj)) do
+						if not start and math.abs(h - sh) < 1.0 and clear_at3(n, (si + di) * C, (sj + dj) * C, h, room)
+							and (pass == 2 or not wall_between3(n, px, pz, (si + di) * C, (sj + dj) * C, math.max(h, sh))) then start = { si + di, sj + dj, h } end
+					end
 				end
-			end
-		end end
+			end end
+		end
 	end
 	if not start then REACH = nil return nil end
 	seen[k3(start[1], start[2], start[3])] = true
@@ -6122,7 +7486,8 @@ function reach_region3(n, px, py, pz, avoid, maxc, room)
 			local x, z = ni * C, nj * C
 			for _, nh in ipairs(fhs_at(ni, nj)) do
 				local k = k3(ni, nj, nh)
-				if not seen[k] and math.abs(nh - h) <= STEP_RISE * d[3] then
+				if not seen[k] and rise_ok(n, i * C, j * C, h, x, z, nh, d[3])
+					and not step_under(nh < h and fhs_at(ni, nj) or fhs_at(i, j), h, nh) then
 					if clear_at3(n, x, z, nh, room) and not wall_between3(n, i * C, j * C, x, z, math.max(h, nh)) then
 						if not in_avoid(avoid, x, z, nh, 0.6) then
 							seen[k] = true
@@ -6143,11 +7508,11 @@ function reach_region3(n, px, py, pz, avoid, maxc, room)
 		end
 		if count > MAXC then truncated = true break end
 		-- (the whole of a big field, worked out a little each frame)
-		if maxc and count % 128 == 0 and plan_clock and os.clock() - plan_clock > PLAN_SLICE and coroutine.isyieldable() then
+		if (maxc or REACH_IN_JOB) and count % 32 == 0 and plan_clock and os.clock() - plan_clock > PLAN_SLICE and coroutine.isyieldable() then
 			coroutine.yield()
 		end
 	end
-	local res = { n = n, cells = cells, cells3 = seen, k3 = k3, py = py, x = px, z = pz, truncated = truncated, count = count, touched = touched }
+	local res = { n = n, cells = cells, cells3 = seen, k3 = k3, py = py, x = px, z = pz, truncated = truncated, count = count, touched = touched, at = frame }
 	if not maxc then REACH = res end
 	return res
 end
@@ -6178,9 +7543,12 @@ function reach_big_step()
 end
 -- with floors at different heights: can you get near this spot at the height it is at (a chest
 -- on top of a tower stands over ground you can walk on)? nil when it cannot be told
-function reach_near3(R, n, x, z, y)
+-- (strict, for a chest or pot you open from right beside it: a spot you can reach more than a
+-- step and a half away only counts with no wall between it and the thing. The chest in the
+-- Old School library's sunken bay, under the bridges, is a wall away from the floor behind it)
+function reach_near3(R, n, x, z, y, strict, tol)
 	if not R.cells3 or not y then return nil end
-	local fh, fd = nil, 1.5
+	local fh, fd = nil, tol or 1.5
 	for _, h in ipairs(floor_heights(n, x, z)) do
 		if math.abs(h - y) < fd then fh, fd = h, math.abs(h - y) end
 	end
@@ -6189,23 +7557,102 @@ function reach_near3(R, n, x, z, y)
 	local ci, cj = math.floor(x / C + 0.5), math.floor(z / C + 0.5)
 	for di = -5, 5 do for dj = -5, 5 do
 		for dh = -1, 1 do
-			if R.cells3[R.k3(ci + di, cj + dj, fh + dh * 0.5)] then return true end
+			if R.cells3[R.k3(ci + di, cj + dj, fh + dh * 0.5)] then
+				if not strict or di * di + dj * dj <= 9 then return true end
+				if not wall_between3(n, (ci + di) * C, (cj + dj) * C, x, z, fh) then return true end
+			end
 		end
 	end end
 	return false
 end
 -- can you get within talking distance of this spot (across a counter is fine)?
-function reach_near(R, x, z)
+-- Things out of reach that the map of walls says can be walked to, found by trying (map code,
+-- then the thing's place, as the item notes)
+FORCE_UNREACH = { ["X04M00|0.0|-24.1"] = true }
+FORCE_REACH = { ["X04M22|0.0|-50.0"] = true }
+-- the Realm of the Mighty's walled garden at the foot of the long vine: out of reach unless you
+-- are in it (down the vine, or out of the room off it)
+-- from the garden, something down at the front: the way is through the room off the garden and
+-- out by its door, the shortcut
+function x04_garden_via(it)
+	if not it.unreachable or (here_map_code() or ""):sub(1, 6) ~= "X04M00" or not x04_in_garden(player_pos()) then return false end
+	if it.kind == 0 and it.id == 4412 then return false end
+	-- (not the chest behind the building with the two doors: no way to it from the front either)
+	if FORCE_UNREACH[(here_map_code() or ""):sub(1, 6) .. "|" .. string.format("%.1f", it.x) .. "|" .. string.format("%.1f", it.z)] then return false end
+	local ty = it.y0 or it.fy or 0
+	local tin = it.x > 12 and it.x < 32 and it.z > -22.5 and it.z < -8 and ty < 1.5
+	return not tin and ty < 4
+end
+function x04_in_garden(px, py, pz)
+	return px and px > 12 and px < 32 and pz > -22.5 and pz < -8 and py < 1.5 and py > -1
+		and not (px < 14.5 and pz < -17)
+end
+for _, k in ipairs({ "X04M00|13.2|-11.0", "X04M00|17.5|-14.3", "X04M00|31.1|-20.9" }) do
+	-- (or up at the top, where the long vine starts down: after L5)
+	FORCE_UNREACH[k] = function(px, py, pz) return not x04_in_garden(px, py, pz) and not (py and py > 20) end
+end
+-- Whether some spot you can walk to, within maxd of (x, z), has no wall between it and there
+-- (true), all of them have one (false), or none is that near (nil)
+function reach_clear_near(R, n, x, z, h, maxd)
+	local C = REACH_CELL
+	local ci, cj = math.floor(x / C + 0.5), math.floor(z / C + 0.5)
+	local w = math.ceil(maxd / C) + 1
+	local cand = {}
+	for di = -w, w do for dj = -w, w do
+		if R.cells[reach_key(ci + di, cj + dj)] then
+			local cx, cz = (ci + di) * C, (cj + dj) * C
+			local dd = (cx - x) ^ 2 + (cz - z) ^ 2
+			if dd <= maxd * maxd then cand[#cand + 1] = { cx, cz, dd } end
+		end
+	end end
+	if #cand == 0 then return nil end
+	table.sort(cand, function(a, b) return a[3] < b[3] end)
+	for k = 1, math.min(#cand, 16) do
+		local c = cand[k]
+		-- (to just short of the thing itself, which can be solid; a chest is about a step wide, and
+		-- one can sit right up against a wall, its middle on the wall's line: the Realm of the
+		-- Mighty's L5, the blue chest at the tip of the walled path)
+		local dx, dz = x - c[1], z - c[2]
+		local L = math.sqrt(c[3])
+		local ex, ez = x, z
+		if L > 0.8 then ex, ez = x - dx / L * 0.7, z - dz / L * 0.7 end
+		if L <= 0.8 or not wall_between3(n, c[1], c[2], ex, ez, h + 0.5) then return true end
+	end
+	return false
+end
+function reach_near(R, x, z, cells)
+	-- (asked again and again for the same spots as the lists are read: remembered)
+	local memo = nil
+	if not cells then
+		R.near_memo = R.near_memo or {}
+		memo = R.near_memo[x]
+		if memo and memo[z] then return memo[z] end
+	end
 	local C = REACH_CELL
 	local ci, cj = math.floor(x / C + 0.5), math.floor(z / C + 0.5)
 	local best = 1e9
-	for di = -6, 6 do for dj = -6, 6 do
-		if R.cells[reach_key(ci + di, cj + dj)] then
-			local dd = ((ci + di) * C - x) ^ 2 + ((cj + dj) * C - z) ^ 2
-			if dd < best then best = dd end
+	local w = cells or 6
+	local rc = R.cells
+	-- (ring by ring outwards: once one is found, a ring further out cannot be nearer)
+	for r = 0, w do
+		for di = -r, r do
+			local edge = di == -r or di == r
+			local step = edge and 1 or 2 * r
+			for dj = -r, r, (step > 0 and step or 1) do
+				if rc[reach_key(ci + di, cj + dj)] then
+					local dd = ((ci + di) * C - x) ^ 2 + ((cj + dj) * C - z) ^ 2
+					if dd < best then best = dd end
+				end
+			end
 		end
-	end end
-	return math.sqrt(best)
+		if best <= ((r + 0.5) * C) ^ 2 then break end
+	end
+	local d = math.sqrt(best)
+	if not cells then
+		if not memo then memo = {} R.near_memo[x] = memo end
+		memo[z] = d
+	end
+	return d
 end
 REACH_TALK = 2.2
 REACH_DOOR = 2.2
@@ -6239,28 +7686,85 @@ function reach_mark(list)
 			-- (a big exit box, 15 steps wide out in a field: what matters is walking up to it, which
 			-- the flood notes when it is stopped at the box's edge; its middle can be far inside)
 			if d > 0.5 and it.kind == 0 and it.x0 and R.touched and R.touched[box_key(it)] then d = 0 end
+			-- (or close to the box's near side: out of Batsureg's cave the floor the map gives stops
+			-- short of the way out, with nothing at all in between)
+			if d > 4.0 and it.kind == 0 and it.x0 and it.x1 and it.z0 and it.z1 then
+				local bx, bz = math.max(it.x0, math.min(px, it.x1)), math.max(it.z0, math.min(pz, it.z1))
+				local d2 = reach_near(R, bx, bz, 8)
+				if d2 < 3.6 and #floor_heights(n, bx, bz) == 0 then d = d2 end
+			end
+			-- (someone behind a counter deeper than talking reach, the nun at Alltrades Abbey's inn
+			-- with a wall for a counter: what matters is the spot to talk from in front of it)
+			if d > REACH_TALK and d < 5 and it.obj and not it.monster and not it.boss and not it.kind then
+				local okc, ap = pcall(counter_approach, n, it.x, it.z, it.y0 or py, it.obj)
+				if okc and ap and reach_near(R, ap.x, ap.z) < 0.8 then d = math.min(d, REACH_TALK) end
+			end
 			it.away = d
 			it.unreachable = d > (it.kind == 0 and 4.0 or it.kind and REACH_DOOR or REACH_TALK) or nil
+			-- (things found out of reach by trying, put in by hand)
+			do
+				local fu = FORCE_UNREACH[(here_map_code() or ""):sub(1, 6) .. "|" .. string.format("%.1f", it.x) .. "|" .. string.format("%.1f", it.z)]
+				if not it.unreachable and fu and (fu == true or fu(px, py, pz)) then it.unreachable = true end
+			end
+			-- (a chest just across a wall from where you can walk, near enough as the crow flies: the
+			-- one in the walled garden under the Realm of the Mighty's ladder. Some spot you can walk
+			-- to near it, with no wall in between.)
+			if not it.unreachable and it.item and not it.kind and d > 0.05 then
+				local okc, clear = pcall(reach_clear_near, R, n, it.x, it.z, it.fy or py, REACH_TALK)
+				if okc and clear == false then it.unreachable = true end
+			end
 			local iy = it.y0 and it.y1 and (it.y0 + it.y1) / 2 or it.fy
 			-- (not for exits: a stairway's exit box sits up at the top of its steps, above the floor
 			-- you walk up from)
-			if not it.unreachable and iy and it.kind ~= 0 and reach_near3(R, n, it.x, it.z, iy) == false then it.unreachable = true end
+			if not it.unreachable and iy and it.kind ~= 0 and reach_near3(R, n, it.x, it.z, iy, it.item and it.gkind ~= 9) == false then it.unreachable = true end
 			-- (but an exit far below or above where you stand, more than a flight of steps, as the cave
 			-- mouth under the ledge outside Tywll Cave's upper floor, is on another level)
 			-- (not one the mod knows a stairway leads to, "stairs down to ...": the flood does not
 			-- follow every flight of steps down)
 			-- (nor one the flood walked right up to: Gleeba's way out to the Djust Desert is down a long
 			-- slope, its box far below the square you start from)
+			-- (nor a hole in the floor, a box whose top comes up to where you stand: the three holes
+			-- you drop through in the Bowhole)
 			if not it.unreachable and it.kind == 0 and it.y0 and math.abs(it.y0 - py) > 4
 				and not (it.x0 and R.touched and R.touched[box_key(it)])
+				and not (it.y1 and it.y0 < py and it.y1 > py - 1.2)
 				and not (it.label or ""):find("^stairs") and not (it.label or ""):find("cave mouth on the ledge")
-				and reach_near3(R, n, it.x, it.z, it.y0) == false then
+				-- (its box can sit nearly two steps below the floor it stands on: the Realm of the
+				-- Mighty's lower way into Interior 3)
+				and reach_near3(R, n, it.x, it.z, it.y0, nil, 2.5) == false then
 				it.unreachable = true
 			end
+			-- (an exit whose box lies wholly below your feet, on the level beneath, with no floor you
+			-- can walk to at its height: Gittingham Palace's rampart passages seen from the raised
+			-- middle above them, said to be a step away)
+			if not it.unreachable and it.kind == 0 and it.y0 and it.y1 and py > it.y1 + 0.6
+				and not (it.x0 and R.touched and R.touched[box_key(it)])
+				and not (it.label or ""):find("^stairs")
+				and reach_near3(R, n, it.x, it.z, it.y0 + 0.5) == false then
+				it.unreachable = true
+			end
+			-- (found walkable by trying, put in by hand: the summit's stairwell down to Disc 7, its
+			-- floor sunk below the steps in front of it, that you walk straight down into)
+			if it.unreachable and FORCE_REACH[(here_map_code() or ""):sub(1, 6) .. "|" .. string.format("%.1f", it.x) .. "|" .. string.format("%.1f", it.z)] then
+				it.unreachable = nil
+				it.straight_in = true
+			end
+			-- (a hole you drop through, its sides walls on the map: Gittingham Palace's North level 2)
+			it.hole = nil
+			if it.unreachable and it.kind == 0 and hole_exit(it, px, py, pz) then it.unreachable, it.hole = nil, true end
 			it.level = it.unreachable and level_word(n, py, it.x, it.z, (it.kind ~= 0 or (it.y0 and math.abs(it.y0 - py) > 4)) and iy or nil) or nil
 		end
 	end
 	return list
+end
+-- holes in the floor that you drop through, whose sides the map has as walls: you walk straight
+-- off the edge into them (map code, then the exit's middle)
+HOLE_EXITS = { ["C04M05|0.8|5.2"] = true }
+function hole_exit(it, px, py, pz)
+	local c = here_map_code() or map_code() or ""
+	if not HOLE_EXITS[c:sub(1, 6) .. "|" .. string.format("%.1f", it.x) .. "|" .. string.format("%.1f", it.z)] then return false end
+	if not py or (it.y1 and py < it.y1 - 0.3) then return false end
+	return (it.x - px) ^ 2 + (it.z - pz) ^ 2 < 400
 end
 -- out of reach on a different level (from a castle's wall walk, the courtyard below): "lower down"
 -- or "higher up", when nothing at that spot is at about your height
@@ -6287,8 +7791,30 @@ end
 -- said when a thing on the list cannot be walked to from here
 -- How to get to something you cannot walk to, where that is known: the Heights of Loneliness'
 -- kitty litter chest is on a ledge reached only through the caves
+-- Gittingham Palace's North part: the six chests are walled in, in the middle, open only on
+-- the east side
+CHESTS_404 = "walled in, in the middle of the North part, and open only on its east side: the way in is from the East part, through its North door, or drop down to them through the hole in the floor of North level 2, up the stairs here"
+RAMPART_PASSAGE = "on the inner rampart, by the palace's raised middle, reached from the palace grounds' walkway in the middle; the outer rampart along the palace wall, where North level 2's door comes out, does not reach it, and nor do the ground or the raised middle. Another way into level 2's north side: from the ground, the passage into the west room off the palace grounds, then the stairs up to level 2 by the healing light"
+CHESTS_405 = "down in the hole in the middle, in the North part below: drop through the hole in the floor, in the exits list, to land among them"
+BOOK_405 = "across the hole from this west side, on the east side, and no way leads round: drop through the hole in the floor (exits list), land among the six chests below, walk out of their square on its east side, and take the stairs up to North level 2's east side; the book is beside the top"
 ITEM_NOTES = {
 	["D07M03|-16.5|-5.5"] = "reached through the first hole, into a cave, in the exits list",
+	["C04M05|5.3|0.1"] = BOOK_405,
+	["X04M04|27.8|-25.7"] = "on the walkway behind the railing, east: you reach it from L1's upper part, coming down the stairs from L2: down the ramp to the east, south to the ladder, up it, and south along the walkway",
+	["X04M00|0.0|-24.1"] = "behind the building with the two doors, on the far side of its back wall: the doorway behind the left door is only a small alcove that takes you into L1, and no way round reached it from this side when tried; it may be reached later, from behind",
+	["X04M00|13.2|-11.0"] = "in the walled garden at the foot of the long vine: climb down the long vine from the top, after L5",
+	["X04M00|31.1|-20.9"] = "the bottom of the long vine, in the walled garden: climb down it from the top, after L5",
+	["X04M00|17.5|-14.3"] = "in the walled garden at the bottom of the long vine (the ladder in the list): climb down it from the top, after L5; it holds a seed of life",
+	["C04M00|-11.4|-4.5"] = RAMPART_PASSAGE, ["C04M00|11.4|-4.5"] = RAMPART_PASSAGE,
+	["C04M07|0.0|-6.3"] = "on level 2's north side, which this middle walkway does not reach: out by the door out south onto the palace grounds' walkway, and from there along to the passage up on the east or west rampart, into level 2; that brings you onto the north side",
+	-- (North level 2's west door: the outer west rampart, which reaches only the roof chest)
+	["C04M05|-1.9|3.5"] = CHESTS_405, ["C04M05|-1.9|7.0"] = CHESTS_405, ["C04M05|0.0|5.7"] = CHESTS_405, ["C04M05|1.8|4.8"] = CHESTS_405,
+	["C04M04|-2.0|3.0"] = CHESTS_404,
+	["C04M04|-2.0|5.5"] = CHESTS_404,
+	["C04M04|0.0|3.0"] = CHESTS_404,
+	["C04M04|0.0|5.5"] = CHESTS_404,
+	["C04M04|2.0|3.0"] = CHESTS_404,
+	["C04M04|2.0|5.5"] = CHESTS_404,
 }
 function item_note(it)
 	local c = here_map_code() or map_code() or ""
@@ -6303,6 +7829,9 @@ function ladder_route_known(it)
 	if not px then return false end
 	local ty = it.y0 or it.fy
 	if not ty then return false end
+	-- (an exit's box starts below the floor at its door: Exterior 2's ways back into L6, their
+	-- floor a step and a half up from the bottom of the box)
+	if it.kind == 0 and it.y0 and it.y1 then ty = exit_floor_y(it) end
 	local k = string.format("%s|%.1f|%.1f|%d|%d|%d", here_code() or "", it.x, it.z, math.floor(px), math.floor(py), math.floor(pz))
 	if LADDER_OK_CACHE[k] == nil then
 		local ok, l = pcall(ladder_chain, ladders, it, ty, px, py, pz, on_ladder(px, py, pz))
@@ -6357,6 +7886,8 @@ local function stop_walk(msg)
 	if msg then say(msg, true) end
 end
 dq9_debug = function() return walk end
+STOP_WALK = stop_walk
+WALK_ITEM_KEY = function() return walk and walk.item and walk.item.key end
 -- Shopkeepers and innkeepers stand behind a counter: a raised top between two walls. Walking
 -- up behind them is the wrong side ("check in over the counter"), so for a person with a counter
 -- right next to them, go to the other side of it and face them across it. Of the two sides the
@@ -6388,11 +7919,26 @@ function zone_from_table(o)
 	local list = TALK_ZONES[u16(MAPID)]
 	if not list then return nil end
 	local ox, oz = s32(o + 0x24) / 4096, s32(o + 0x2C) / 4096
+	-- (the talk box by a shop or inn counter is the shopkeeper's or innkeeper's, not that of
+	-- someone else near it: Glitzy, sitting in a booth in Porth Llaffan's inn, was given the
+	-- innkeeper's box over the way and walked to the wrong side of the room)
+	local spots = SERVICE_SPOTS[u16(MAPID)] or {}
+	local serves = false
+	for _, sp in ipairs(spots) do
+		if (sp[1] - ox) ^ 2 + (sp[2] - oz) ^ 2 < 1.0 then serves = true end
+	end
+	local function owned(b)
+		for _, sp in ipairs(spots) do
+			local nx, nz = math.max(b[1], math.min(sp[1], b[3])), math.max(b[2], math.min(sp[2], b[4]))
+			if (sp[1] - nx) ^ 2 + (sp[2] - nz) ^ 2 < 1.5 ^ 2 then return true end
+		end
+		return false
+	end
 	local best, bd = nil, 3.0 ^ 2
 	for _, b in ipairs(list) do
 		local nx, nz = math.max(b[1], math.min(ox, b[3])), math.max(b[2], math.min(oz, b[4]))
 		local d = (ox - nx) ^ 2 + (oz - nz) ^ 2
-		if d <= bd then best, bd = b, d end
+		if d <= bd and (serves or d < 0.01 or not owned(b)) then best, bd = b, d end
 	end
 	if best then return best[1], best[2], best[3], best[4] end
 	return nil
@@ -6418,7 +7964,9 @@ function counter_zone(n, o, y)
 	-- the royal guard in Alltrades Abbey, not the far side of a counter: walk to them as usual)
 	do
 		local ox, oz = s32(o + 0x24) / 4096, s32(o + 0x2C) / 4096
-		if ox >= math.min(x0, x1) - 0.1 and ox <= math.max(x0, x1) + 0.1 and oz >= math.min(z0, z1) - 0.1 and oz <= math.max(z0, z1) + 0.1 then return nil end
+		-- (well inside it only: Bloomingdale's armour stall keeper stands on the very edge of
+		-- her box, which reaches out from her side of the stall; she sells from there)
+		if ox >= math.min(x0, x1) + 0.3 and ox <= math.max(x0, x1) - 0.3 and oz >= math.min(z0, z1) + 0.3 and oz <= math.max(z0, z1) - 0.3 then return nil end
 	end
 	local cx, cz = (x0 + x1) / 2, (z0 + z1) / 2
 	if not n then return { x = cx, z = cz } end
@@ -6446,7 +7994,6 @@ function counter_approach(n, x, z, y, o)
 			end
 		end
 	end
-	if zb then return zb end
 	local function level(px, pz, h)
 		for _, f in ipairs(floor_heights(n, px, pz)) do if math.abs(f - h) < 0.25 then return true end end
 		return false
@@ -6485,8 +8032,68 @@ function counter_approach(n, x, z, y, o)
 			end
 		end
 	end
+	-- (a talk zone with no counter between it and the person is in their room behind the
+	-- counter: the Upover innkeeper's zone lay among the beds behind him, and you stood at his
+	-- back. Then the counter found straight out from them is the right side.)
+	if zb then
+		local across = false
+		local dx, dz = zb.x - x, zb.z - z
+		local L = math.sqrt(dx * dx + dz * dz)
+		for k = 1, 12 do
+			local t = k / 13
+			if raised(x + dx * t, z + dz * t, y) or wall_between3(n, x, z, x + dx * t, z + dz * t, y + 0.3) then across = true break end
+		end
+		if across or not best or L < 0.8 then return zb end
+	end
 	if best then return best end
+	-- (no counter found: the spot straight out the way they face, on their own floor; the
+	-- Upover innkeeper, below the raised floor with the beds, was talked to from up there,
+	-- at his back)
+	local ffx, ffz = person_facing(o, x, z)
+	if ffx then
+		-- (a counter that is a wall, not a raised floor: go out past it to the first clear spot
+		-- beyond; the person's own place is given a step above their floor)
+		local first, blocked = nil, false
+		for t = 0.5, 3.2, 0.1 do
+			local fx, fz = x + ffx * t, z + ffz * t
+			local okl = false
+			for _, f in ipairs(floor_heights(n, fx, fz)) do if f <= y + 0.3 and f >= y - 1.6 then okl = true end end
+			local c = okl and clear_at3(n, fx, fz, y, 0.3)
+			if not c then
+				-- (a counter is right in front of them; something further off, with clear floor
+				-- between, is not one: Sterling in the Starflight Express' cab, with a pillar
+				-- two steps off, was walked to from behind the pillar)
+				-- (but a counter further off still is one when the floor between is theirs, not
+				-- yours: Upover's weapon shop keeper stands two steps back from his counter)
+				if t > 0.6 and t <= 1.7 then blocked = true
+				elseif not blocked then
+					if t <= 0.6 or (first and spot_reachable(n, first.x, first.z)) then break end
+					blocked = true
+				end
+			elseif blocked then
+				local gx, gz = x + ffx * (t + 0.3), z + ffz * (t + 0.3)
+				if clear_at3(n, gx, gz, y, 0.3) then return { x = gx, z = gz } end
+				return { x = fx, z = fz }
+			elseif not first and t >= 0.9 then
+				first = { x = fx, z = fz }
+			end
+		end
+		if first and not blocked then return first end
+	end
 	return talk_across(n, x, z, y, o)
+end
+-- can you walk to that spot from where you are?
+function spot_reachable(n, ax, az)
+	local px, py, pz = player_pos()
+	if not px or not reach_region then return false end
+	local ok, R = pcall(reach_region, n, px, py, pz)
+	if not ok or not R or not R.cells then return false end
+	local C = REACH_CELL
+	local si, sj = math.floor(ax / C + 0.5), math.floor(az / C + 0.5)
+	for di = -1, 1 do for dj = -1, 1 do
+		if R.cells[reach_key(si + di, sj + dj)] then return true end
+	end end
+	return false
 end
 -- Which way a person faces: their turn is 4.12 fixed point radians, 0x10 bytes after their place
 -- (0 faces down the map, +z; a quarter turn faces +x). Shopkeepers face the side you talk to
@@ -6600,7 +8207,8 @@ function talk_across(n, x, z, y, o)
 		local cx, cz = math.cos(ang), math.sin(ang)
 		local facing_dot = ffx and (cx * ffx + cz * ffz) or 0
 		local t = 0.8
-		while t <= 2.4 do
+		-- (out to 3: Upover's weapon shop keeper stands well back from his counter)
+		while t <= 3.0 do
 			local ax, az = x + cx * t, z + cz * t
 			if clear_at3(n, ax, az, y, 0.3) and reachable(ax, az, 0) then
 				if facing_dot > 0.5 or crossing(ax, az) then
@@ -6774,10 +8382,39 @@ local function start_walk()
 	if reach_mark and it.code == here_code() then reach_mark({ it }) end
 	-- a ladder, or something at another height that only a ladder leads to: walk onto the ladder,
 	-- climb it, then go on
-	do
+	-- (not one the mod has a note about how to reach, out of reach from here: the Realm of the
+	-- Mighty's walled garden chest sent you off towards its long vine, which you cannot reach either)
+	-- (unless a run of ladders does lead there from where you are: that chest, from the top of
+	-- the long vine)
+	if not (it.unreachable and item_note(it)) or ladder_route_known(it) then
 		local okl, lw = pcall(ladder_walk, it)
 		if okl and lw then if BEACON then BEACON = nil end return end
 		if not okl then log_line("ladder_walk: " .. tostring(lw)) end
+	end
+	-- the Realm of the Mighty's walled garden: the doors and things down at the front are through
+	-- the room off the garden and out by its door, the shortcut (it opens from inside)
+	if not LADDER_CHAIN and x04_garden_via(it) then
+		do
+			local okn, l = pcall(build_nearby)
+			local way = nil
+			if okn and l then
+				for _, d in ipairs(l) do if d.kind == 0 and d.id == 4412 then way = d end end
+			end
+			if way then
+				local target = it
+				sel_item = way
+				LADDER_CHAIN = true
+				start_walk()
+				LADDER_CHAIN = nil
+				sel_item = target
+				if walk then
+					walk.through = { id = 4412, label = "room off the walled garden", x = way.x, z = way.z }
+					walk.through_item = target
+					say("The way to " .. target.label .. " is through the room off the walled garden: in, out by its door at the far end, and on.", false)
+				end
+				return
+			end
+		end
 	end
 	-- out of reach by the map of walls, but at your own height and not far: the map can be wrong
 	-- (the Bad Cave's floor 1: walls round the foot of the kidnappers' ladder that you walk
@@ -6788,7 +8425,24 @@ local function start_walk()
 		local _, py0 = player_pos()
 		local ty = it.y0 or it.fy or gimmick_y_at(it.x, it.z)
 		local far = math.sqrt((it.x - px) ^ 2 + (it.z - pz) ^ 2)
-		if py0 and ty and math.abs(ty - py0) < 1.5 and far < 40 and not it.locked and not locked_door_by(it) then straight = true
+		-- (within a step up or down, as the lists count "lower down" and "higher up")
+		-- (the stairs of light up to the dark sphere, after Corvus at the top of the palace: not in
+		-- the map, a straight walk north up them)
+		local light = ((here_map_code() or ""):sub(1, 6) == "X04M03" and (it.boss or (it.label or ""):find("Corvus", 1, true))) or it.straight_in
+		-- (from the door to Disc 3 or Disc 4 at the side: first to the foot of the stairs, in the
+		-- middle; heading straight for the sphere from there walked back into the door to Disc 3)
+		if light and not it.straight_in and (math.abs(px) > 1.5 or pz > -48.5) and not LADDER_CHAIN then
+			local foot = { label = "the foot of the stairs of light", x = 0.0, z = -50.0, fy = 79.8, item = true }
+			sel_item = foot
+			LADDER_CHAIN = true
+			start_walk()
+			LADDER_CHAIN = nil
+			sel_item = it
+			if walk then walk.then_item = it say("Walking to the foot of the stairs of light, then up them to " .. it.label .. ".", false) end
+			return
+		end
+		if light then straight = true
+		elseif py0 and ty and math.abs(ty - py0) < 1.0 and far < 40 and not it.locked and not locked_door_by(it) and not item_note(it) and not (it.label or ""):find("does not reach", 1, true) then straight = true
 		else say(unreachable_msg(it), true) return end
 	end
 	if BEACON then BEACON = nil end      -- an auto walk takes over from the beacon
@@ -6799,7 +8453,7 @@ local function start_walk()
 	-- things bumped into on earlier walks (often a person who has since moved) are forgotten
 	local nv0 = nav_for()
 	if nv0 then nv0.bb = {} end
-	walk = { x = it.x, z = it.z, tx0 = it.x, tz0 = it.z, gy = it.y0 and (it.y0 + 1) or nil, label = it.label, obj = it.obj, posoff = it.posoff or 0x24, start = frame, code = here_code(), sx = px, sz = pz,
+	walk = { x = it.x, z = it.z, tx0 = it.x, tz0 = it.z, gy = it.y0 and (it.y0 + 1) or it.fy or nil, label = it.label, obj = it.obj, posoff = it.posoff or 0x24, start = frame, code = here_code(), sx = px, sz = pz,
 	         best = 1e9, progress = frame, side = 1, side_until = 0, tries = 0, push = 0, exit = (it.kind == 0) or nil, place = place_key(),
 	         person = (it.obj and not it.thing and not it.item and not it.monster) or nil,
 	         monster = it.monster or nil, boss = it.boss or nil, origin_map = u16(MAPID),
@@ -6843,6 +8497,10 @@ local function start_walk()
 			return "At the ship, " .. directions_to(sx, sz) .. ". Press A to go aboard."
 		end
 	end
+	if it.hole then
+		walk.nopath, walk.max_flips = true, 1
+		walk.try_note = "Dropping through the hole. "
+	end
 	if straight then
 		walk.nopath, walk.max_flips = true, 1
 		walk.try_note = "The map shows no way there from here, so heading straight for it. "
@@ -6857,22 +8515,50 @@ local function start_walk()
 		local nvw = nav_ready()
 		if nvw and not it.facing and it.kind == 0 then
 			local _, py0 = player_pos()
-			local function shut(sg)
-				local fx, fz = it.x + it.nx * sg * 1.8, it.z + it.nz * sg * 1.8
-				local ex, ez = it.x + it.nx * sg * 0.3, it.z + it.nz * sg * 0.3
-				local h = floor_near and floor_near(nvw, fx, fz, py0 or 0, 1.5) or py0 or 0
+			-- (at the exit's own height, not yours: from the rise over Batsureg's cave mouth the
+			-- low walls either side of the way in were below you and did not count)
+			local hy = it.y0 and (it.y0 + 0.5) or py0 or 0
+			local function shut_at(fx, fz, ex, ez)
+				local h = floor_near and floor_near(nvw, fx, fz, hy, 1.5) or hy
 				return wall_between3(nvw, fx, fz, ex, ez, h)
+			end
+			local function shut(sg)
+				return shut_at(it.x + it.nx * sg * 1.8, it.z + it.nz * sg * 1.8, it.x + it.nx * sg * 0.3, it.z + it.nz * sg * 0.3)
 			end
 			-- (only to a side with floor to stand on: past an exit at the edge of a field there
 			-- is nothing, and no walls either)
 			local function floor_there(sg)
 				return #floor_heights(nvw, it.x + it.nx * sg * 1.8, it.z + it.nz * sg * 1.8) > 0
 			end
-			if shut(sgn) and not shut(-sgn) and floor_there(-sgn) then sgn = -sgn end
+			if shut(sgn) and not shut(-sgn) and floor_there(-sgn) then sgn = -sgn
+			elseif shut(sgn) and shut(-sgn) and it.x0 and it.x1 and it.z0 and it.z1 then
+				-- shut on both long sides: a way in along it, from one end (Batsureg's cave mouth,
+				-- a sunken way between low walls, open to the east)
+				local tx, tz = -it.nz, it.nx
+				local hl = math.abs(tx) > math.abs(tz) and (it.x1 - it.x0) / 2 or (it.z1 - it.z0) / 2
+				local best
+				for _, sg in ipairs({ 1, -1 }) do
+					local bx, bz = it.x + tx * sg * hl, it.z + tz * sg * hl
+					local fx, fz = bx + tx * sg * 1.8, bz + tz * sg * 1.8
+					local ix, iz = bx - tx * sg * 0.5, bz - tz * sg * 0.5
+					if #floor_heights(nvw, fx, fz) > 0 and not shut_at(fx, fz, ix, iz) then
+						local d = (fx - px) ^ 2 + (fz - pz) ^ 2
+						-- (and on in along it to the far end: standing just inside its end, in
+						-- the cave mouth's sunken way, did not take you through)
+						if not best or d < best.d then best = { d = d, bx = bx, bz = bz, nx = tx * sg, nz = tz * sg, wx = it.x - tx * sg * (hl - 0.5), wz = it.z - tz * sg * (hl - 0.5) } end
+					end
+				end
+				if best then END_DOOR = best end
+			end
 		end
 		walk.door = { x = it.x, z = it.z, nx = it.nx * sgn, nz = it.nz * sgn, flipped = it.facing or false, wx = it.wx, wz = it.wz }
+		if END_DOOR then
+			walk.door.x, walk.door.z, walk.door.nx, walk.door.nz, walk.door.flipped = END_DOOR.bx, END_DOOR.bz, END_DOOR.nx, END_DOOR.nz, true
+			walk.door.wx, walk.door.wz = END_DOOR.wx, END_DOOR.wz
+			END_DOOR = nil
+		end
 		local out = it.facing and 1.4 or 1.8
-		walk.x, walk.z = it.x + walk.door.nx * out, it.z + walk.door.nz * out
+		walk.x, walk.z = walk.door.x + walk.door.nx * out, walk.door.z + walk.door.nz * out
 		walk.stage = "front"
 	end
 	-- a well: there is no walking into it, A at its rim climbs down. Stand beside it, facing it.
@@ -6951,7 +8637,11 @@ local function start_walk()
 	end
 	-- a chest, pot or barrel: stand square in front of it, a step away, and face it, so A opens
 	-- it (walking at it ended on a slant beside it, or, where the game lets you, on top of it)
-	if it.item and it.gkind ~= 9 and not it.leads_off then
+	if it.stand then
+		-- (the game's own spot to open it from, facing it)
+		walk.x, walk.z, walk.face = it.stand[1], it.stand[2], { it.x, it.z }
+		walk.face_msg = "In front of " .. it.label:gsub("%.+$", "") .. ". Press A."
+	elseif it.item and it.gkind ~= 9 and not it.leads_off then
 		local n = nav_ready()
 		local _, py = player_pos()
 		local best, bd = nil, 1e9
@@ -6968,6 +8658,9 @@ local function start_walk()
 		if best then
 			walk.x, walk.z, walk.face, walk.square = best.x, best.z, { it.x, it.z }, true
 			walk.face_msg = "In front of " .. it.label:gsub("%.+$", "") .. ". Press A."
+			-- (a chest: lean on it a moment longer; one that is not really there is walked
+			-- into, and is found out at once)
+			if it.gkind == 1 and it.gimmick then walk.face_push = 10 end
 		end
 	end
 	-- someone behind a counter: go round to the front of it (never a monster: a metal slime
@@ -7003,7 +8696,22 @@ end
 -- little room as a walk will squeeze through (Heights of Loneliness has a ledge path barely
 -- wider than you). Right at a ladder's end the region can come out as a scrap of the ledge's
 -- lip: try a few spots round it and keep the biggest.
+-- (the floods round a spot, remembered for the map you are on: reading down a list, each thing
+-- out of reach asks whether a run of ladders leads there, and each asking flooded the same
+-- floors again from where you stand and from each ladder's ends, a frame's pause per line)
+REACH_AROUND_CACHE, REACH_AROUND_NV, REACH_AROUND_N = {}, nil, 0
 function reach_around(nv, x, y, z)
+	if REACH_AROUND_NV ~= nv then REACH_AROUND_CACHE, REACH_AROUND_NV, REACH_AROUND_N = {}, nv, 0 end
+	local key = string.format("%d|%d|%d", math.floor(x * 2 + 0.5), math.floor(y * 2 + 0.5), math.floor(z * 2 + 0.5))
+	local c = REACH_AROUND_CACHE[key]
+	if c ~= nil then return c or nil end
+	local R = reach_around_compute(nv, x, y, z)
+	if REACH_AROUND_N > 200 then REACH_AROUND_CACHE, REACH_AROUND_N = {}, 0 end
+	REACH_AROUND_CACHE[key] = R or false
+	REACH_AROUND_N = REACH_AROUND_N + 1
+	return R
+end
+function reach_around_compute(nv, x, y, z)
 	local best = nil
 	for _, o in ipairs({ { 0, 0 }, { 0.8, 0 }, { -0.8, 0 }, { 0, 0.8 }, { 0, -0.8 }, { 1.2, 0 }, { -1.2, 0 }, { 0, 1.2 }, { 0, -1.2 } }) do
 		for _, h in ipairs(floor_heights(nv, x + o[1], z + o[2])) do
@@ -7029,6 +8737,8 @@ function ladder_chain(ladders, it, ty, px, py, pz, mid)
 	-- a step round it too)
 	local function ok_end(R, l, y)
 		if not R then return false end
+		-- (a chest: from right beside it, not from past a wall; a ladder end hangs over an edge)
+		if l.item and l.gkind ~= 9 then return reach_near3(R, nv, l.x, l.z, y, true) == true end
 		for _, o in ipairs({ { 0, 0 }, { 0.8, 0 }, { -0.8, 0 }, { 0, 0.8 }, { 0, -0.8 }, { 1.2, 0 }, { -1.2, 0 }, { 0, 1.2 }, { 0, -1.2 } }) do
 			if reach_near3(R, nv, l.x + o[1], l.z + o[2], y) == true then return true end
 		end
@@ -7115,13 +8825,21 @@ function ladder_walk(it)
 		end
 	elseif (it.ladder_hops or 0) < 5 then
 		local ty = it.y0 or it.fy or gimmick_y_at(it.x, it.z)
+		if it.kind == 0 and it.y0 and it.y1 then ty = exit_floor_y(it) end
 		if not ty or (not mid and not it.unreachable and math.abs(ty - py) < 2.0) then return nil end
+		-- (on a ladder now, and what you picked is level with one of its ends: finish the climb to
+		-- that end first. Halfway up the Realm of the Mighty's long vine, the walk to the way into
+		-- L6 at its top walked instead of climbing, and swung up and down the vine)
+		if mid and (math.abs(ty - mid.top) < 2.5 or math.abs(ty - mid.bot) < 2.5) then
+			L, after = mid, it
+			goto ladder_build
+		end
 		-- marked out of reach, but just off a ladder onto the ledge it is on: walk straight there
 		-- (the reach worked out from the very edge of a ledge can be only a scrap of it)
 		if it.unreachable and not mid then
 			local nv0 = nav_ready()
 			local R0 = nv0 and reach_around(nv0, px, py, pz)
-			if R0 and reach_near3(R0, nv0, it.x, it.z, ty) == true then it.unreachable = nil return nil end
+			if R0 and reach_near3(R0, nv0, it.x, it.z, ty, it.item and it.gkind ~= 9) == true then it.unreachable = nil return nil end
 		end
 		-- reachable as it is? then only by the ladder when that is far shorter (Dourbridge's
 		-- walkway is a long way round by the steps, or straight down the ladder)
@@ -7174,15 +8892,24 @@ function ladder_walk(it)
 	else
 		return nil
 	end
+	::ladder_build::
 	local up = math.abs(py - L.bot) < math.abs(py - L.top)
 	if FIRST_UP ~= nil then up, FIRST_UP = FIRST_UP, nil end
 	if mid then
 		up = (after and ((after.y0 or after.fy or gimmick_y_at(after.x, after.z) or 0) > py)) or (not after and it.gkind == 9 and math.abs((it.fy or 0) - L.top) < 0.3)
 	end
 	-- (to the ladder's end at your own height: the other end is right above or below it)
-	walk = { x = L.x, z = L.z, tx0 = L.x, tz0 = L.z, gy = (up and L.bot or L.top) + 1, label = "the ladder", start = frame, code = here_code(), sx = px, sz = pz,
+	local ex, ez = L.x, L.z
+	if up and L.bx then ex, ez = L.bx, L.bz elseif not up and L.tx then ex, ez = L.tx, L.tz end
+	-- (walk to the spot square in front of it, out from the wall or frame it hangs on, the way
+	-- round if need be: Exterior 2's ladder up to the Realm of the Mighty's L6 chest stands in a
+	-- frame open on one side only, and pushing at it from the side you came up on did nothing)
+	local stand = nil
+	if not mid then local oks, st = pcall(ladder_stand, L, up, px, py, pz, true) if oks and st then stand = st end end
+	if stand then ex, ez = stand.x, stand.z end
+	walk = { x = ex, z = ez, tx0 = ex, tz0 = ez, gy = (up and L.bot or L.top) + 1, label = "the ladder", start = frame, code = here_code(), sx = px, sz = pz,
 	         best = 1e9, progress = frame, side = 1, side_until = 0, tries = 0, push = 0, place = place_key(),
-	         ladder = { L = L, up = up, after = after, since = nil }, item = it }
+	         ladder = { L = L, up = up, after = after, since = nil, stand0 = stand }, item = it }
 	walk_resume = nil
 	if after then
 		say("Walking to " .. after.label .. ", by the ladder: " .. (up and "up" or "down") .. " it first. Press any button to stop.", true)
@@ -7218,18 +8945,170 @@ function ladder_step(px, py, pz)
 	end
 	if onit or lw.at_goal or (lw.since and d < 1.6) then
 		lw.since = lw.since or frame
-		if frame - lw.since > 60 * 10 then stop_walk("Could not climb the ladder. Walk into it, then hold " .. (lw.up and "up" or "down") .. ".") return true end
+		-- (given up only when the climb stops getting anywhere, not after a set time: the Realm of
+		-- the Mighty's long vine takes most of ten seconds to climb)
+		if not lw.prog_y or math.abs(py - lw.prog_y) > 0.2 then lw.prog_y, lw.prog_at = py, frame end
+		local stuck = frame - lw.prog_at
+		-- (stopped short of the end: a monster at the foot or the top of it is in the way, the long
+		-- vine's cumulus vex. Say so, and keep pressing till it moves off or comes for you)
+		if stuck > 90 and not lw.at_goal and math.abs(py - goal) > 0.5 then
+			local mon = nil
+			local okm, ms = pcall(monsters)
+			if okm and ms then
+				for _, m in ipairs(ms) do
+					-- (at that end's height: the genies fly past the long vine at all heights)
+					if m.x and (m.x - L.x) ^ 2 + (m.z - L.z) ^ 2 < 3.0 ^ 2 and (not m.my or math.abs(m.my - goal) < 3.0) then mon = m break end
+				end
+			end
+			if mon and not lw.mon_said then
+				lw.mon_said = true
+				say("Stopped on the ladder: " .. (mon.label or "a monster") .. " is in the way at its " .. (lw.up and "top" or "foot") .. ". Waiting for it to move. Press any button to stop.", true)
+			end
+			if (mon and stuck > 60 * 30) or (not mon and stuck > 60 * 5) then
+				stop_walk(mon and ("Still blocked on the ladder by " .. (mon.label or "a monster") .. ". Hold " .. (lw.up and "up" or "down") .. " when it moves off.")
+					or ("Could not climb the ladder. Walk into it, then hold " .. (lw.up and "up" or "down") .. "."))
+				return true
+			end
+		elseif frame - lw.since > 60 * 40 then
+			stop_walk("Could not climb the ladder. Walk into it, then hold " .. (lw.up and "up" or "down") .. ".") return true
+		end
 		pcall(function() joypad.set(lw.up and { Up = true } or { Down = true }) end)
 		return true
+	end
+	-- on the way to the spot in front of it: walk on there (the walk's route goes round), then
+	-- straight in from it
+	if lw.stand0 and not lw.stand0_done then
+		local s0 = lw.stand0
+		local ds = math.sqrt((s0.x - px) ^ 2 + (s0.z - pz) ^ 2)
+		-- (the walk's own route, until close: then straight onto the spot, before the walk takes
+		-- itself to have arrived there; Disc 3's short ladder to a chest said "Arrived at the
+		-- ladder" from a step and a half away)
+		if ds > 1.4 and not lw.stand0_at then
+			if frame - walk.start > 60 * 25 then lw.stand0_done = true end
+			return false
+		end
+		if ds > 0.3 and not lw.stand0_at then
+			lw.stand0_near = lw.stand0_near or frame
+			if frame - lw.stand0_near < 90 then
+				pcall(function() joypad.set(DIRS[dir_toward(s0.x - px, s0.z - pz) + 1]) end)
+				return true
+			end
+		end
+		lw.stand0_at = lw.stand0_at or frame
+		if frame - lw.stand0_at > 60 * 4 then lw.stand0_done = true
+		else
+			pcall(function() joypad.set(DIRS[dir_toward(s0.lx - s0.x, s0.lz - s0.z) + 1]) end)
+			return true
+		end
 	end
 	-- next to the ladder's end at your height: walk straight onto it
 	if d < 1.6 then
 		lw.near = lw.near or frame
-		if frame - lw.near > 60 * 4 then stop_walk("At the ladder, but could not get onto it. Walk into it yourself, then hold " .. (lw.up and "up" or "down") .. ".") return true end
+		-- (right at its end, or still not on after a second: into the wall it hangs on)
+		if d < 0.6 or frame - lw.near > 60 then
+			if lw.face == nil then
+				local ex, ez = L.x, L.z
+				if lw.up and L.bx then ex, ez = L.bx, L.bz elseif not lw.up and L.tx then ex, ez = L.tx, L.tz end
+				local fx, fz = ladder_face(L, ex, ez, lw.up and L.bot or L.top)
+				lw.face = fx and { fx, fz } or false
+			end
+			if lw.face and (frame - lw.near) % 180 < 110 then
+				if frame - lw.near > 60 * 8 then stop_walk("At the ladder, but could not get onto it. Walk into it yourself, then hold " .. (lw.up and "up" or "down") .. ".") return true end
+				pcall(function() joypad.set(DIRS[dir_toward(lw.face[1], lw.face[2]) + 1]) end)
+				return true
+			end
+		end
+		if frame - lw.near > 60 * 8 then stop_walk("At the ladder, but could not get onto it. Walk into it yourself, then hold " .. (lw.up and "up" or "down") .. ".") return true end
+		-- (not on it after two seconds: from the spot square in front of it, straight in. The Old
+		-- School library's ladder down from the bridge, pushed at on a slant, only slid along
+		-- the bridge's edge)
+		if frame - lw.near > 120 then
+			if lw.stand == nil then lw.stand = ladder_stand(L, lw.up, px, py, pz) or false end
+			local s = lw.stand
+			if s then
+				local sd = math.sqrt((s.x - px) ^ 2 + (s.z - pz) ^ 2)
+				if not lw.squared and sd > 0.2 and frame - lw.near < 300 then
+					pcall(function() joypad.set(DIRS[dir_toward(s.x - px, s.z - pz) + 1]) end)
+					return true
+				end
+				lw.squared = true
+				pcall(function() joypad.set(DIRS[dir_toward(s.lx - s.x, s.lz - s.z) + 1]) end)
+				return true
+			end
+		end
 		pcall(function() joypad.set(DIRS[dir_toward(L.x - px, L.z - pz) + 1]) end)
 		return true
 	end
 	return false
+end
+-- which way the wall a ladder hangs on lies from its end, at that end's height: you get on by
+-- walking into it. The Realm of the Mighty's long vine hangs on a slanting wall, so pressing up,
+-- or toward the ladder from right on top of its end, only slid you along it.
+-- The floor at an exit's door: its box can start a step and a half below that floor (Exterior
+-- 2's ways back into L6) or half a step above it (the way into L6 at the top of the long vine).
+function exit_floor_y(it)
+	local nv = nav_ready()
+	local guess = it.y0 + math.min(1.5, (it.y1 - it.y0) / 2)
+	if not nv then return guess end
+	-- (a floor at or just under the bottom of the box first, the highest such: at the way into L6
+	-- a ledge over the door, inside the box, is not where you stand)
+	local fhs = floor_heights(nv, it.x, it.z)
+	local under = nil
+	for _, f in ipairs(fhs) do
+		if f >= it.y0 - 2.0 and f <= it.y0 + 0.8 and (not under or f > under) then under = f end
+	end
+	if under then return under end
+	local best, bd = nil, 1e9
+	for _, f in ipairs(fhs) do
+		if f >= it.y0 - 2.0 and f <= it.y1 then
+			local d = math.abs(f - guess)
+			if d < bd then best, bd = f, d end
+		end
+	end
+	return best or guess
+end
+function ladder_face(L, x, z, h)
+	local nv = nav_ready()
+	if not nv then return nil end
+	for _, r in ipairs({ 0.4, 0.7, 1.0, 1.3 }) do
+		local best = nil
+		for k = 0, 15 do
+			local a = k * math.pi / 8
+			local dx, dz = math.sin(a), -math.cos(a)
+			if wall_between3(nv, x, z, x + dx * r, z + dz * r, h + 0.5) then
+				best = best or { 0, 0 }
+				best[1], best[2] = best[1] + dx, best[2] + dz
+			end
+		end
+		if best and (best[1] ~= 0 or best[2] ~= 0) then return best[1], best[2] end
+	end
+	return nil
+end
+-- where to stand to step onto a ladder square on: a spot a step out from its end, straight along
+-- the map's lines, with floor at your height, on your side of any wall
+function ladder_stand(L, up, px, py, pz, anywhere)
+	local nv = nav_ready()
+	if not nv then return nil end
+	local h = up and L.bot or L.top
+	local lx, lz = L.x, L.z
+	if up and L.bx then lx, lz = L.bx, L.bz elseif not up and L.tx then lx, lz = L.tx, L.tz end
+	local best, bd = nil, 1e9
+	-- (out from the wall the ladder hangs on, not along it: from beside the long vine's foot,
+	-- pushing at it sideways only slid you along the wall)
+	local fx, fz = ladder_face(L, lx, lz, h)
+	for _, o in ipairs({ { 1, 0 }, { -1, 0 }, { 0, 1 }, { 0, -1 } }) do
+		for _, r in ipairs({ 0.7, 0.9, 0.55 }) do
+			local x, z = lx + o[1] * r, lz + o[2] * r
+			local facing = fx and (o[1] * fx + o[2] * fz) / math.sqrt(fx * fx + fz * fz) or -1
+			if facing < -0.5 and floor_near(nv, x, z, h, 0.35) and clear_at3(nv, x, z, h, 0.15) and (anywhere or not wall_between3(nv, px, pz, x, z, h)) then
+				-- (the side most squarely out from the wall first, then the nearest)
+				local dd = (x - px) ^ 2 + (z - pz) ^ 2 + facing * 100
+				if dd < bd then best, bd = { x = x, z = z, lx = lx, lz = lz }, dd end
+				break
+			end
+		end
+	end
+	return best
 end
 -- The way to press to face something square on (up, down, left or right on the screen), not on
 -- a slant: on a slant, A can go to whoever stands beside it instead
@@ -7304,7 +9183,9 @@ THROUGH_LEG = nil
 function through_step()
 	local t = THROUGH_LEG
 	if not t or walk then return end
-	if frame - t.frame > 60 * 90 or in_battle() then THROUGH_LEG = nil return end
+	-- (a battle on the way, the Realm of the Mighty's room off the walled garden: carry on after it)
+	if in_battle() then t.frame = frame return end
+	if frame - t.frame > 60 * 90 then THROUGH_LEG = nil return end
 	if fading() or u8(0x02109DA4) ~= 1 or frame - USER_INPUT_FRAME < 20 or frame - LAST_SAY_FRAME < 40 then return end
 	local id = u16(MAPID)
 	local ok, l = pcall(build_nearby)
@@ -7321,6 +9202,10 @@ function through_step()
 		end
 		if not best or bd < 4 then THROUGH_LEG = nil return end
 		t.stage, t.frame = "leaving", frame
+		-- (the way out is there to be walked to: the room off the Realm of the Mighty's walled
+		-- garden listed its door as out of reach, and the walk then headed straight at it, into the
+		-- wall in the middle, instead of round)
+		best.unreachable = nil
 		sel_item = best
 		start_walk()
 		if walk then walk.through_leg = true end
@@ -7346,7 +9231,7 @@ local function walk_step(host_pressed)
 	if here_code() ~= walk.code or (walk.place and place_key() ~= walk.place) then   -- went through a door
 		-- (through a building on the way: on out of its other door, then on to it)
 		if walk.through and u16(MAPID) == walk.through.id then
-			THROUGH_LEG = { stage = "inside", origin = walk.origin_map, it = walk.item, frame = frame, inside = u16(MAPID) }
+			THROUGH_LEG = { stage = "inside", origin = walk.origin_map, it = walk.through_item or walk.item, frame = frame, inside = u16(MAPID) }
 		end
 		stop_walk() return
 	end
@@ -7373,6 +9258,30 @@ local function walk_step(host_pressed)
 		local okl, done = pcall(ladder_step, px, py_l, pz)
 		if not okl then log_line("ladder: " .. tostring(done)) stop_walk() return end
 		if done then return end
+	end
+	-- a pot or barrel standing in the only way on (the Old School's B2, in the narrow passage in
+	-- the west): face it and press A to lift and smash it, then walk on once its messages are gone
+	if walk.smash then
+		for _, sp in ipairs(walk.smash) do
+			if not sp.done then
+				local sx, sz = sp.x - px, sp.z - pz
+				if sx * sx + sz * sz < 1.4 * 1.4 then
+					sp.t = sp.t or frame
+					local t = frame - sp.t
+					if t < 12 then pcall(function() joypad.set(DIRS[dir_toward(sx, sz) + 1]) end) return end
+					if t < 18 then pcall(function() joypad.set({ A = true }) end) return end
+					if t < 24 then return end
+					sp.done = true
+					SMASHED[smashed_key(sp.x, sp.z)] = true
+					local it, code = walk.item, walk.code
+					log_line(string.format("smash at %.1f,%.1f from %.1f,%.1f", sp.x, sp.z, px, pz))
+					stop_walk()
+					say("Smashing the pot in the way. Auto walk goes on after.", false)
+					walk_resume = { it = it, code = code, frame = frame, battle = true }
+					return
+				end
+			end
+		end
 	end
 	if walk.obj then                                                     -- people move: follow them
 		local x, z = s32(walk.obj + walk.posoff) / 4096, s32(walk.obj + walk.posoff + 8) / 4096
@@ -7470,6 +9379,17 @@ local function walk_step(host_pressed)
 	if walk.stage == "in" then
 		if d < 0.3 then walk.push = walk.push + 1 end
 		if walk.push > 40 or (frame - walk.progress > 40) then
+			-- (first, square on: straight up, down, left or right on the screen at it, the way you
+			-- walk into a door yourself - Stornway's Quester's Rest door did not open to auto walk's
+			-- slanting push, and opened at once walking up into it; then the other side)
+			if not door_locked_text() then
+				walk.door.square = walk.door.square or frame
+				if frame - walk.door.square < 90 then
+					local ddx, ddz = walk.door.x - px, walk.door.z - pz
+					pcall(function() joypad.set(DIRS[cardinal_dir(ddx, ddz) + 1]) end)
+					return
+				end
+			end
 			if not walk.door.flipped then
 				-- nothing opened from this side: try the other side of the door
 				local dr = walk.door
@@ -7516,7 +9436,10 @@ local function walk_step(host_pressed)
 		return
 	elseif walk.sea and not walk.sea_shore and d < 3 then
 		stop_walk("Near " .. walk.label .. ". Sail into the land to go ashore.") return
-	elseif not walk.door and (d < (walk.obj and (walk.boss and 3.5 or 1.4) or (walk.face and 0.35 or 0.7))
+	-- (not arrived right under or over a thing on another level: a chest up on the ledge over
+	-- Gerzuun's lower path, with you on the path below it)
+	elseif not walk.door and not (walk.item and walk.item.fy and walk.gy and py_l and math.abs(py_l - walk.gy) > 1.5)
+		and (d < (walk.obj and (walk.boss and 3.5 or 1.4) or (walk.face and 0.35 or 0.7))
 		-- (a boss is big: Lleviathan is talked to from a few steps away)
 		or (walk.boss and walk.obj and d < 5 and walk.fbest and frame - walk.fprog > 45)
 		-- (nearly at the spot in front of someone and no closer for a second: a follower or a
@@ -7575,7 +9498,26 @@ local function walk_step(host_pressed)
 			end
 			local fm = walk.face_msg
 			if type(fm) == "function" then local okf, m = pcall(fm) fm = okf and m or nil end
+			-- someone who walks about on the other side (the Gortress' slaves, going round inside
+			-- their pen): they have moved off since. Wait here, and turn you to them when they
+			-- come by again
+			if walk.obj and inram(walk.obj, 0x70) then
+				local ox, oz = s32(walk.obj + walk.posoff) / 4096, s32(walk.obj + walk.posoff + 8) / 4096
+				if (ox - px) ^ 2 + (oz - pz) ^ 2 > 1.8 * 1.8 then
+					TALK_WAIT = { obj = walk.obj, posoff = walk.posoff, label = walk.label, start = frame, x = px, z = pz }
+					stop_walk("Arrived, but " .. walk.label .. " has walked off, " .. directions_to(ox, oz) .. ". Wait here: when they come back by, I turn you to them and say when to press A.")
+					return
+				end
+			end
 			stop_walk(fm or ("Arrived at " .. walk.label .. ", across the counter. Press A to talk.")) return
+		end
+		-- (a first leg, to the foot of the stairs of light: on to what was picked)
+		if walk.then_item then
+			local nx = walk.then_item
+			stop_walk()
+			sel_item = nx
+			start_walk()
+			return
 		end
 		stop_walk("Arrived at " .. walk.label .. ".") return
 	end
@@ -7628,13 +9570,98 @@ local function walk_step(host_pressed)
 						local p2, rem2 = plan_path(nv, sx, sy, sz, gx, gz, gy, 0.3, true, 20000, avoid)
 						if rem2 < rem - 0.4 then p, rem = p2, rem2 end
 					end
+					-- (a route ending well above or below where you are going is not there: on the
+					-- rise over Batsureg's cave mouth, with the way in down below, auto walk said
+					-- it had arrived)
+					do
+						local q = p and p[#p]
+						if q and q[3] and gy and math.abs(q[3] - gy) > 1.6 and rem < 2.0 then rem = 2.0 end
+					end
+					-- at sea, a narrow channel between coasts you could land on (west of
+					-- Swinedimples, past the little island, on the way to Batsureg): keep less
+					-- room from those coasts
+					if rem > 3.0 and SAILING_NOW() then
+						SEA_AVOID_PAD = 0.7
+						local okA, av2 = pcall(avoid_list, walk.tx0, walk.tz0, px, pz)
+						SEA_AVOID_PAD = nil
+						if okA and av2 then
+							local p2, rem2 = plan_path(nv, sx, sy, sz, gx, gz, gy, 0.3, true, 40000, av2)
+							if rem2 < rem - 1.0 then p, rem, avoid = p2, rem2, av2 end
+						end
+					end
 					-- a narrow winding stair (Brigadoom's eastern tower): less room still (only for
 					-- somewhere near: out in a big field each try is a long search)
-					if rem > 1.0 and (gx - sx) ^ 2 + (gz - sz) ^ 2 < 1600 then
+					-- (or anywhere in a map that is not a big field: the Old School library's way
+					-- over the shelf tops, from its far end, is more than 40 steps from the stairs
+					-- as the crow flies, and without this the route came out as one to a dead end)
+					if rem > 1.0 and ((gx - sx) ^ 2 + (gz - sz) ^ 2 < 1600 or not nv.reach_big) then
 						local p2, rem2 = plan_path(nv, sx, sy, sz, gx, gz, gy, 0.2, true, 20000, avoid)
 						if rem2 < rem - 0.4 then p, rem = p2, rem2 end
 					end
 					p, rem = plan_past_doors(nv, sx, sy, sz, gx, gz, gy, avoid, p, rem)
+					-- the pots and barrels a route goes right past: in the way, so lift and smash them
+					-- there (the Old School's B2: "break one pot"; and you would rather they were
+					-- smashed than walked round)
+					local function smash_on(P)
+						local sm, prev = {}, { sx, sz }
+						for _, q in ipairs(P or {}) do
+							for _, a in ipairs(avoid) do
+								if a.thing and a.cx and (a.label or ""):find("pot or barrel", 1, true) then
+									local vx, vz = q[1] - prev[1], q[2] - prev[2]
+									local L2 = vx * vx + vz * vz
+									local t = L2 > 0 and math.max(0, math.min(1, ((a.cx - prev[1]) * vx + (a.cz - prev[2]) * vz) / L2)) or 0
+									local qx, qz = prev[1] + t * vx, prev[2] + t * vz
+									if (qx - a.cx) ^ 2 + (qz - a.cz) ^ 2 < 0.7 * 0.7 then
+										local dup = false
+										for _, o in ipairs(sm) do if o.x == a.cx and o.z == a.cz then dup = true end end
+										if not dup then sm[#sm + 1] = { x = a.cx, z = a.cz, label = a.label } end
+									end
+								end
+							end
+							prev = q
+						end
+						return #sm > 0 and sm or nil
+					end
+					local function plen(P)
+						local L, lx, lz = 0, sx, sz
+						for _, q in ipairs(P or {}) do L = L + math.sqrt((q[1] - lx) ^ 2 + (q[2] - lz) ^ 2) lx, lz = q[1], q[2] end
+						return L
+					end
+					local any_pot = false
+					for _, a in ipairs(avoid) do if a.thing and (a.label or ""):find("pot or barrel", 1, true) then any_pot = true end end
+					-- (still no way: past a pot or barrel in a narrow passage - the Old School's B2,
+					-- where a pot stands in the one way round to the hole in the wall to the classroom -
+					-- and past people and monsters too: they move, and one standing in a narrow part
+					-- of the only way round left none)
+					if rem > 1.5 then
+						local av4, any = {}, false
+						for _, a in ipairs(avoid) do if a.thing or a.person then any = true else av4[#av4 + 1] = a end end
+						if any then
+							local p2, rem2 = plan_path(nv, sx, sy, sz, gx, gz, gy, 0.3, true, 30000, av4)
+							if rem2 > 1.0 then
+								local p3, rem3 = plan_path(nv, sx, sy, sz, gx, gz, gy, 0.2, true, 30000, av4)
+								if rem3 < rem2 then p2, rem2 = p3, rem3 end
+							end
+							if rem2 < rem - 0.4 then
+								p, rem = p2, rem2
+								SMASH_PLAN = smash_on(p2)
+							end
+						end
+					elseif any_pot and p and #p > 0 then
+						-- (a way round pots and barrels much longer than straight through them:
+						-- through them, smashing them)
+						local L1 = plen(p)
+						local straight = math.sqrt((gx - sx) ^ 2 + (gz - sz) ^ 2)
+						if L1 > straight * 1.3 + 3 then
+							local av4 = {}
+							for _, a in ipairs(avoid) do if not (a.thing and (a.label or ""):find("pot or barrel", 1, true)) then av4[#av4 + 1] = a end end
+							local p2, rem2 = plan_path(nv, sx, sy, sz, gx, gz, gy, 0.3, true, 30000, av4)
+							if p2 and rem2 <= rem + 0.3 and plen(p2) < L1 * 0.75 - 2 then
+								local sm = smash_on(p2)
+								if sm then p, rem, SMASH_PLAN = p2, rem2, sm end
+							end
+						end
+					end
 					if rem > 1.5 then
 						local p2, rem2 = find_path(nv, sx, sz, gx, gz, 0.3, false, 20000, avoid)
 						if rem2 < rem - 1 then p, rem = p2, rem2 end
@@ -7643,6 +9670,12 @@ local function walk_step(host_pressed)
 				end)
 			end
 			local ok, p, rem = plan_resume(walk.co)
+			-- (a long search, before the first route: say it is under way, so it does not seem
+			-- that nothing happened)
+			if ok and walk.co and coroutine.status(walk.co) ~= "dead" and not walk.seg0 and not walk.working_said and frame - walk.start > 150 then
+				walk.working_said = true
+				queue("Working out the way.")
+			end
 			if not ok then
 				walk.nopath, walk.co, walk.stale = true, nil, nil
 			elseif coroutine.status(walk.co) == "dead" and walk.stale and walk.path and walk.path[walk.pi] and (rem or 0) > (walk.rem or 0) + 2 then
@@ -7653,26 +9686,94 @@ local function walk_step(host_pressed)
 			elseif coroutine.status(walk.co) == "dead" then
 				walk.co, walk.path, walk.pi, walk.wbest, walk.wprog, walk.rem = nil, p or {}, 1, 1e9, frame, rem or 0
 				walk.stale = nil
-				if LAST_THROUGH and LAST_THROUGH.id and walk.item and not walk.through then
+				-- (not in the Realm of the Mighty, where the "buildings" are whole floors: the way from
+				-- the door to Disc 3 to the foot of the stairs of light was sent in at that door and
+				-- round through Disc 3, when the floor in between is open)
+				if LAST_THROUGH and LAST_THROUGH.id and walk.item and not walk.through and (here_map_code() or ""):sub(1, 3) ~= "X04" then
 					walk.through = LAST_THROUGH
 					say("The way is through the " .. (LAST_THROUGH.label or "building"):gsub(" door$", ""):lower()
 						.. ": in at its door, out by its other door, and on.", false)
 				end
 				LAST_THROUGH = nil
+				walk.smash = SMASH_PLAN or walk.smash
+				SMASH_PLAN = nil
 				-- (the route was worked out over a few frames while you kept walking: start from
 				-- the part of it you have got to, not from where you were, which is behind you)
 				do
 					local P = walk.path
 					local function dd(a, x, z) return math.sqrt((a[1] - x) ^ 2 + (a[2] - z) ^ 2) end
+					-- (never past a point where the way goes up or down: the Magmaroo's L4, where the
+					-- slope down was skipped from right beside it, and the walk went on along the floor
+					-- above, up onto a bridge, and stuck)
 					while P[walk.pi + 1] and dd(P[walk.pi], px, pz) < 3
-						and dd(P[walk.pi + 1], px, pz) <= dd(P[walk.pi], P[walk.pi + 1][1], P[walk.pi + 1][2]) + 0.3 do
+						and dd(P[walk.pi + 1], px, pz) <= dd(P[walk.pi], P[walk.pi + 1][1], P[walk.pi + 1][2]) + 0.3
+						and not (py_l and ((P[walk.pi][3] and math.abs(P[walk.pi][3] - py_l) > 0.6)
+							or (P[walk.pi + 1][3] and math.abs(P[walk.pi + 1][3] - py_l) > 0.6))) do
 						walk.pi = walk.pi + 1
+					end
+				end
+				-- just come in by stairs (the bottom of the Gortress' stairs down to the Slurry
+				-- Quay, between the stair rail and the wall): the first step of the route brushed
+				-- the end of the rail, slid along it up the stairs and out again. Step straight
+				-- out from the way in first.
+				if not walk.stepped_out and walk.path[walk.pi] then
+					walk.stepped_out = true
+					local okn, n = pcall(nav_ready)
+					for _, e in ipairs(doors()) do
+						if okn and n and e.x0 and not (walk.x >= e.x0 - 0.5 and walk.x <= e.x1 + 0.5 and walk.z >= e.z0 - 0.5 and walk.z <= e.z1 + 0.5) then
+							local cx = math.max(e.x0, math.min(px, e.x1))
+							local cz = math.max(e.z0, math.min(pz, e.z1))
+							local d = math.sqrt((px - cx) ^ 2 + (pz - cz) ^ 2)
+							if d < 1.8 then
+								local mx, mz = px - (e.x0 + e.x1) / 2, pz - (e.z0 + e.z1) / 2
+								local ml = math.sqrt(mx * mx + mz * mz)
+								if ml > 0.1 then
+									local ax, az = px + mx / ml * 1.2, pz + mz / ml * 1.2
+									if clear_at(n, ax, az, 0.35, true) and not wall_between(n, px, pz, ax, az) then
+										-- (and back to the route's first point: the next one, from out there, can
+										-- cut back across the stairs)
+										walk.pi = 1
+										table.insert(walk.path, 1, { ax, az, py_l })
+										log_line(string.format("walk: step out from %s first, to %.1f,%.1f", e.label or "the way in", ax, az))
+									end
+								end
+								break
+							end
+						end
 					end
 				end
 				walk.wpx, walk.wpz = px, pz
 				walk.plan_d = math.sqrt((walk.x - px) ^ 2 + (walk.z - pz) ^ 2)
 				walk.seg0 = { px, pz }
 				walk.checked_from = frame
+				-- (for working out later why a walk went wrong: where it planned to go)
+				pcall(function()
+					local P, t = walk.path, {}
+					for k = 1, math.min(#P, 14) do t[#t + 1] = string.format("%.1f,%.1f%s", P[k][1], P[k][2], P[k][3] and string.format("@%.1f", P[k][3]) or "") end
+					local _, wy = player_pos()
+					log_line(string.format("walk from %.1f,%.1f,%.1f to %.1f,%.1f rem %.1f: %s", px, wy or 0, pz, walk.x, walk.z, walk.rem or -1, table.concat(t, " ")))
+				end)
+				-- a long way round, setting off away from it (the Old School library's stairs back up:
+				-- north up the book stairs and over the shelves, though they lie south): say so once,
+				-- so it does not seem to be going the wrong way
+				if not walk.long_said and not walk.ladder then
+					walk.long_said = true
+					local P, len, lx, lz = walk.path, 0, px, pz
+					for k = walk.pi or 1, #P do len = len + math.sqrt((P[k][1] - lx) ^ 2 + (P[k][2] - lz) ^ 2) lx, lz = P[k][1], P[k][2] end
+					local straight = walk.plan_d
+					-- (the way it heads: the first turn a few steps off, not one right beside you)
+					local first = P[walk.pi or 1]
+					for k = walk.pi or 1, #P do
+						first = P[k]
+						if (P[k][1] - px) ^ 2 + (P[k][2] - pz) ^ 2 > 16 then break end
+					end
+					local away = first and straight > 3 and ((first[1] - px) * (walk.x - px) + (first[2] - pz) * (walk.z - pz)) < 0
+					if len > 25 and len > straight * 2.2 and away then
+						say("The long way round, about " .. math.floor(len + 0.5) .. " steps: it sets off away from it.", false)
+					elseif len > 25 and len > straight * 3 then
+						say("The long way round, about " .. math.floor(len + 0.5) .. " steps.", false)
+					end
+				end
 			end
 			if not (walk.stale and walk.path) then
 				-- while a long route is still being worked out (a second or so in a big town), make a
@@ -7692,6 +9793,13 @@ local function walk_step(host_pressed)
 		end
 		local wp = walk.path[walk.pi]
 		while wp and ((wp[1] - px) ^ 2 + (wp[2] - pz) ^ 2) < 0.25 do
+			-- (over or under the point, on another floor: work the way out again from here,
+			-- which goes by the slope or stairs between)
+			if wp[3] and py_l and math.abs(wp[3] - py_l) > 0.9 and (walk.lvl_replans or 0) < 4 then
+				walk.lvl_replans = (walk.lvl_replans or 0) + 1
+				walk.path = nil
+				return
+			end
 			walk.seg0 = { wp[1], wp[2] }
 			walk.pi, walk.wbest, walk.wprog = walk.pi + 1, 1e9, frame
 			wp = walk.path[walk.pi]
@@ -7722,7 +9830,22 @@ local function walk_step(host_pressed)
 				if walk.replans > 12 then
 					local label, tx, tz = walk.label, walk.x, walk.z
 					stop_walk()
-					say("Stuck. " .. label:gsub("^%l", string.upper) .. " is " .. directions_to(tx, tz) .. ". Walk a few steps another way, then try again.", true)
+					-- (what can be reached is worked out again next time)
+					REACH, REACH_SHUT = nil, nil
+					-- someone standing or lying in the way (Greygnarl across his lair's doorway at
+					-- the Magmaroo's summit): say who, as talking to them is likely what to do
+					local who = nil
+					local ok, ppl = pcall(nearby_in_category, 1)
+					if ok and ppl then
+						local bd = 4.5
+						for _, it in ipairs(ppl) do
+							local d = math.sqrt((it.x - px) ^ 2 + (it.z - pz) ^ 2)
+							if d < bd and it.label and it.label ~= label then who, bd = it.label, d end
+						end
+					end
+					say("Stuck. " .. label:gsub("^%l", string.upper) .. " is " .. directions_to(tx, tz) .. "."
+						.. (who and (" " .. who:gsub("^%l", string.upper) .. " is close by and may be in the way.") or "")
+						.. " Walk a few steps another way, then try again.", true)
 					return
 				end
 				local moved = walk.wpx and math.sqrt((px - walk.wpx) ^ 2 + (pz - walk.wpz) ^ 2) or 0
@@ -7741,7 +9864,17 @@ local function walk_step(host_pressed)
 		end
 		-- the route is done: the last bit is straight
 		dx, dz = walk.x - px, walk.z - pz
-		if walk.exit and (walk.rem or 0) > 1.0 and d < 4 then start_exit_push(walk, px, pz) return end
+		-- (near enough its box, not its middle: out of Batsureg's cave the floor the map gives
+		-- stops short of the way out, and its box's middle was just over 4 steps off)
+		local dbox = d
+		do
+			local it = walk.item
+			if walk.exit and it and it.x0 and it.x1 and it.z0 and it.z1 then
+				local bx, bz = math.max(it.x0, math.min(px, it.x1)), math.max(it.z0, math.min(pz, it.z1))
+				dbox = math.min(d, math.sqrt((bx - px) ^ 2 + (bz - pz) ^ 2))
+			end
+		end
+		if walk.exit and (walk.rem or 0) > 1.0 and dbox < 4 then start_exit_push(walk, px, pz) return end
 		if walk.door and (walk.rem or 0) > 3.0 and walk.stage == "front" and not walk.door.flipped and not walk.exit then
 			-- no way to this side of the door: try its other side
 			local dr = walk.door
@@ -7975,6 +10108,28 @@ function party_records()
 	return list
 end
 party_records_g = party_records
+-- "But nothing happens." out of battle (Heal All, or a healing spell or herb, with nothing it can
+-- do) says why: someone is dead, which Heal All cannot mend (and when the one who heals is dead,
+-- no one is left to cast), or everyone's HP is already full.
+function heal_note(text)
+	if not text:match("^%s*But nothing happens%.%s*$") or in_battle() then return text end
+	local ok, list = pcall(party_records)
+	if not ok or not list or #list == 0 then return text end
+	local dead, full = {}, true
+	for _, r in ipairs(list) do
+		if r.hp == 0 then dead[#dead + 1] = (r.name:gsub("^%l", string.upper))
+		elseif r.hp < r.maxhp then full = false end
+	end
+	if #dead == 1 then
+		return text .. " " .. dead[1] .. " is dead. Heal All does not bring anyone back."
+	elseif #dead > 1 then
+		local last = table.remove(dead)
+		return text .. " " .. table.concat(dead, ", ") .. " and " .. last .. " are dead. Heal All does not bring anyone back."
+	elseif full then
+		return text .. " Everyone's HP is full."
+	end
+	return text
+end
 
 -- Experience: remember everyone's total outside battles; the battle adds the reward just before
 -- "... receives some experience!", so the difference is what was earned.
@@ -8007,6 +10162,26 @@ BATTLE_STRIDE = 0x448
 -- Whose turn it is to pick a command: the battle keeps the number of that fighter here
 -- (fighters are 0x448 bytes apart, in the battle's own order), with max HP and MP at the start.
 BATTLE_ACTOR_IDX, BATTLE_FIGHTER0 = 0x0239532C, 0x02395B10
+-- A party member's fighter: the fighters are in the party's own order, so the one at the same
+-- place, if its max HP and MP are that member's; failing that, the only fighter with them.
+-- (Matching by max HP and MP alone gave two members alike, Retro and Bish both 202 and 13, the
+-- same fighter: Bish read as full while he was down to 68.)
+function battle_fighter_of(members, i)
+	local r = members[i]
+	if not r then return nil end
+	local function ok(b) return inram(b, 8) and u32(b - 8) - u32(b - 4) == 0x18 and u16(b) == r.maxhp and u16(b + 2) == r.maxmp end
+	local b = BATTLE_FIGHTER0 + (i - 1) * BATTLE_STRIDE
+	if i <= 4 and ok(b) then return b end
+	local found = nil
+	for k = 0, 3 do
+		local c = BATTLE_FIGHTER0 + k * BATTLE_STRIDE
+		if ok(c) then
+			if found then return nil end
+			found = c
+		end
+	end
+	return found
+end
 function battle_actor_name()
 	local idx = u8(BATTLE_ACTOR_IDX)
 	if idx > 3 then return nil end
@@ -8014,8 +10189,11 @@ function battle_actor_name()
 	if u32(b - 8) - u32(b - 4) ~= 0x18 then return nil end
 	local mh, mm = u16(b), u16(b + 2)
 	if u16(b + 4) == 0 then return nil end            -- the dead do not pick commands
+	-- (the fighters are in the party's order)
+	local members = party_records()
+	if members[idx + 1] and battle_fighter_of(members, idx + 1) == b then return members[idx + 1].name end
 	local found = nil
-	for _, r in ipairs(party_records()) do
+	for _, r in ipairs(members) do
 		if r.maxhp == mh and r.maxmp == mm then
 			if found then return nil end        -- two alike: can't tell
 			found = r.name
@@ -8033,10 +10211,18 @@ end
 -- Each fighter goes to the party member with the same max HP and max MP.
 function battle_values(members)
 	if #members == 0 or not in_battle() then return members end
-	local used = {}
+	local used, usedf = {}, {}
+	-- (first each member's own fighter, at the same place in the party's order)
+	for i, r in ipairs(members) do
+		local b = battle_fighter_of(members, i)
+		if b then
+			local hp, mp = u16(b + 4), u16(b + 6)
+			if hp <= r.maxhp and mp <= r.maxmp then r.hp, r.mp, used[r], usedf[b] = hp, mp, true, true end
+		end
+	end
 	for i = 0, 3 do
 		local b = BATTLE_FIGHTER0 + i * BATTLE_STRIDE
-		if inram(b, 8) and u32(b - 8) - u32(b - 4) == 0x18 then
+		if not usedf[b] and inram(b, 8) and u32(b - 8) - u32(b - 4) == 0x18 then
 			local mh, mm, hp, mp = u16(b), u16(b + 2), u16(b + 4), u16(b + 6)
 			if mh > 0 and hp <= mh and mp <= mm then
 				for _, r in ipairs(members) do
@@ -8145,10 +10331,30 @@ function layout_string_raw(t, sid)
 	end
 	return nil
 end
+-- (the words are kept while the table of them stays the same: where it is, how many, and a
+-- sample of what is in it, checked once a frame, as every shop's table sits at the same place)
+ls_sig, ls_sig_frame = nil, -1
 local function layout_string(L, sid)
 	local t = u32(L)
 	if not inram(t, 8) then return nil end
-	if t ~= ls_table then ls_cache, ls_table = {}, t end
+	if t ~= ls_table then ls_cache, ls_table, ls_sig_frame = {}, t, -1 end
+	if ls_sig_frame ~= frame then
+		ls_sig_frame = frame
+		local e, n = u32(t), u16(t + 4)
+		local sig = e .. ":" .. n
+		if n > 0 and n <= 2000 and inram(e, n * 8) then
+			-- (16 entries spread through it: each one's id, and the first letters of its words)
+			local h = 0
+			for j = 0, 15 do
+				local k = (j * (n - 1)) // 15
+				local en = e + k * 8
+				local sp = u32(en + 4)
+				h = (h * 31 + u16(en) + (inram(sp, 8) and (u32(sp) + u32(sp + 4) * 3) or sp)) % 0x7FFFFFFF
+			end
+			sig = sig .. ":" .. h
+		end
+		if sig ~= ls_sig then ls_cache, ls_sig = {}, sig end
+	end
 	local c = ls_cache[sid]
 	if type(c) == "string" then return c end
 	if type(c) == "number" and frame - c < 30 then return nil end
@@ -8251,13 +10457,16 @@ end
 -- (a screen can have more than one How many? window, such as the Krak Pot's: the one that is
 -- open is the one)
 function qty_find(L, W, count)
-	if qty.W ~= W or frame - qty.checked >= 60 or not qty.list then
+	-- (looked for again every second, or every sixth of a second while there is none)
+	if qty.W ~= W or frame - qty.checked >= ((qty.list and #qty.list > 0) and 60 or 10) or not qty.list then
 		qty.W, qty.checked, qty.list = W, frame, {}
 		for i = 0, count - 1 do
 			local a = W + 0x30 * i
 			local k, sid = u16(a + 0x12) >> 8, u16(a + 0x0E)
 			if (k == 0xFA or k == 0xAA) and sid ~= 0xFFFF and layout_string(L, sid) == "How many?" then
 				local win = window_of(L, i)
+				-- (a box no window lists: the list of windows is out of date)
+				if not win then lw_cache.list = nil win = window_of(L, i) end
 				if win then qty.list[#qty.list + 1] = { i = i, win = win } end
 			end
 		end
@@ -8319,6 +10528,11 @@ function qty_held(L, W, count, sel, skip)
 				end
 				out[#out + 1] = got and (nm[3] .. " " .. got) or (held_win and (nm[3] .. " none")) or nm[3]
 			end
+			-- (a shop's "Number Held" window with just the one number: how many you have in all)
+			if held_win and #names == 0 and #nums >= 1 then
+				local v = nums[1][3]
+				out[#out + 1] = (v == 0 or v == "none") and "none" or tostring(v)
+			end
 		end
 	end
 	return out
@@ -8367,10 +10581,31 @@ function box_shown(W, i)
 	local a = W + 0x30 * i
 	return u16(a + 0x0A) ~= 0 and (u8(a + 0x2A) & 1) == 0
 end
-lw_cache = { L = nil, t = nil, list = nil }
+-- (kept while the layout stays the same. Every shop's layout sits at the same addresses, and a
+-- list read while a layout was still being loaded is junk, so what is in the windows' table is
+-- checked too, once a frame, not just where it is)
+lw_cache = { L = nil, t = nil, list = nil, sig = nil, frame = -1 }
+function layout_windows_sig(L)
+	local t, n = u32(L + 0x0C), u16(L + 0x10)
+	local W, count = u32(L + 4), u16(L + 8)
+	local sig = t .. ":" .. n .. ":" .. W .. ":" .. count
+	if n == 0 or n > 64 or not inram(t, n * 0x18) then return sig end
+	local h = 0
+	for k = 0, n - 1 do
+		local e = t + k * 0x18
+		h = (h * 31 + u32(e) + u8(e + 0x13) * 7 + u16(e + 8) * 13 + u16(e + 0x0A) * 17 + u16(e + 0x0C) * 19 + u16(e + 0x0E) * 23 + u16(e + 0x10) * 29) % 0x7FFFFFFF
+	end
+	return sig .. ":" .. h
+end
 function layout_windows_cached(L)
 	local t = u32(L + 0x0C)
-	if lw_cache.L ~= L or lw_cache.t ~= t or not lw_cache.list then lw_cache.L, lw_cache.t, lw_cache.list = L, t, layout_windows(L) end
+	if lw_cache.L == L and lw_cache.t == t and lw_cache.list and lw_cache.frame ~= frame then
+		lw_cache.frame = frame
+		if layout_windows_sig(L) ~= lw_cache.sig then lw_cache.list = nil end
+	end
+	if lw_cache.L ~= L or lw_cache.t ~= t or not lw_cache.list then
+		lw_cache.L, lw_cache.t, lw_cache.list, lw_cache.sig, lw_cache.frame = L, t, layout_windows(L), layout_windows_sig(L), frame
+	end
 	return lw_cache.list
 end
 function window_of(L, i)
@@ -8514,6 +10749,7 @@ end
 local function read_layout()
 	local p = u32(LAYOUT_PTR)
 	if p == 0 or not inram(p, 0x40) then lay_state = nil return end
+	local p0 = p
 	-- two layouts can be up at once (a list below, details above): the pointer follows the one
 	-- drawn last, which may have no cursor. Then use the last one that had a cursor.
 	local fallback_ok, using_fallback = true, false
@@ -8533,6 +10769,12 @@ local function read_layout()
 	local q = read_quantity(L, W, count, sel, true)
 	if not q and lay_good and lay_good ~= p and inram(lay_good, 0x40) then
 		local g = lay_good - 4
+		local gW, gn = u32(g + 4), u16(g + 8)
+		if gn > 0 and gn < 1000 and inram(gW, gn * 0x30) then q = read_quantity(g, gW, gn, u16(g + 0x36), true) end
+	end
+	-- (and the layout drawn last, when the list's was used instead of it)
+	if not q and p0 ~= p then
+		local g = p0 - 4
 		local gW, gn = u32(g + 4), u16(g + 8)
 		if gn > 0 and gn < 1000 and inram(gW, gn * 0x30) then q = read_quantity(g, gW, gn, u16(g + 0x36), true) end
 	end
@@ -8599,6 +10841,11 @@ local function read_layout()
 	table.sort(extra, function(x, y) return x[1] < y[1] end)
 	if text:match("^%?%?%?+$") then text = "not found yet" end      -- a monster or item not seen yet
 	local line = text
+	-- in a shop, what kind of weapon or gear it is ("oak staff, wand, 120 gold")
+	if shop then
+		local kind = item_kind_of(text)
+		if kind then line = line .. ", " .. kind end
+	end
 	for k, e in ipairs(extra) do
 		local t = e[2]
 		if shop and t:match("^%d+$") then t = t .. (k == 1 and " gold" or " held") end
@@ -9008,6 +11255,8 @@ function ui_text(e)
 	end
 	local s = ui_string(u16(e + 0x38))
 	if s and s:match("^%?%?%?+$") then return "not found yet" end
+	-- (the Quest List's first screen: its two choices have no words the table gives)
+	if not s and rec and rec.active then s = QUEST_UI_SIDS[u16(e + 0x38)] end
 	return s
 end
 function ui_scan()
@@ -9107,6 +11356,24 @@ function read_ui_screen()
 		DQVC_DETAIL_AT = nil
 		local okd, dd = pcall(dqvc_detail)
 		if okd and dd then queue(dd) end
+	end
+	-- an item in Battle Records' Wardrobe: its numbers ("Defence 11, Agility 20"), from the box of
+	-- numbers beside it, filled in a moment after the cursor moves
+	if REC_STATS_AT and frame >= REC_STATS_AT then
+		REC_STATS_AT = nil
+		-- (the box is looked for a little at a time: the first time, it takes a few goes)
+		local okf, sp = pcall(find_stat_panel)
+		if not (okf and sp) then
+			REC_STATS_TRIES = (REC_STATS_TRIES or 0) + 1
+			if REC_STATS_TRIES < 24 then REC_STATS_AT = frame + 1 end
+			return
+		end
+		REC_STATS_TRIES = 0
+		local oks, st = pcall(stat_panel_read)
+		if oks and st and st ~= "" and st ~= "cannot equip" then
+			st = st:gsub("^equipped, ", "")
+			if st ~= "" and st ~= "cannot equip" then queue(st) end
+		end
 	end
 	if UI_SAID_RESET and UI_SAID_RESET ~= ui.reset_seen then ui.reset_seen, ui.said = UI_SAID_RESET, {} end
 	local tbl = u32(UI_STRINGS)
@@ -9210,8 +11477,19 @@ function read_ui_screen()
 		local dsc = nm and item_desc_of((nm:gsub("^%s+", "")))
 		if dsc then UI_DESC = dsc end
 		if detail then UI_DESC = (UI_DESC and (UI_DESC .. " ") or "") .. detail end
+		-- (a row of the Quest List: "Quest 13, All Fired Up", or not found yet)
+		do
+			local qn, rest, pos = line:match("^(%d%d%d)%s*(.-)(, %d+ of %d+)$")
+			if qn and rec and rec.active then
+				local nm2 = rest:match("^%?+$") and nil or rest
+				line = "Quest " .. tonumber(qn) .. ", " .. (nm2 or "not found yet") .. pos
+				QUEST_ROW = { name = nm2, at = frame + 6, before = cstring(QUEST_BOX, 400) }
+			end
+		end
 		if frame - last_dialogue_frame < 5 then queue(line) else say(line, true) end
 		if UI_DESC then queue(UI_DESC) UI_DESC = nil end
+		-- (a Wardrobe item: its numbers after the description)
+		if rec and rec.active and nm and line:find(", row %d+, column %d+") and not line:find("not found yet", 1, true) then REC_STATS_AT, REC_STATS_TRIES = frame + 10, 0 end
 	end
 end
 
@@ -9219,7 +11497,37 @@ end
 -- Battle Records (Stella's book): big picture buttons with no text in memory. The menu keeps a
 -- small block: the ids of the buttons on show (+0, one byte each), how many (+8) and the cursor
 -- (+0x28), followed by pointers back into itself (+0x2C = +0x14, +0x34 = +0x24, +0x38 = +0x28).
-REC_LABELS = { [0] = "Defeated Monster List", "Wardrobe", "Item List", "Alchenomicon", "Accolades Earnt", "Guest List" }
+REC_LABELS = { [0] = "Defeated Monster List", "Wardrobe", "Item List", "Alchenomicon", "Accolades Earnt", "Quest List" }
+-- The Quest List: rows "<number> <name>" ("??????" for one not found yet), and the quest's
+-- words in the text box below (0x0211995C) once the cursor is on it: the request while you are
+-- on it, the "You gave..." line once it is done. The game's quest strings, kept as name, request
+-- and done line one after another, tell which.
+QUEST_BOX = 0x0211995C
+QUEST_UI_SIDS = { [8] = "Normal Quest List", [9] = "Extra Quest List" }
+function quest_status(name, box)
+	-- (the list comes sorted by state, quests underway first; the box gives the request for one
+	-- underway, and what you did, "You took Angus...", for one complete)
+	local t = clean((box or ""):gsub("\n", " "))
+	if t:match("^You ") and not t:find("currently accept", 1, true) and not t:find("yet to", 1, true) then return "done" end
+	return "accepted"
+end
+function quest_box_step()
+	if not QUEST_ROW or frame < QUEST_ROW.at then return end
+	local box = cstring(QUEST_BOX, 400)
+	-- (the box is filled in a moment after the cursor moves, a bit at a time: wait for it to
+	-- change, then to stay the same for a moment; read half written it lost letters)
+	if box ~= QUEST_ROW.last then QUEST_ROW.last, QUEST_ROW.stable = box, frame return end
+	if box == QUEST_ROW.before and frame - QUEST_ROW.at < 40 then return end
+	if frame - QUEST_ROW.stable < 10 then return end
+	local q = QUEST_ROW
+	QUEST_ROW = nil
+	-- (a line break in the box can stand for the space between two words: "wants\nsome")
+	local t = clean((box:gsub("\n", " "))):gsub("%s+", " ")
+	if t == "" or not printable(box) then return end
+	local st = q.name and quest_status(q.name, box)
+	local lead = st == "done" and "Complete. " or st == "accepted" and "Underway. " or ""
+	queue(lead .. t)
+end
 rec = { addr = nil, until_frame = -1, last = nil, next_scan = 0 }
 function rec_valid(m)
 	return inram(m, 0x40) and u32(m + 0x38) == m + 0x28 and u32(m + 0x2C) == m + 0x14 and u32(m + 0x34) == m + 0x24
@@ -9229,6 +11537,7 @@ function read_records_menu(pad)
 		rec.until_frame, rec.addr, rec.last, rec.active = frame + 400, nil, nil, true
 	end
 	rec.pad_a = pad.a
+	pcall(quest_box_step)
 	-- the play time on show (only on this screen) also says you are in it (the mod may have been
 	-- restarted inside, missing the A press)
 	local clock = menu_raw_seen:match("^<PLTT=%d+><Y=%d+><XR=%d+>%d+</XR><X=%d+>:<XR=%d+>%d+</XR>$")
@@ -9354,6 +11663,27 @@ end
 -- messages the game has loaded, and the cursor is copied to the player's record (+0x250), like
 -- the yes or no answer.
 choice = { sig = nil, items = nil, last = nil }
+-- The Starflight Express's stops, as the game has them loaded: a bank of short names from "The
+-- Observatory" to "Cancel" (the stops you have been to, and Cancel last)
+function starflight_stops()
+	for _, rg in ipairs({ { 0x0211C000, 0x24000 }, { 0x02300000, 0xC0000 } }) do
+		local blob = mem_str(rg[1], rg[2])
+		local i = blob:find("\0The Observatory\0", 1, true)
+		if i then
+			local items, p = {}, i + 1
+			for _ = 1, 30 do
+				local e = blob:find("\0", p, true)
+				if not e then break end
+				local t = clean(blob:sub(p, e - 1))
+				if t == "" or #t > 40 then break end
+				items[#items + 1] = t
+				p = e + 1
+				if t == "Cancel" then return items end
+			end
+		end
+	end
+	return nil
+end
 function find_choice_lists(speaker)
 	local lists, seen = {}, {}
 	-- (the game loads the place's messages where the heap has room: low down as a rule, but
@@ -9422,6 +11752,16 @@ function question_items(m, n)
 	end
 	return nil
 end
+-- The places a choice window's cursor block can be: up high as a rule, but the Starflight
+-- Express's list of stops has its own lower down (two copies at 0x022A5DA8), and with none found
+-- up high the cursor was read from somewhere else ("Alltrades Abbey, 2 of 5" whatever was picked)
+function choice_ctl_cands()
+	local out = {}
+	for _, rg in ipairs({ { 0x02280000, 0x40000 }, { 0x02380000, 0x40000 } }) do
+		for _, x in ipairs(find_selfptr(rg[1], rg[2], -0x10)) do out[#out + 1] = x end
+	end
+	return out
+end
 function read_choice()
 	local m = menu_raw_seen
 	local asking = m:sub(-5) == "<ADD>" and (m:find("<PAGE>", 1, true) or m:find("//", 1, true) or m:find("<N_TURN>", 1, true))
@@ -9433,7 +11773,16 @@ function read_choice()
 		local qt = cstring(u32(PAGE_START), 200):match("^([^\n\r\255<]-%?)\n\255")
 		if qt and #qt > 3 and #qt < 100 and not qt:find("//", 1, true) then m, plain = qt .. "<ADD>", true end
 	end
-	if not asking and not plain then choice.sig, choice.items, choice.last = nil, nil, nil return end
+	-- (the Starflight Express's stops: Sterling's "Just let me know which stop you need droppin'
+	-- off at, then." is a statement waiting on a choice, \10\255, and its list is a bank of its
+	-- own, "The Observatory", "Alltrades Abbey", ... "Cancel")
+	local starflight = false
+	if not asking and not plain then
+		local pgraw = cstring(u32(PAGE_START), 300)
+		local q = pgraw:match("^(.-)\n\255")
+		if q and pgraw:find("which stop", 1, true) then m, starflight = q .. "<ADD>", true end
+	end
+	if not asking and not plain and not starflight then choice.sig, choice.items, choice.last = nil, nil, nil return end
 	-- the same question asked again (talking to Erinn twice) is a new question
 	local sig = m .. "#" .. tostring(msg_serial)
 	if sig ~= choice.sig then
@@ -9441,9 +11790,13 @@ function read_choice()
 		choice.items, choice.cands, choice.retry = nil, nil, frame
 		choice.since, choice.ctl = frame, nil
 	end
+	if starflight and not choice.items and frame >= (choice.retry or 0) and frame - choice.since < 300 then
+		choice.retry = frame + 15
+		choice.items = starflight_stops()
+	end
 	-- the list of choices among the messages the game has loaded: look again for a while if it
 	-- is not there yet, or if there are several to choose from (the window's count decides)
-	if not choice.items and frame >= (choice.retry or 0) and frame - choice.since < 300 then
+	if not starflight and not choice.items and frame >= (choice.retry or 0) and frame - choice.since < 300 then
 		choice.retry = frame + 15
 		local lists = find_choice_lists(m:match("//([^/]+)//") and ("//" .. m:match("//([^/]+)//") .. "//") or nil)
 		if MENU_DEBUG then log_line("choice lists " .. #lists) end
@@ -9454,7 +11807,7 @@ function read_choice()
 	-- window has (its cursor block's count)
 	if not choice.items and not choice.cands and frame - choice.since >= 15 and frame >= (choice.next_scan or 0) and frame - choice.since < 300 then
 		choice.next_scan = frame + 15
-		for _, x in ipairs(find_selfptr(0x02380000, 0x40000, -0x10)) do
+		for _, x in ipairs(choice_ctl_cands()) do
 			local c = x - 0x30
 			if u32(c + 0x24) == c + 0x0C and u32(c + 0x2C) == c + 0x1C then
 				local n = u32(c + 4)
@@ -9467,7 +11820,7 @@ function read_choice()
 	end
 	if not choice.items and choice.cands and not choice.ctl and frame >= (choice.next_scan or 0) and frame - choice.since < 300 then
 		choice.next_scan = frame + 15
-		for _, x in ipairs(find_selfptr(0x02380000, 0x40000, -0x10)) do
+		for _, x in ipairs(choice_ctl_cands()) do
 			local c = x - 0x30
 			if u32(c + 0x24) == c + 0x0C and u32(c + 0x2C) == c + 0x1C then
 				local n, match = u32(c + 4), nil
@@ -9493,7 +11846,7 @@ function read_choice()
 	-- +0x2C = +0x1C, +0x30 = +0x20), with the count at +4 and the cursor at +0x20
 	if choice.items and not choice.ctl and frame >= (choice.next_scan or 0) and frame - choice.since < 300 then
 		choice.next_scan = frame + 15
-		for _, x in ipairs(find_selfptr(0x02380000, 0x40000, -0x10)) do
+		for _, x in ipairs(choice_ctl_cands()) do
 			local c = x - 0x30
 			if u32(c + 0x24) == c + 0x0C and u32(c + 0x2C) == c + 0x1C and u32(c + 4) == #choice.items then
 				choice.ctl = c break
@@ -9922,7 +12275,7 @@ local function hexdump(s)
 		return string.format("\\x%02X", b)
 	end))
 end
-local function capture()
+local function capture(quiet)
 	local f = io.open(LOG_FILE, "a")
 	if not f then say("Could not write the log.") return end
 	f:write("==== frame " .. frame .. " " .. os.date() .. "\n")
@@ -9985,9 +12338,24 @@ local function capture()
 		end
 	end)
 	f:write(string.format("equip %d %d %d %d shown %d\n", u32(EQUIP_LIST), u32(EQUIP_LIST + 8), u32(EQUIP_LIST + 0x18), u32(EQUIP_LIST + 0x1C), u16(EQUIP_SHOWN)))
+	pcall(function()
+		f:write(string.format("qty W %s idx %s list %s checked %d said %s pending %s lay_good %s lw %s/%s ls %s\n",
+			tostring(qty.W), tostring(qty.idx), tostring(qty.list and #qty.list), frame - (qty.checked or 0), tostring(qty.said), tostring(qty.pending),
+			tostring(lay_good), tostring(lw_cache.L), tostring(lw_cache.t), tostring(ls_table)))
+	end)
 	f:write("last said: " .. last_said .. "\n\n")
 	f:close()
-	say("Snapshot saved.")
+	if not quiet then say("Snapshot saved.") end
+end
+-- (for working on the mod: a file called dq9-access-snap.txt in the access folder takes the same
+-- snapshot as the capture key, without a word, and is removed)
+function snap_file_step()
+	if frame % 120 ~= 0 then return end
+	local f = io.open(DIR .. "dq9-access-snap.txt", "r")
+	if not f then return end
+	f:close()
+	os.remove(DIR .. "dq9-access-snap.txt")
+	pcall(capture, true)
 end
 
 ------------------------------------------------------------------------------ keys ----------
@@ -10128,10 +12496,11 @@ function route_request(beacon)
 	if beacon then
 		local ok = sound and select(1, pcall(sound.ready)) and sound.ready()
 		if not ok then
-			say(sound and "No 3D sound: the file openal_soft.dll is missing from the DQ9 access folder." or
+			say(sound and "No sound: the file openal_soft.dll is missing from the DQ9 access folder." or
 				"The beacon needs the new game part of the mod: run Install DQ9 Access.bat once.", true)
 			return
 		end
+		pcall(steam_audio_check)
 		beacon_start(it, gx, gz, nv, avoid, (it.obj or it.rot) and counter_route or nil)
 		return
 	end
@@ -10419,12 +12788,14 @@ function beacon_step()
 		local hd = math.max(0.6, math.min(d, 12))
 		local sx, sz = math.sin(ang) * hd, -math.cos(ang) * hd
 		local behind = math.abs(ang) > 1.75
-		pcall(sound.play, "knock", sx, 0, sz, 1.25 * BEACON_VOL / 10, behind and 0.7 or 1.0)
-		if math.abs(ang) < 0.25 then b.lock_at, b.lock_pos = frame + 4, { sx, sz } end
+		local okb, blocked = pcall(sound_blocked, tx, tz)
+		blocked = okb and blocked or 0
+		pcall(sound.play, "knock", sx, 0, sz, 1.25 * BEACON_VOL / 10, behind and 0.7 or 1.0, blocked)
+		if math.abs(ang) < 0.25 then b.lock_at, b.lock_pos, b.lock_blocked = frame + 4, { sx, sz }, blocked end
 		b.next_knock = frame + math.floor(60 * math.max(0.18, math.min(1.1, 0.12 + d * 0.09)) + 0.5)
 	end
 	if b.lock_at and frame >= b.lock_at then
-		pcall(sound.play, "lock", b.lock_pos[1], 0, b.lock_pos[2], 0.9 * BEACON_VOL / 10)
+		pcall(sound.play, "lock", b.lock_pos[1], 0, b.lock_pos[2], 0.9 * BEACON_VOL / 10, 1.0, b.lock_blocked or 0)
 		b.lock_at = nil
 	end
 end
@@ -10477,11 +12848,12 @@ function beacon_toggle()
 	route_request(true)
 end
 
--- The auto walk beep tells you that you are really moving, and how near you are:
---   a beep for every step you actually cover (so it goes as fast as you walk, and stops when you
---   stop), higher in pitch the nearer you are to where you are going (along the way, not as the
---   crow flies); while you are standing still (working out the way, turning, held up by
---   something) a soft low knock about once a second instead, so you know it is still on.
+-- The auto walk beep tells you how near you are, like a parking sensor: slow when you are far
+--   from where you are going (about one a second from 25 steps away or more), faster and faster
+--   as you get closer (about eight a second for the last step), and higher in pitch too. The
+--   distance is along the way, not as the crow flies. It beeps while you are moving; while you are
+--   standing still (working out the way, turning, held up by something) a soft low knock about
+--   once a second instead, so you know it is still on.
 WALK_BEEP_NEXT = 0
 wbeep = { x = nil, z = nil, moved = 0, still = 0, knock_next = 0 }
 -- The auto walk beep, louder than a sound can be played at once: the same beep on two or three
@@ -10517,7 +12889,9 @@ function walk_beep()
 	if not wbeep.x or wbeep.walk ~= walk then
 		-- a new walk: a beep straight away, so you know it has started
 		wbeep.x, wbeep.z, wbeep.moved, wbeep.still, wbeep.walk = px, pz, 0, 0, walk
-		walk_beep_sound(walk_beep_pitch(walk_left(px, pz)))
+		local left0 = walk_left(px, pz)
+		walk_beep_sound(walk_beep_pitch(left0))
+		wbeep.next = frame + walk_beep_gap(left0)
 		wbeep.knock_next = frame + 60
 		return
 	end
@@ -10531,17 +12905,24 @@ function walk_beep()
 		wbeep.still = wbeep.still + 1
 	end
 	local left = walk_left(px, pz)
-	-- a beep per step covered; closer together for the last few steps
-	local step = left < 4 and 0.5 or 1.0
-	if wbeep.moved >= step then
-		wbeep.moved = 0
+	-- moving: the next beep comes sooner the nearer you are
+	if wbeep.still <= 10 and frame >= (wbeep.next or 0) then
 		walk_beep_sound(walk_beep_pitch(left))
+		wbeep.next = frame + walk_beep_gap(left)
 		wbeep.knock_next = frame + 60
+	elseif wbeep.still <= 10 and wbeep.next and wbeep.next > frame + walk_beep_gap(left) then
+		-- (got much nearer since the last beep: do not wait out a long gap)
+		wbeep.next = frame + walk_beep_gap(left)
 	elseif wbeep.still > 30 and frame >= wbeep.knock_next then
 		-- standing still: a soft low knock, once a second
 		pcall(sound.play, "knock", 0, 0, -1, 0.5 * WALK_BEEP_VOL / 10, 0.6)
 		wbeep.knock_next = frame + 60
 	end
+end
+-- frames to the next beep: 60 (a second) from 25 steps away, down to 7 at the target
+function walk_beep_gap(left)
+	local t = math.max(0, math.min(1, left / 25))
+	return math.floor(7 + 53 * t ^ 0.8 + 0.5)
 end
 -- higher the nearer you are: an octave up over the last 20 steps
 function walk_beep_pitch(left)
@@ -10555,6 +12936,47 @@ end
 -- mod's settings. While you are on it, or in the settings, the game does not get the D-pad, A
 -- or B (the buttons are read as you press them: joypad.getraw).
 SETTINGS_FILE = DIR .. "dq9-access-settings.txt"
+-- Steam Audio places the sounds (the game's part of the mod from patch 6). When it could not
+-- start, say so once, with the first beacon: the knocks are then only panned left and right.
+function steam_audio_check()
+	if STEAM_AUDIO_TOLD or not sound or not sound.engine then return end
+	local ok, got = pcall(sound.engine)
+	if ok and got == "plain" then
+		STEAM_AUDIO_TOLD = true
+		queue("Steam Audio did not start (phonon.dll missing from the DQ9 access folder?), so the knocks are only panned left and right.")
+	end
+end
+-- How much a wall is in the way of a sound at (tx, tz) from where you are, 0 to 1: three lines
+-- to it side by side, half a step apart, and how many of them the game's walls at your height
+-- cut. (Round a corner it is partly in the way, and the sound is partly muffled.)
+function sound_blocked(tx, tz)
+	local n = nav_ready and nav_ready()
+	local px, py, pz = player_pos()
+	if not n or not n.wb or not px then return 0 end
+	local dx, dz = tx - px, tz - pz
+	local d = math.sqrt(dx * dx + dz * dz)
+	if d < 0.6 then return 0 end
+	local ux, uz = dx / d, dz / d
+	local h = floor_near(n, px, pz, py, 1.5) or py
+	local walls, seen = {}, {}
+	local steps = math.ceil(d / (NB * 0.5)) + 1
+	for i = 0, steps do
+		local x, z = px + dx * i / steps, pz + dz * i / steps
+		for a = -1, 1 do for b = -1, 1 do
+			local bl = n.wb[(math.floor(x / NB) + a) * 100000 + math.floor(z / NB) + b]
+			if bl then for _, w in ipairs(bl) do if not seen[w] then seen[w] = true walls[#walls + 1] = w end end end
+		end end
+	end
+	local cut = 0
+	for k = -1, 1 do
+		local ox, oz = -uz * 0.25 * k, ux * 0.25 * k
+		local x0, z0, x1, z1 = px + ox, pz + oz, tx + ox, tz + oz
+		for _, w in ipairs(walls) do
+			if seg_cross(x0, z0, x1, z1, w[1], w[2], w[3], w[4]) and wall_in_band(w, h, (x0 + x1) / 2, (z0 + z1) / 2) then cut = cut + 1 break end
+		end
+	end
+	return cut / 3
+end
 SETTINGS = {
 	{ name = "Auto walk beep", get = function() return WALK_BEEP_ON end, set = function(v) WALK_BEEP_ON = v end, key = "walk_beep" },
 	{ name = "Auto walk beep volume", level = true, get = function() return WALK_BEEP_VOL end, set = function(v) WALK_BEEP_VOL = v end, key = "walk_beep_volume" },
@@ -10571,6 +12993,7 @@ SETTINGS = {
 function settings_load()
 	local f = io.open(SETTINGS_FILE, "r")
 	if not f then return end
+	SETTINGS_LOADING = true
 	for line in f:lines() do
 		local k, v = line:match("^%s*([%w_]+)%s*=%s*(%S+)")
 		for _, s in ipairs(SETTINGS) do
@@ -10580,6 +13003,7 @@ function settings_load()
 			end
 		end
 	end
+	SETTINGS_LOADING = false
 	f:close()
 end
 function settings_save()
@@ -10627,11 +13051,22 @@ end
 function ms_test_step()
 	local t = MS.test
 	if not t or frame < t.next then return end
+	-- (and last, with Steam Audio on and working, the same knock in front again from behind a
+	-- wall: muffled, the way the beacon sounds when what it leads to is behind one)
 	local spots = { { "In front.", 0, -2 }, { "To the right.", 2, 0 }, { "Behind.", 0, 2 }, { "To the left.", -2, 0 } }
+	local okE, eng = pcall(function() return sound.engine and sound.engine() end)
+	if okE and eng == "steam" and STEAM_AUDIO_ON ~= false then spots[#spots + 1] = { "In front, behind a wall.", 0, -2, 1.0 } end
 	local spot = spots[t.spot]
 	if not spot then MS.test = nil say("Done.") return end
-	if t.knock == 0 then say(spot[1], true) t.knock, t.next = 1, frame + 50 return end
-	pcall(sound.play, "knock", spot[2], 0, spot[3], 1.25 * BEACON_VOL / 10, spot[3] > 0.5 and 0.7 or 1.0)
+	if t.knock == 0 then
+		local intro = ""
+		if t.spot == 1 then
+			if okE and eng == "steam" then intro = (STEAM_AUDIO_ON ~= false) and "Steam Audio is working. " or "Steam Audio is off in the settings. "
+			elseif okE and eng == "plain" then intro = "Steam Audio did not start, so this is plain left and right. " end
+		end
+		say(intro .. spot[1], true) t.knock, t.next = 1, frame + (intro ~= "" and 110 or 50) return
+	end
+	pcall(sound.play, "knock", spot[2], 0, spot[3], 1.25 * BEACON_VOL / 10, spot[3] > 0.5 and 0.7 or 1.0, spot[4] or 0)
 	t.knock = t.knock + 1
 	t.next = frame + 26
 	if t.knock > 3 then t.spot, t.knock, t.next = t.spot + 1, 0, frame + 40 end
@@ -10641,10 +13076,22 @@ function misc_step()
 	ms_test_step()
 	local cursor, count = misc_menu_now()
 	if not cursor then
+		-- (gone for a moment while the game writes the text afresh: wait a little before
+		-- taking the menu as closed)
+		MS.gone = (MS.gone or 0) + 1
+		if MS.gone < 20 then return end
 		if MS.open or MS.on_item then MS.open, MS.on_item = false, false end
-		MS.inject = nil
+		MS.inject, MS.maxc, MS.pc = nil, nil, nil
 		return
 	end
+	MS.gone = 0
+	-- (the game writes the menu's text afresh as the cursor moves, and for a frame it can stop
+	-- at the item the cursor is on: "Tactics" looked like the last item, and down from it went
+	-- to Mod settings. The longest list seen while the menu is open is the real one.)
+	MS.maxc = math.max(MS.maxc or 0, count)
+	count = MS.maxc
+	local was = MS.pc or cursor
+	MS.pc = cursor
 	local ok, raw = pcall(joypad.getraw)
 	if not ok or type(raw) ~= "table" then return end
 	local edge = {}
@@ -10683,7 +13130,8 @@ function misc_step()
 			if s.action == "close" then MS.open = false ms_say_item(count)
 			elseif s.action == "test" then
 				if sound and select(2, pcall(sound.ready)) then MS.test = { spot = 1, knock = 0, next = frame }
-				else say("No 3D sound: openal_soft.dll is missing, or the game part of the mod needs installing.", true) end
+				elseif sound and sound.engine then say("No 3D sound: Steam Audio did not start (phonon.dll missing from the DQ9 access folder?), or openal_soft.dll is missing.", true)
+				else say("No 3D sound: the game part of the mod needs installing again (run Install DQ9 Access.bat).", true) end
 			elseif s.get then
 				if s.level then s.set(s.get() >= 10 and 0 or s.get() + 1) else s.set(not s.get()) end
 				settings_save()
@@ -10710,11 +13158,13 @@ function misc_step()
 		return
 	end
 	-- on the last item: down goes to Mod settings; on the first: up does
+	-- (judged by where the cursor was before this frame: the game has already moved it for a
+	-- press made this frame, and down onto Quick Save went straight on to Mod settings)
 	local hold = {}
 	if cursor == last then hold.Down = false end
 	if cursor == 0 then hold.Up = false end
 	if next(hold) then pcall(joypad.set, hold) end
-	if (cursor == last and edge.Down) or (cursor == 0 and edge.Up) then
+	if (cursor == last and was == last and edge.Down) or (cursor == 0 and was == 0 and edge.Up) then
 		used(edge.Down and "Down" or "Up")
 		MS.on_item = true
 		ms_say_item(count)
@@ -10830,7 +13280,7 @@ do
 	dlg_sig = mem_str(DLG, 48) .. ":" .. u32(PAGE_START) .. ":" .. u32(PAGE_END)
 end
 say("Dragon Quest 9 access " .. MOD_VERSION .. (DQIX_PC and " for the PC version" or "") .. " is running. Press K for keys.")
-pcall(function() event.onexit(function() stop_speech() end) end)
+pcall(function() event.onexit(function() stop_speech() if SPEECH_LOG_FILE then pcall(function() SPEECH_LOG_FILE:close() end) SPEECH_LOG_FILE = nil end end) end)
 local last_error = nil
 
 -- Timing of each part of a frame (a file called dq9-access-profile.txt saying "on"): frames that
@@ -10842,10 +13292,36 @@ function PT(name)
 	if not PROFILE_ON then return end
 	local now = os.clock()
 	if prof.name then prof.parts[prof.name] = (prof.parts[prof.name] or 0) + (now - prof.t0) end
-	if not prof.start then prof.start = now end
+	if not prof.start then
+		prof.start = now
+		-- (the time from one frame to the next, the game's own part included: a long one is a
+		-- stutter, whoever caused it; the mod's part of the frame before it is shown with it)
+		if prof.fstart then
+			local gap = now - prof.fstart
+			prof.gaps = prof.gaps or {}
+			local g = prof.gaps
+			g[#g + 1] = gap
+			if #g > 120 then table.remove(g, 1) end
+			local sorted = {}
+			for i = 1, #g do sorted[i] = g[i] end
+			table.sort(sorted)
+			local med = sorted[math.floor(#sorted / 2) + 1]
+			if #g >= 30 and gap > med * 1.8 and gap > 0.02 then
+				log_line(string.format("long frame %.0f ms (usual %.0f), the mod's part of it %.1f ms", gap * 1000, med * 1000, (prof.last_total or 0) * 1000))
+			end
+			prof.frames = (prof.frames or 0) + 1
+			if prof.frames % 1800 == 0 then
+				log_line(string.format("frames: usual %.1f ms, the mod %.1f ms on average", med * 1000, (prof.mod_sum or 0) / 1800 * 1000))
+				prof.mod_sum = 0
+			end
+		end
+		prof.fstart = now
+	end
 	prof.name, prof.t0 = name, now
 	if not name then
 		local total = now - prof.start
+		prof.last_total = total
+		prof.mod_sum = (prof.mod_sum or 0) + total
 		if total > 0.004 then
 			local list = {}
 			for k, v in pairs(prof.parts) do if v > 0.0005 then list[#list + 1] = { k, v } end end
@@ -10857,6 +13333,307 @@ function PT(name)
 		prof.parts, prof.start = {}, nil
 	end
 end
+----------------------------------------------------------------------- movie descriptions ---
+-- The game's few drawn movies (the opening, Greygnarl's battle, the title screen's demo and the
+-- "to be continued" card) play from files in the cartridge (start and end address of each
+-- below). The descriptions are timed in seconds from the start.
+MOVIES = {
+	{ name = "opening", files = { { 0x0C8DB600, 0x0CABD23C }, { 0x0CABD400, 0x0CCDAF0C } }, lines = {
+		{ 0, "Movie. Light breaks through the leaves of a huge tree. Two hands reach up towards its glowing trunk." },
+		{ 5, "A brilliant light swells among the branches, and round pink fruit hang glowing from the twigs." },
+		{ 10, "Night. The great tree stands on a high ledge under a green, starry sky, tiny lights drifting in its leaves." },
+		{ 16, "A streak of pink light crosses the stars: a glowing train flying through the sky." },
+		{ 22, "The train races through the clouds, past a tall tower floating above them." },
+		{ 26, "A round stone walkway circles the great tree, where a winged figure stands watching. The train glides along the walkway towards it." },
+		{ 36, "Green lightning bursts round the train, and it breaks apart in a blinding flash." },
+		{ 39, "A stone observatory floats among the stars and clouds. Pieces of the train tumble down through the clouds below it." },
+		{ 44, "Winged people with halos stand on its balcony, staring out." },
+		{ 49, "A huge pillar of green light blasts up past the observatory, shaking it." },
+		{ 55, "A hand reaches out across the grass towards a winged figure lying there." },
+		{ 58, "An old winged man with a long white beard and a halo crouches on the ground, holding his staff, in pain. He looks up, startled." },
+		{ 65, "Lightning pours down." },
+		{ 68, "A young bald angel with great white wings crouches, gritting his teeth against the blast, and reaches out a hand." },
+		{ 76, "The light swallows everything. The observatory blazes white." },
+		{ 81, "In the bright haze, a small winged figure tumbles away." },
+		{ 82, "The observatory stands quiet again, the green light fading above it, sparks drifting down." },
+		{ 90, "Through the clouds below fall streaks of white light, like shooting stars." },
+		{ 97, "They fall towards a dark land of mountains and forest." },
+		{ 102, "Dusk over green hills. One bright star glows low in the sky. The credits begin." },
+		{ 112, "A herd of cattle crosses a plain at sunset." },
+		{ 116, "A little girl with a shepherd's crook stands among the cattle, looking up at the sky in surprise." },
+		{ 122, "A village street of stone houses hung with bunting. Villagers stop and look up. A red-haired boy runs out, a little white dog barking at his heels." },
+		{ 128, "A shooting star streaks past the brick tower of a big building, scattering sparkles over the trees." },
+		{ 133, "A wooden arch over the village gate, the green sky beyond it." },
+		{ 137, "The falling light plunges into a waterfall in a burst of spray beside a little wooden jetty." },
+		{ 145, "Sparks scatter across the sky between white clouds." },
+		{ 150, "Stars gather into the Dragon Quest Nine title. End of the movie." },
+	} },
+	{ name = "dragon", files = { { 0x0C497C00, 0x0C8DB45C } }, lines = {
+		{ 0, "Movie. Long ago: cliffs glowing red over a valley of fire." },
+		{ 3, "A great white dragon with pink horns and long whiskers swoops past: Greygnarl, a knight riding on his head." },
+		{ 4, "Far off, two dragons clash in bursts of pink fire." },
+		{ 6, "Greygnarl roars, his rider holding on." },
+		{ 8, "Coils and wings of another dragon twist through the air: a dark green dragon with a pale blue mane." },
+		{ 10, "Greygnarl flies above jagged black mountains." },
+		{ 12, "Close up, the rider: a white helmet with a red eye-slit, and a red cape." },
+		{ 14, "The dark dragon soars through red clouds." },
+		{ 17, "Greygnarl bares his teeth." },
+		{ 19, "The dark green dragon snarls, one eye glowing." },
+		{ 21, "The two dragons circle each other above a sea of pink fire." },
+		{ 25, "A lake of glowing red fire below." },
+		{ 28, "The dark dragon rises, spreading orange wings." },
+		{ 29, "Greygnarl and his rider glare at it." },
+		{ 30, "Green lightning bursts in a cloud of smoke round a dragon." },
+		{ 33, "Greygnarl spreads his wings wide, his rider on his head." },
+		{ 37, "From behind the rider, the dark dragon ahead in the gloom." },
+		{ 39, "Two tiny dragons chase each other through dark clouds." },
+		{ 41, "The dark dragon, wings spread. A green flash." },
+		{ 43, "Greygnarl twists aside, struck, a pink spark on his side." },
+		{ 44, "The dark dragon gathers a yellow glow. A huge ball of yellow and pink energy crashes into it." },
+		{ 46, "Pink rings of energy spin; a pink blast bursts against a cliff in a cloud of smoke." },
+		{ 49, "Thick fog. The shadow of a dragon in it." },
+		{ 52, "Greygnarl comes out of the fog." },
+		{ 56, "The dark dragon perches on top of a tower, looming over him." },
+		{ 61, "Its yellow eyes glow under its pale blue mane. It spreads its wings." },
+		{ 64, "It gathers a ball of green lightning." },
+		{ 67, "The lightning strikes Greygnarl. He cries out, mouth wide." },
+		{ 70, "Greygnarl roars back. The dark dragon is wreathed in lightning." },
+		{ 73, "Another ball of green lightning. A white flash." },
+		{ 76, "Greygnarl, battered, grits his teeth, his eyes wide." },
+		{ 80, "The dark dragon glares, its eye blazing green." },
+		{ 88, "Beams of green lightning sweep across the sky; the dragons are dark shapes in the explosions." },
+		{ 92, "Greygnarl cries out, lightning all round him." },
+		{ 94, "The dragons circle in the gloom." },
+		{ 98, "Greygnarl faces the dark dragon, his rider on his head." },
+		{ 102, "A ring of green light forms in the sky and opens into a black hole, like an eclipse." },
+		{ 106, "Far below, a town on the cliffs, with a long stone bridge." },
+		{ 109, "Greygnarl flies over it." },
+		{ 111, "The dark dragon's glowing eye, close up." },
+		{ 118, "The dark dragon flies across the blazing ring." },
+		{ 122, "Greygnarl strains forward." },
+		{ 123, "The burning ring hangs above the dark spikes of a tower." },
+		{ 125, "Greygnarl's face. His eyes narrow." },
+		{ 130, "He dives, his rider aboard." },
+		{ 132, "From behind, the rider's long fair hair streams in the wind, red cape flying." },
+		{ 136, "Greygnarl's blue eye, sad and calm." },
+		{ 140, "The rider turns away. A small figure in a red cape falls away into the sky." },
+		{ 142, "A walled town below: a torch burning pink by a gate, a windmill on a tower in the sunlight." },
+		{ 146, "The burning ring above the tower." },
+		{ 149, "The armoured rider crawls forward, red cape spread, Greygnarl behind." },
+		{ 155, "Greygnarl's face, fierce." },
+		{ 160, "Greygnarl flies up through the clouds towards the ring." },
+		{ 163, "The dark dragon hangs in the middle of the ring, blocking it." },
+		{ 168, "Greygnarl breathes a blinding white blast." },
+		{ 174, "It strikes the dark dragon in the ring; lightning bursts all over it. A white flash." },
+		{ 177, "A huge explosion in the sky." },
+		{ 179, "Smoke. Armoured feet, standing." },
+		{ 181, "The rider's helmet, close up, the red eye-slit." },
+		{ 182, "The rider falls through the clouds, cape fluttering, shrinking to a speck of light." },
+		{ 189, "Only the clouds are left. End of the movie." },
+	} },
+	{ name = "demo", files = { { 0x0C266600, 0x0C435C9C } }, lines = {
+		{ 3, "Movie. Credits for the game's makers on black." },
+		{ 13, "A young hero with a sword creeps through a dark cave towards a light, then leaps into it." },
+		{ 18, "A cave by a stream. The hero stands ready." },
+		{ 19, "A huge winged monster rises in the shadows, its mouth glowing red." },
+		{ 21, "The hero runs through pink fire, then crouches, gritting his teeth." },
+		{ 26, "A mage girl in a helmet casts a spell of blue ice." },
+		{ 28, "The hero charges, glowing blue." },
+		{ 30, "A girl in a green turban whirls a long staff in a storm of magic letters." },
+		{ 32, "Blue sparks fly in the cave as the party fight a monster." },
+		{ 37, "A giant green creature lunges; the hero leaps at it." },
+		{ 39, "A grinning slime, close up. A pink slime bounces in a rocky valley." },
+		{ 42, "The hero walks into a grand hall of pillars." },
+		{ 44, "The party walk into a bright town." },
+		{ 48, "Townsfolk in the streets; the party chat with them." },
+		{ 54, "A town square with bunting." },
+		{ 56, "In a tavern, the hero leans on the bar, talking to a barmaid." },
+		{ 60, "The party sit together at a table." },
+		{ 63, "White doves fly up." },
+		{ 66, "A girl smiles at a window full of flowers." },
+		{ 70, "The party toast each other with mugs." },
+		{ 72, "The mage girl holds out her hand to the hero." },
+		{ 75, "A great tree glows in the light." },
+		{ 79, "The observatory floats in the clouds." },
+		{ 82, "A bird glides over pink mountains." },
+		{ 85, "The party stand in a field of flowers, looking at a snowy mountain." },
+		{ 88, "A bird flies high in the sky." },
+		{ 92, "Stars gather into the Dragon Quest Nine title. End of the movie." },
+	} },
+	{ name = "to be continued", files = { { 0x0C436000, 0x0C471D9C }, { 0x0C471E00, 0x0C497A88 } }, lines = {
+		{ 0, "Movie. A white feather writes the words To be continued in glowing pink handwriting. Copyright notices follow." },
+	} },
+}
+MV = { cur = nil, t0 = 0, nxt = 1, check = 0, slot = nil }
+MOVIE_LEN = { opening = 163, dragon = 193, demo = 100, ["to be continued"] = 19 }
+-- The game streams files it plays from the cartridge through one reader, marked a1416657, with
+-- the cartridge address it is reading next just after the mark: while a movie plays, that is
+-- inside the movie's file. Which movie, and how far into it.
+function movie_now()
+	local a = MV.slot
+	if not a or u32(a) ~= 0xA1416657 then
+		a = nil
+		-- (the last place it was is tried first; the whole of memory is looked through only
+		-- once a second, and never in a battle)
+		local last = MV.last_slot
+		if last and u32(last) == 0xA1416657 and u32(last - 4) >> 24 == 0x02 then a = last
+		elseif frame >= (MV.scan_at or 0) and not in_battle() then
+			MV.scan_at = frame + 60
+			for _, x in ipairs(find_words(BASE, SIZE, 0xA1416657, 4)) do
+				if u32(x - 4) >> 24 == 0x02 then a = x break end
+			end
+		end
+		MV.slot = a
+		if a then MV.last_slot = a end
+	end
+	if not a then return nil end
+	local off = u32(a + 4)
+	for _, mv in ipairs(MOVIES) do
+		for _, f in ipairs(mv.files) do
+			if off >= f[1] and off < f[2] then return mv, (off - f[1]) / (f[2] - f[1]) end
+		end
+	end
+	return nil
+end
+function movie_step()
+	if MV.cur then
+		local t = os.time() - MV.t0
+		local L = MV.cur.lines
+		while L[MV.nxt] and L[MV.nxt][1] <= t do
+			queue(L[MV.nxt][2])
+			MV.nxt = MV.nxt + 1
+		end
+	end
+	if frame < MV.check then return end
+	MV.check = frame + 20
+	local mv, frac = movie_now()
+	if MV.cur then
+		if mv ~= MV.cur then
+			log_line("movie ended: " .. MV.cur.name)
+			MV.cur = nil
+		end
+		return
+	end
+	if mv and MV.seen ~= mv then
+		-- (caught a little way in: start the descriptions from there, the parts already gone
+		-- left out)
+		local into = math.floor((frac or 0) * (MOVIE_LEN[mv.name] or 0))
+		if into < 3 then into = 0 end
+		MV.cur, MV.t0, MV.nxt, MV.seen = mv, os.time() - into, 1, mv
+		while into > 0 and mv.lines[MV.nxt + 1] and mv.lines[MV.nxt + 1][1] <= into do MV.nxt = MV.nxt + 1 end
+		log_line(string.format("movie started: %s, %d s in", mv.name, into))
+	elseif not mv then
+		MV.seen = nil
+	end
+end
+
+-- waiting for someone who walks about to come by (see walk_step's arrival): when they are close,
+-- turn to them and say to press A
+TALK_WAIT = nil
+function talk_wait_step()
+	local tw = TALK_WAIT
+	if not tw then return end
+	local px, _, pz = player_pos()
+	-- (you walked off, auto walk started, a message came up, a battle, or half a minute went by)
+	if not px or walk or in_battle() or frame - last_dialogue_frame < 30
+		or math.abs(px - tw.x) + math.abs(pz - tw.z) > 0.6 or frame - tw.start > 1800 then
+		if tw.turning == nil and frame - tw.start > 1800 and not walk then say(tw.label:gsub("^%l", string.upper) .. " did not come back by. Try auto walk again.", false) end
+		TALK_WAIT = nil
+		return
+	end
+	if not inram(tw.obj, 0x70) then TALK_WAIT = nil return end
+	local ox, oz = s32(tw.obj + tw.posoff) / 4096, s32(tw.obj + tw.posoff + 8) / 4096
+	local dx, dz = ox - px, oz - pz
+	local d = math.sqrt(dx * dx + dz * dz)
+	if tw.turning then
+		if frame - tw.turning < 10 then pcall(function() joypad.set(DIRS[dir_toward(dx, dz) + 1]) end) return end
+		say(tw.label:gsub("^%l", string.upper) .. " is in front of you now. Press A.", true)
+		TALK_WAIT = nil
+		return
+	end
+	if d < 1.8 then tw.turning = frame tw.x, tw.z = px, pz end
+end
+function talk_wait_moved()
+	-- (the turn itself moves you a hair: follow it)
+	local tw = TALK_WAIT
+	if tw and tw.turning then local px, _, pz = player_pos() if px then tw.x, tw.z = px, pz end end
+end
+
+----------------------------------------------------------------------- scene description ---
+-- Audio description of story scenes, from where the game puts its characters: while a scene is
+-- going on (a message up in the last ten seconds, or you being walked about by the game), say
+-- who appears and who leaves. (Who moves where was told too, and taken out on request.)
+SC = { map = nil, map_frame = 0, snap = nil }
+USER_DIR_FRAME = -1000
+function scene_rel(dx, dz)
+	local ux, uz, rx, rz = screen_axes()
+	local fwd, right = dx * ux + dz * uz, dx * rx + dz * rz
+	local a = steps(fwd, fwd >= 0 and "up" or "down")
+	local b = steps(right, right >= 0 and "right" or "left")
+	if a and b then
+		if math.abs(fwd) >= math.abs(right) then return a .. ", " .. b else return b .. ", " .. a end
+	end
+	return a or b
+end
+function scene_cap(t) return (t:gsub("^%l", string.upper)) end
+function scene_label(it)
+	local l = it.label or "someone"
+	l = l:gsub(", story character$", ""):gsub(", the boss$", "")
+	-- "old man" reads as "the old man"; names stay as they are
+	if l:match("^%l") and not l:match("^the ") then l = "the " .. l end
+	return l
+end
+function scene_step()
+	if frame % 15 ~= 0 then return end
+	if not SCENE_DESC_ON or in_battle() or walk then SC.snap = nil return end
+	local mid = u16(MAPID)
+	if mid ~= SC.map then SC.map, SC.map_frame, SC.snap = mid, frame, nil return end
+	-- (the first two seconds in a place: everyone is just being put in place)
+	if frame - SC.map_frame < 120 then SC.snap = nil return end
+	local px, _, pz = player_pos()
+	if not px then SC.snap = nil return end
+	-- you moved, but not by your own hand: the game is walking you somewhere
+	if SC.pp and frame - USER_DIR_FRAME > 20 and math.abs(px - SC.pp[1]) + math.abs(pz - SC.pp[2]) > 0.08 then
+		SC.scripted = frame
+	end
+	SC.pp = { px, pz }
+	local scene = frame - last_dialogue_frame < 600 or frame - (SC.scripted or -10000) < 300
+	local cur = {}
+	for _, it in ipairs(characters()) do
+		if it.obj and not it.thing and not it.item then
+			cur[it.obj] = { label = scene_label(it), x = it.x, z = it.z, big = it.story or it.boss or false }
+		end
+	end
+	local old = SC.snap
+	if not old or not scene then
+		for _, c in pairs(cur) do c.ax, c.az, c.lx, c.lz = c.x, c.z, c.x, c.z end
+		SC.snap, SC.you = cur, { px, pz, px, pz }
+		return
+	end
+	local said = {}
+	for o, c in pairs(cur) do
+		local p = old[o]
+		local d1 = math.sqrt((c.x - px) ^ 2 + (c.z - pz) ^ 2)
+		if not p then
+			c.ax, c.az, c.lx, c.lz = c.x, c.z, c.x, c.z
+			if d1 < 14 then
+				said[#said + 1] = scene_cap(c.label) .. " appears" .. (d1 < 1.2 and ", right next to you" or (", " .. (scene_rel(c.x - px, c.z - pz) or "close by")))
+			end
+		else
+			c.ax, c.az = p.ax, p.az
+			c.lx, c.lz = c.x, c.z
+		end
+	end
+	for o, p in pairs(old) do
+		if not cur[o] then
+			local d = math.sqrt((p.x - px) ^ 2 + (p.z - pz) ^ 2)
+			if d < 14 then said[#said + 1] = scene_cap(p.label) .. " leaves" end
+		end
+	end
+	SC.snap = cur
+	if #said > 0 and #said <= 4 then queue(table.concat(said, ". ") .. ".") end
+end
+
 while true do
 	frame = frame + 1
 	local pad = pad_state()
@@ -10868,6 +13645,7 @@ while true do
 		if equip_popup_open then equip_popup_open, equip_popup_arm = false, nil
 		elseif last_button_name == "a" and equip_state and equip_state:sub(1, 4) == "grid" then equip_popup_arm = frame end
 	end
+	if pad.up or pad.down or pad.left or pad.right then USER_DIR_FRAME = frame end
 	pad_prev = pad
 
 	local ok, err = pcall(function()
@@ -10911,12 +13689,15 @@ while true do
 		PT("mark_searched")
 		if pad.a and not pad_prev_a2 and not in_battle() and frame - last_menu_frame > 30 then pcall(mark_searched) end
 		if SEARCH_PENDING then pcall(confirm_searched) end
+		if frame % 5 == 0 then pcall(watch_not_there) end
 		pad_prev_a2 = pad.a
 		PT("read_name_entry") read_name_entry()
-		PT("track_map") track_map()
+		PT("track_map") track_map() pcall(reach_map_tick)
 		PT("guide_tick") guide_tick()
+		PT("movie_step") pcall(movie_step)
+		PT("talk_wait") pcall(talk_wait_step) pcall(talk_wait_moved)
 		PT("alerts") if not walk then alerts(pad) end
-		PT("handle_keys") handle_keys()
+		PT("handle_keys") handle_keys() pcall(snap_file_step)
 		pcall(watch_tricks, pad)
 		PT("walk_step") walk_step(controller_pressed)
 		PT("learn_walls") pcall(learn_walls_tick)
@@ -10927,6 +13708,7 @@ while true do
 		PT("route_step") route_step()
 		beacon_step()
 		pcall(reach_big_step)
+		pcall(reach_job_step)
 		walk_beep()
 		misc_step()
 		PT("nav_prefetch") nav_prefetch()

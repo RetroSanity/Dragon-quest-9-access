@@ -17,7 +17,7 @@ ROM with its BUILD.bat or its installer (github.com/sackchief/dqix-enhanced). Th
    it is), adds the mod to it, builds the game again (a few minutes) and puts the mod in its
    own folder, "DQ9 access" in your Documents. Your save and settings are not touched.
 3. Run Dragon Quest IX as usual (your shortcut, or dqix.exe in the game folder). After a moment
-   you hear "Dragon Quest 9 access 0.57 for the PC version is running. Press K for keys."
+   you hear "Dragon Quest 9 access 0.58 for the PC version is running. Press K for keys."
 
 You can run "Install DQ9 Access.bat" again at any time (there is a copy in the DQ9 access
 folder): for example after updating the PC version itself, which builds the game again
@@ -40,6 +40,10 @@ dq9-access-maps.bin      The walls and floors of every map, for routes and auto 
 prism.dll                Lets the mod talk to any screen reader (Prism, MPL 2.0 licence: its
                          licences are in the prism-licences folder).
 nvdaControllerClient64.dll  Lets the mod talk to NVDA when prism.dll is not there.
+phonon.dll               Places the mod's sounds for headphones and muffles them behind walls
+                         (Steam Audio by Valve, Apache 2.0: licences in steam-audio-licence).
+openal_soft.dll          Sends the mod's sounds to your headphones or speakers (OpenAL Soft,
+                         LGPL: licence in openal-licence). Steam Audio does the 3D placing.
 README.txt               This file.
 Install DQ9 Access.bat   The installer (run it again after updating the PC version).
 installer\               The installer's files, and the mod's part of the game's code.
@@ -284,10 +288,16 @@ CHANGES IN 0.51
   lower when it is behind you, with a second higher knock when you are heading straight for it.
   "Ahead" is up on the screen, the way up on the D-pad walks you. A chime at each turn of the way
   and when you arrive. If you wander off the way, it is worked out again from where you are.
-  Uses OpenAL Soft (openal_soft.dll, LGPL, licence in openal-licence) with HRTF for headphones.
-- Auto walk beeps once for every step it actually walks you, higher the nearer you are (along the
-  way), with a soft low knock once a second while you are standing still, and a chime when you
-  arrive.
+  Steam Audio (phonon.dll) places the knock for headphones, and when a wall is in the way of
+  it the knock is muffled (quieter, and duller: a wall lets the low notes through), partly so
+  round a corner. A muffled knock tells you the way to it is blocked from where you stand.
+  If Steam Audio cannot start (phonon.dll missing), the mod says so with the first beacon, and
+  the knocks are only panned left and right.
+- The auto walk beep is like a parking sensor: slow when you are far from where you are going
+  (about one a second from 25 steps away or more), faster and faster as you get closer (about
+  eight a second for the last step), and higher in pitch too. The distance is along the way,
+  not as the crow flies. A soft low knock once a second while you are standing still, and a
+  chime when you arrive.
   The beacon and the beep need the new game part of the mod: run Install DQ9 Access.bat once.
 - The object list names every thing from the game's own words for it, all through the game:
   signs and what they say ("sign: East of here lies Stornway"), statues, gravestones, books,
@@ -910,3 +920,580 @@ CHANGES IN 0.57
   there, once the main story is finished. The Gortress and Gittingham Palace: the Gittish
   Empire has no coast to land on; the story takes you there later, and after that the
   Starflight Express flies there.
+
+CHANGES IN 0.58
+---------------
+- The auto walk beep starts slow and gets faster the closer you get, like a parking sensor:
+  about one a second from 25 steps away or more, down to about eight a second for the last
+  step, and higher in pitch as you get near. Before, it beeped once for every step you walked,
+  so it went at the same speed all the way.
+- Shops, "How many?": the number and the price were not read in some shops (Gleeba's armour
+  shop), even though they were read in others. Every shop's screen sits in the same place in
+  the game's memory, and the mod kept the words and windows of the screen it had seen before,
+  so in the next shop it could not find the How many? window. It now checks, every moment,
+  that the screen is still the same one before using what it remembered.
+- Shops, "How many?": when you have none of the thing, it now says "Held: none" (or how many
+  you have), from the shop's Number Held window.
+- Steam Audio for the mod's 3D sound: the beacon's knocks, the bump and the other sounds are now
+  placed for headphones by Steam Audio (Valve's, free for any game: phonon.dll), which many find
+  more natural than before, and a knock with a wall between you and it is muffled: quieter and
+  duller, as a wall lets the low notes through, and partly so round a corner. If you have
+  wandered off the way, a muffled knock tells you the way to it is blocked from where you stand.
+  OpenAL's own 3D sound is no longer used: OpenAL Soft only sends the sound out to your
+  headphones or speakers. This is a change to the game's part of the mod: close the game and
+  run Install DQ9 Access.bat again. The download is bigger (phonon.dll is about 50 MB).
+- Treasure chests that a story scene puts there, such as the red chest with the Magic Key in the
+  Mirage Mahal's dome, are in the items list now. They were missing, as they are not in the
+  map's own list of things.
+- The Mirage Mahal's doors and exits have names that say where they go and which one is which:
+  "Mirage Mahal's main door, into floor 1", "stairs up to the roof, east", "north door into the
+  dome, to the room with the red chest", "door south, out to the front terrace" and so on,
+  instead of the game's builders' names ("Palace Lv 2-1"). Its floors are called "Mirage Mahal,
+  floor 1" to "floor 3, the dome".
+- Gleeba, Drak the lizard: once Misslei has asked you to help find him, the objects list has
+  "shady spot by the north western tree, where Drak the lizard hides" (in the north west of the
+  town, behind the Mirage Mahal). Walk there and use the Clap party trick to scare him out.
+- A walkthrough for the Plumbed Depths, under Gleeba (hold LT and press RT): each part of B1,
+  the ghost king's room, the jail and the graves behind the purple door, B2, B3 and the boss,
+  the Grand Lizzier, with the chests on the way. B1's lower part, with its chest, the purple
+  door, the ladder and the stairs to B2, is only reached through the ghost king's room (in by
+  its roof, out by its south door), which the walkthrough says when you are in the upper part.
+- The Plumbed Depths' doors and exits are named for where they go ("stairs up onto the roof of
+  the ghost king's room", "purple door to the jail", "stairs down to B2, the way on, at the top
+  of the ladder"), and its parts for what they are ("The Plumbed Depths, B1, the jail").
+- Exits at the top of stairs no longer say "stairs to exit inside, to the next room".
+- Auto walk no longer heads straight for something it cannot find a way to when it is on
+  another level (lower down or higher up), which got you stuck against a wall; it says there is
+  no way there from here, as before.
+- Low archways: auto walk and the lists thought the archway under the Plumbed Depths' stone
+  bridge, on B1, was a wall (its top is only a little above your head), so the ladder up to the
+  stairs to B2 was "no way there from here" and auto walk stopped short. Walls that start just
+  above your head are now left out, so it walks you through.
+- The Plumbed Depths: the ladder down the hole on B2 to B3, and the ladder back up from B3, are
+  in the exits list ("ladder down the hole to B3, the way on"), not with the items.
+- Leaning ladders, such as the one down the hole on the Plumbed Depths' B2: auto walk only
+  walked you to it and said "Arrived", without climbing, because its two ends are a step apart
+  and the mod did not see them as one ladder. It now climbs it like any other ladder.
+- Swinedimples Academy: its parts have proper names ("Swinedimples Academy, main building,
+  floor 1", "..., dormitory, floor 1, the cafeteria") instead of the game's builders' names,
+  one of which ended in a stray "@" when read out, and its doors and exits say where they go
+  ("main building's front door", "chapel door, north", "stairs up to floor 2, west", "way
+  out of the Academy, to the fields").
+- Swinedimples Academy: once Fred has run off at midnight, the stairs that open at the
+  founder's grave, east of the main building, are in the exits list ("stairs down into the Old
+  School, at the founder's grave"). The game opens them with a story scene and does not list
+  them with its exits, so the mod did not know they were there.
+- A walkthrough for the Old School (hold LT and press RT): B1's library, B2, the classroom and
+  the boss, the Dreadmaster, with the chests on the way; and its stairs, ladders and parts are
+  named for where they go.
+- A chest down in a sunken part of a room, below a walkway you are on (the Old School
+  library's chest in the bay under the bridges), was said to be reachable, and auto walk
+  stopped on the walkway above it: "As close as you can get, 2 steps right". A chest only
+  counts as reachable from a spot beside it, not from the far side of a wall, so it is now
+  "by ladders", and auto walk takes you down the ladder and round to it.
+- Working out where you can walk from the foot of a ladder, right against the wall it hangs
+  on, could start on the far side of that wall, so a way on from the ladder was missed.
+- Getting onto a ladder: when walking straight at it does not get you on within two seconds
+  (the Old School library's ladder down from the bridge, which auto walk pushed at on a slant,
+  so you slid along the bridge's edge: "At the ladder, but could not get onto it"), auto walk
+  steps to the spot square in front of it and walks straight in.
+- When auto walk's way is a long way round and sets off away from where you are going, it says
+  so: "The long way round, about 150 steps: it sets off away from it." The Old School
+  library's stairs back up to the Academy, from the north part of the library, are north up the
+  book stairs, over the shelves all round the west side, down, and east along the bottom.
+- Auto walk's route over narrow ways (the Old School library's shelf tops) is now found from
+  anywhere in a place that is not a big field. Before, from more than 40 steps away as the crow
+  flies (the landing on the stairs down to B2), it gave up and walked you to a dead end in the
+  library's east passage instead, so you never got to the stairs back up to the Academy.
+  Picking them again from that dead end found the way, but it was lost again further on.
+- Old School, B2: auto walk to the open door in the wall, to the classroom, stopped in the
+  passage east of the room with the beds: "it did not take you through". The only way round
+  is past a pot standing in a narrow passage in the west, and the route kept a pot's width
+  clear of it. That pot blocks the passage: the way on is to lift and smash it. When there is
+  no other way, auto walk now goes past monsters and people standing in the way (they move),
+  and a pot or barrel standing in the only way on is smashed: auto walk faces it, presses A,
+  says "Smashing the pot in the way. Auto walk goes on after.", and walks on once the
+  messages are gone.
+- Coffinwell's well: the man locked in the cell, who was "sailor in a striped shirt", is now
+  "prisoner locked in the cell, who has a side quest; the door opens with the Ultimate Key".
+  His quest is The Not-So-Great Escape, and the door to his cell opens only with the Ultimate
+  Key, which comes late in the story.
+- Pots and barrels in the way are smashed: when auto walk's way round them would be much
+  longer than straight through them, it goes straight through and smashes them on the way (as
+  well as when there is no other way at all). Next to a chest, pressing A for a pot can open
+  the chest instead.
+- Porth Llaffan's inn: auto walk to Glitzy, sitting in a booth, went "across the counter" to
+  the far side of the room and out of the inn door. The innkeeper's place to talk from, by the
+  inn counter, was taken for his. A talk spot by a shop or inn counter now only counts for the
+  shopkeeper or innkeeper there, so auto walk takes you straight to Glitzy.
+- Battle Records: opening an empty Guest List said nothing. It now says "The Guest List is
+  empty: no one has come to stay at the Quester's Rest yet."
+- Battle Records' Wardrobe: each item's numbers are read after its description, as the game
+  shows them: "Defence 11, Agility 20, Magical Mending 8".
+- Test 3D sound, in the mod's settings, now says first whether Steam Audio is working, and
+  ends with the knock in front again from behind a wall, muffled, so you can hear the
+  difference. Steam Audio places the knocks round you much as before (both use the same kind
+  of 3D headphone sound); the change you hear is the muffling, and only when what the beacon
+  leads to is behind a wall from where you stand: while it leads you along a route, round
+  corners, each knock is a step you can walk straight to, with nothing in between.
+- Sailing to Batsureg from the east sailed south round the land and stopped far short. The
+  way is north and round, then south down the channel west of Swinedimples, past a little
+  island, but the room kept clear of the coasts you could land on closed the channel. The
+  coasts are now kept clear of piece by piece (a box round a long slanting coast covered a
+  wide stretch of sea besides), with a little less room than before. Working out the way
+  there took most of a minute before the ship moved, which seemed like nothing happening; it
+  now takes a second or two, and any walk or sail that takes longer to work out says "Working
+  out the way."
+- The game stuttered with Steam Audio: every sound, each beep of auto walk too, was worked
+  out afresh for your two ears as it played. The game part of the mod now keeps each sound
+  once worked out (the same sound from the same way and as muffled is the same sound) and
+  plays it again. This is a change to the game's part of the mod (patch 7): run Install DQ9
+  Access.bat again, with the game closed.
+- Batsureg: auto walk to the exit to the cave (the church and item shop) never took you in.
+  It went up onto the rise over the cave mouth and said you had arrived; then, from below, it
+  came at the cave mouth from the side, where a low wall is, and from just inside its end did
+  not go on in. A route ending well above or below where you are going no longer counts as
+  getting there; which side of an exit is closed off is worked out at the exit's own height,
+  not yours; and an exit closed off on both long sides, like this sunken way into the cliff, is
+  walked into from its open end and on along it, which takes you into the cave.
+- Out of Batsureg's cave, the exit back to Batsureg was "no way there from here", and walking
+  straight for it went the wrong way. The floor the map gives stops a few steps short of the
+  way out, with nothing at all in between. An exit whose box is a few steps past the end of
+  the floor, with nothing between, now counts as in reach, and auto walk walks you out.
+- Gerzuun: auto walk to a chest up on a ledge stopped on the path right under it and said "In
+  front of treasure chest. Press A." Auto walk now goes to a chest at its own height, up the
+  slope and along the ledge to it, and does not count you as there while you are under it or
+  over it.
+- "Working out the way." was said again once a walk had set off; it is now only said before
+  the first route is found.
+- Wardrobe: clothes said "cannot equip" after the description; that is left out.
+- Doors that did not open to auto walk (Stornway's Quester's Rest door, and the door out of
+  Stornway Castle's well), which open at once walking straight into them yourself: when
+  pushing at a door does not open it, auto walk now walks straight up, down, left or right on
+  the screen into it, the way you would, before trying its other side.
+- Gerzuun: the game's list of things on the first floor has a treasure chest against the
+  slanting rock that the game never puts out, so auto walk took you to it and A did nothing.
+  When you stand on the spot of a chest that is not really there (walking right through it),
+  the mod now says "There is no treasure chest here after all" and leaves it out of the items
+  list for the rest of the session. Auto walk to a chest also leans on it a moment longer
+  when it gets there, so a chest like that is found out at once.
+- A step-by-step walkthrough for Gerzuun, on the story guide button (Y, or LT + Back): the
+  village (which huts and the cellar are worth a visit, and what is in them), each hut, the
+  cellar and the well, the Hidden Passage and the Depths, where the Bodura grass is, and how
+  to get it back to Batzorig. It stays there after the story moves on, for the chests.
+- Some unopened chests were missing from the items list: the ones the game opens from a spot
+  in front of them, such as the chests up on Gerzuun's walkways at the ends of the bridges.
+  They are listed now, and auto walk takes you to that spot and faces the chest.
+- After Barbarus's attack, on the way to Wormwood Creek, auto walk stopped at once and the
+  manual walk beacon was silent: the game leaves its battle phase set after that story battle,
+  so the mod thought a battle was still going on. It now also checks that the battle's own code
+  is loaded, so a left-over phase no longer counts as a battle.
+- In the Wormwood Creek armour shop one chest was listed twice: once where it stands and once
+  at the spot the game opens it from, two steps off. Opening it marked the copy as opened, and
+  going to the chest again then had the mod say it was not there and drop it from the list.
+  The copy is gone now; whether a chest has been opened is read from the game itself (so
+  chests opened before are said to be opened too); and the "not there" check now needs you
+  right in the middle of the chest's spot, and never fires for a chest the game knows about.
+- Wormwood Creek: auto walk said there was no way to the Inn and the Item Shop. The lane north
+  from the top of the slope in the middle of the village, to those two doors, has walls but no
+  floor in the game's map data, so the mod did not know you can walk it. It now does, and every
+  door in the village can be walked to (Inn, Item Shop, House, Church, both armour shop doors
+  and the well).
+- A step-by-step walkthrough for the Bowhole, on the story guide button (Y, or LT + Back):
+  outside, the first cave and its holes, each basement floor (chests, the short cuts, the way
+  down), and the boss, Gadrongo, with what to do with the Wyrmlight Bow after.
+- The Bowhole's first cave: the three holes you drop through to the floor below were marked
+  "no way there from here", because the way out they lead to is far below you. A hole in the
+  floor is now counted as reachable, and auto walk walks you into it.
+- Alltrades Abbey: the nun who runs the inn was "no way there from here". Her counter is a
+  wall in the game's map data, deeper than talking reach, so she seemed out of reach. Someone
+  behind a counter is now reachable when the spot to talk from in front of it is, and auto walk
+  takes you there and faces her.
+- The Misc. menu said "Mod settings" in the middle of the list (after Tactics, or after Volume
+  Settings) and moved the cursor on: the game writes the menu afresh each time the cursor
+  moves, and for a frame the list looked shorter; and a press onto Quick Save was taken as a
+  press past it. Mod settings now comes only after Quick Save (or up from Heal All).
+- After sleeping at the Alltrades Abbey inn, the dream scene was announced as "None, inside".
+  A scene with no place name is no longer announced.
+- Battle Records: the sixth button was called "Guest List", and opening it said the guest
+  list was empty. It is the Quest List. Its first screen now reads its two choices (Normal
+  Quest List, Extra Quest List), and in the list each quest is read as "Quest 13, All Fired
+  Up", or "not found yet", then whether it is underway or complete, then the quest's words
+  from the box below. The list comes sorted with the quests you have accepted and not finished
+  first; left and right turn the page.
+- Spells & Abilities: each spell or ability in the list now says what it does after its MP
+  cost ("Evac, 3 MP, you have 158. Exit instantly from dungeons, caves, and towers."), read
+  from the game's own help text. And the menu's name is no longer said again each time you
+  move to the next person or back out to the list of people.
+- Upover inn: auto walk took you up among the beds behind the innkeeper, at his back, so A
+  did nothing. Where no counter is found the usual way (his counter is a wall, not a raised
+  floor), auto walk now goes out the way the person faces, past the counter, to the first
+  clear spot, and faces them from there.
+- A step-by-step walkthrough for the Magmaroo, on the story guide button (Y, or LT + Back):
+  each floor, L1 to L6, with its chests and the way up (L4's tangle of stairs too), the
+  summit, and Greygnarl.
+- The Magmaroo, L2: the seed of defence chest is listed by the map two steps from where it
+  stands, so standing on that spot said "There is no treasure chest here after all". It now
+  says the chest is a step or two off and the other treasure chest in the list is it.
+- The Magmaroo, L4: auto walk to the stairs up to L5 went down under the walkways into the
+  lava lake, where the game stops you. The map file has the lava as floor all the way under
+  the walkways, a step below them; floor with another floor just above it, too low to stand
+  under, is now left out, so the route follows the real dirt paths at the level of the lava
+  (between walls) and the stairs. Auto walk now also stops and works the route out again if
+  you end up at a different height from the next point of the route.
+- The Magmaroo walkthrough: L1's text now comes up on L1 (it was filed under a map the
+  floor does not use), the two other parts of L3 have text of their own, and L4's way on
+  is told step by step: the dirt path by the lava, the empty area, the second dirt path and
+  the stairs up at its end.
+- Shops now say what kind of weapon or gear each item is, after its name, when the name
+  does not already say it: "oak staff, wand, 120 gold", "giant wrench, hammer", "partisan,
+  spear", "Trodeface, head gear", "plain clothes, body armour". The kinds are the game's own:
+  sword, knife, spear, axe, hammer, staff, wand, whip, claws, fan, bow, boomerang, shield,
+  and head, body, arm, leg and foot gear and accessories.
+- The Magmaroo's summit: the lists said "no way there" for the chest and the stairs down even
+  though the way was open. Where you can walk from where you are was worked out once, as you
+  arrived, and kept; it is now worked out afresh every 15 seconds or so, and after auto walk
+  gets stuck. When auto walk is stuck with someone close by (Greygnarl lying across his
+  lair's doorway), it now says who, as they may be in the way.
+- Audio description of story scenes. While a scene is going on (a message up in the last ten
+  seconds, or the game walking you about), the mod says who appears, who leaves and who
+  moves where, once they stop: "Greygnarl comes up to you", "the old woman walks away, now
+  5 steps left", "the guard appears, 4 steps up", "you walk 3 steps down". It is worked out
+  from where the game puts its characters, so it tells movement, not faces or spell effects.
+  Ordinary townsfolk are only told for longer walks close to you. Turn it off or on in Mod
+  settings (end of the game's Misc. menu): "Describe story scenes".
+- Audio description of the game's drawn movies. The game has four: the opening, the battle of
+  Greygnarl and a dark dragon long ago (shown later in the story), the demo that plays at the
+  title screen, and the "to be continued" card. When one starts, the mod tells what is on
+  screen, shot by shot, timed to the movie, in between the music. The descriptions are the
+  mod's own words.
+- A walkthrough for the Gortress (the guide key, in any part of it): the first days in the
+  prison and Sterling's tour, the morning at the gallows and fetching your companions from
+  Stornway, then the break out: the watchtower's machine, Goreham-Hogg, the Ultimate Key and
+  the four cells below. The steps follow how far the story has gone.
+- Just after coming into a place (up the stairs from the Gortress' cells), the lists said
+  "no way there" for everyone for a while, and auto walk would not go. What can be reached
+  is no longer worked out once and kept in your first three seconds in a place.
+- Scene description no longer tells who moves where ("Greygnarl comes up to you", "you walk 3
+  steps down"); it only says who appears and who leaves during a scene.
+- Auto walk to someone who keeps walking about on the other side of a wall or counter (the
+  Gortress' slaves, going round inside their pen in the east corner): by the time you got
+  there they had moved off, and A talked to no one. Now, if they have moved off, the mod says
+  so and waits with you; when they come back by, it turns you to them and says "in front of
+  you now, press A". Walking off, or half a minute going by, stops the wait.
+- The movie descriptions did not start (the title screen's demo played with none). The mod
+  now tells a movie is playing from where the game is reading the cartridge, which it reads
+  the movie from as it plays; if it catches one a little way in, it starts from that point.
+- Scene description (who appears and who leaves) is taken out: it told the wrong things.
+  The movies are still described.
+- The Gortress' throne room: "story character 1" and "story character 2" in the people list
+  were the fire bowls each side of the throne, which cannot be talked to. They are left out.
+- The Gortress: the way down to the cells, at the top of the small tower in the middle, was
+  put at the cells' door at the bottom of the tower, right under it, so auto walk could not
+  get to it. An exit is now only matched with a door at its own height: the way down is
+  "exit to Cells - Stairs" in the exits list, right by the top of the tower.
+- The Gortress' Slurry Quay: auto walk from the bottom of the stairs you come down by went
+  straight back up them (the first step brushed the end of the stair rail and slid along it
+  up the stairs). Auto walk now first steps straight out from the stairs or door you are
+  standing by, then follows the route.
+- The Observatory's 1st floor: the hall's ten doors are now named by where they are, counted
+  from the way in at the south, then what is behind them: "1st door on the left, a small room
+  with bookshelves and a second door out", "3rd door on the right, a room with pots and
+  barrels", "door straight ahead, ...". In the rooms (which the game keeps all on one map),
+  the door of the room you are in is "door back to the main hall" (and "door to the next
+  room" where a room has a second door); the other rooms' doors and stairs, which you cannot
+  get to from in there, are left out of the lists.
+- The Observatory's hall: its three ways in on the upper floor, up the stairs just inside the
+  door outside, were all called "passage". They are now "way into the big room behind the
+  hall, up the hall's stairs, where Apus Major is" and "way into a room on the left / right,
+  up the hall's stairs". The story guide says the way to Apus Major.
+- The Starflight Express: Sterling was listed as "Stella, story character" (a name learned
+  from what Stella once said where he now stands); a story character now always gets the
+  game's own name for them. The front carriage's back door was called "door to Mountain
+  Pass" and is now "door to the back carriage"; its way out is "door out of the train, onto
+  the Observatory's top floor".
+- The story guide, back at the Observatory after the Realm of the Almighty: board the
+  Starflight Express, talk to Sterling twice and choose Gittingham Palace, then north from
+  the blue tree into the palace.
+- The Starflight Express' cab: auto walk to Sterling went "across the counter" to a spot
+  behind a pillar two steps off him, and wandered back into the other carriage. Only
+  something right in front of someone counts as a counter now; Sterling is walked straight
+  up to.
+- A walkthrough for the Realm of the Almighty (the guide key, in any part of it): up the
+  glowing stairs, the Temple of the Almighty and the others inside it, the two small temples
+  off the sides (a white knight's shield in the west one, inscriptions in the east one), the
+  stairs beside the temple door up past the rainbows and a mighty armlet, and the light at
+  the top where the fyggs are offered.
+- The story guide after the fyggs came back to the Observatory said to go to Gittingham
+  Palace; the Realm of the Almighty comes first, and the guide now says so.
+- The Realm of the Almighty: the two "stairs up to Temple of the Almighty" beside the temple
+  door are side steps into the same hall as the door (the game counts them as stairs up into
+  it), not a way to its upper floor; they are now called "side steps into the Temple of the
+  Almighty, the same hall as its door". The walkthrough is corrected: in by the temple door,
+  then north through the hall to the stairs up in its far corner, to the light.
+- The Temple of the Almighty: its exits are named for what they are: "stairs up to the
+  temple's top floor, the way on" (one on each raised side of the hall) and "way back out to
+  the square in front of the temple". The walkthrough says to take the stairs up on the
+  side you are on.
+- The Temple of the Almighty's top floor: the light where the fyggs are offered was in no
+  list (the game keeps it as part of the story scene, not as a thing to examine). It is now
+  in the objects list, "the light, up on the raised platform", and auto walk takes you up onto
+  the platform to it.
+- Bloomingdale's armour stall: auto walk took you to the side of the stall, where the keeper
+  only chats; she sells from the other side, where the game's talk box for her is. A talk box
+  that a shopkeeper stands at the edge of is now used (only one round the person themselves,
+  well inside it, means they can be talked to from anywhere).
+- Upover's weapon shop: the keeper stands two steps back from his counter, so the mod took
+  the floor in front of him for his own and said "lower down, no way there". A counter
+  further off from someone now still counts when the floor in front of them is on their
+  side of it, and auto walk takes you down the shop's steps to the counter.
+- Smoother: switching lists and moving through them no longer makes the game stutter. Where
+  you can walk from where you are (used to tell what is out of reach) was worked out again,
+  all in one go, on almost every list key press in some places (a tenth of a second or more
+  each time in Upover). It is now worked out a little each frame a few seconds after you
+  arrive, kept while you stay in that part of the map, and refreshed in the background
+  rather than all at once; the out of reach checks for each thing on the list are
+  remembered too. Background work (routes, planning a walk) takes a smaller slice of each
+  frame, and the check for the game's movies looks through memory once a second instead of
+  three times, and not at all in battle.
+- The speech log (only written when dq9-access-debug.txt is in the folder) is kept open
+  instead of being opened and closed for every line, and is started afresh (the old one kept
+  as dq9-access-speech.txt.old) once it passes about 1.5 MB.
+- A walkthrough for Gittingham Palace (the guide key, in any part of it, until King Godwyn is
+  beaten): in by the South door, the right hand corridor to the East part, the North part's six
+  chests and the Secrets of the Supreme Sage bookshelf, the West part's roof chest, out into the
+  palace grounds, the rooms off them with the seed of deftness, the dark shield and the
+  healing light, up through levels 2 and 3 (recipes, the seed of skill on the ramparts, the
+  red and blue chests), Goresby-Purrvis at the top and King Godwyn beyond.
+- Gittingham Palace's grounds: the four "passage" exits are named for where they are and
+  where they lead (on the ground into the west or east room off the grounds, up on the west or
+  east rampart into level 2), and the throne room door is "door to the throne room, guarded by
+  Goresby-Purrvis"; the guide says it opens once he is beaten.
+- After a battle, where you can walk is no longer worked out again from scratch (the battle
+  counted as arriving somewhere new).
+- Gittingham Palace's North part: its six chests stand in a walled square open only on the
+  east side, which the west half (where the West part's door brings you) does not reach. The
+  items list and the "no way there" message now say so and give the way in (from the East
+  part, through its North door), auto walk no longer heads straight at them into the wall, and
+  the walkthrough is corrected: the West part leads to the North part's west half and the
+  stairs up to North level 2 (bookshelf, and the way out to the roof chest), not straight to
+  the roof.
+- Gittingham Palace's North level 2: the bookshelf with Secrets of the Supreme Sage is on the
+  east side, across a hole in the floor from the west side the West part's stairs bring you
+  to, and no way leads round. Its exits are named ("hole in the floor in the middle: drop
+  through it ...", "stairs down to the North part's west half" or "east half", "door out onto
+  the palace grounds' west rampart"), the hole can be walked to (auto walk heads straight off
+  the edge into it), the book and the chests seen down in the hole say how to get to them,
+  and the walkthrough gives the quick way: drop through the hole, open the six chests you land
+  among, walk out of their square on its east side and take the east stairs up to the book.
+  The North part's two stairs say which side of North level 2 they lead to.
+- Treasure chests close together (Gittingham Palace's six, two steps apart): one you had not
+  opened could be listed as opened. The mod's own note of where you pressed A could land on
+  the chest next to the one you opened, and a chest could take its neighbour's record in the
+  game's list of things to check. Each record now goes to one chest only, nearest first, and
+  what the game says about a chest goes before the mod's note.
+- Gittingham Palace, the rooms off the grounds (where you come to after the west room's door):
+  the blue healing light is in the objects list, "blue healing light, on a low platform", and
+  stays there after you use it; auto walk takes you up onto its platform. The two "passage"
+  exits there are "stairs up to level 2", and the way down beside the light is "way down to
+  the Oubliette, sealed by a shining barrier until King Godwyn is beaten".
+- The names put in by hand for a few story spots were lost (the list of them was written
+  twice and the second one replaced the first): the end of the Bad Cave's ledge, where you
+  overhear the kidnappers, and Gleeba's shady spot where Drak the lizard hides are named
+  again.
+- Gittingham Palace: better exit names on level 2 ("stairs up to level 3, east" or "in the
+  middle", "stairs down to level 1, by the healing light" or "the north corridor", "way out
+  east, onto the east rampart, towards the seed of skill chest", "way out west, onto the west
+  rampart", "door out south, onto the walkway in the middle of the palace grounds"), in the
+  rooms off the grounds ("way out to the palace grounds' west yard" or "east yard", "stairs up
+  to level 2, in the north corridor" or "by the healing light"), the entrance hall's "front
+  door, out to the palace entrance", and the North part's doors back to the West and East
+  parts.
+- Battles: with two party members alike in max HP and max MP (Retro and Bish, both 202 and
+  13), the target list for a healing spell read the same fighter's HP for both: Bish said "HP
+  202 of 202" while he was down to 68. Each member's numbers now come from their own fighter
+  (the battle keeps them in the party's order), so the target list, H and M, and the status
+  read the right HP and MP for each, and "whose turn" is said for those two as well.
+- Gittingham Palace after King Godwyn: the walkthrough in every part of the palace now gives
+  the way to the Oubliette (out of the throne room, down through level 3 to level 2's middle
+  door, whose shining barrier is gone, across the floor that hurts, down past the priest),
+  and "Next in the story" says the same instead of still telling you to travel to the palace.
+  Level 2's middle door is named "middle door, behind a shining barrier until King Godwyn is
+  beaten: the way down to the Oubliette".
+- A walkthrough for the Oubliette, floor by floor: the one path on the first floor, the hidden
+  tunnel to two chests on the second, the cells to open and the Celestrians to talk to, the
+  winding paths, the boxes to cross on the last floor, the blue chest, and the prisoner at the
+  end (the battle there cannot be won).
+- The throne room's way out was called "front door, out to the palace entrance" (a name for
+  the entrance hall, borrowed because all the palace's floors share one file): it is "way back
+  down to the top of the palace grounds, where Goresby-Purrvis stood".
+- For working on the mod: a file called dq9-access-snap.txt in the access folder takes the
+  same snapshot as the capture key, without a word, and is removed.
+- Gittingham Palace, level 2's middle door: it is reached from level 2's north side, and the
+  walkway in the middle (where level 3's middle stairs and the door from the palace grounds'
+  walkway bring you) does not lead there. The door now says so and gives the way (up the
+  middle stairs to level 3, then level 3's other stairs down), auto walk no longer heads
+  straight for it up the wrong stairs, level 3's two stairs are named ("stairs down to level
+  2's north side, the way to the middle door and the Oubliette", "stairs down to level 2's
+  middle walkway, which does not reach the middle door"), and the walkthrough says which.
+- Gittingham Palace: corrected the way to level 2's middle door. Level 3's second stairs down
+  are in a walled off part of level 3 with the bookshelves, which its main part does not
+  reach, so the way onto level 2's north side (where the middle door is) is up from the
+  ramparts: out of level 3 to the palace grounds, down onto a rampart, and the passage up on
+  that rampart, into level 2. The door, level 3's stairs and ways out, level 2's stairs up to
+  the bookshelf room, and the walkthrough all say so now, and auto walk no longer heads
+  straight for an exit whose name says it cannot be reached from where you are.
+- Gittingham Palace: the way to level 2's middle door corrected again. The raised middle of
+  the palace grounds, where level 3's ways out lead, does not reach the ramparts; the way is
+  down level 3's middle stairs to level 2's walled in walkway, out by its south door onto the
+  palace grounds' walkway, and up a rampart passage into level 2's north side. The names
+  say so ("stairs down to level 2's middle walkway, the way round to the ramparts and level
+  2's middle door", "door out south, onto the palace grounds' walkway, the way round to the
+  ramparts", "way out onto the raised middle of the palace grounds"), and so do the door and
+  the walkthrough.
+- An exit whose box lies wholly below your feet, on the level beneath, is now out of reach
+  ("lower down") instead of a step away: the rampart passages seen from the raised middle
+  above them.
+- Gittingham Palace: the stairs in the room behind level 2's middle door are named for where
+  they go, "stairs down to level 1's middle, by the priest and the way down to the
+  Oubliette" (they were "the north corridor"), and the stairs back up from there "stairs up
+  to level 2, to the room behind its middle door". The walkthrough says the same.
+- The nearby (E) list: things with the same name now get a number each, as people already
+  did: "treasure chest 1", "treasure chest 2, opened", "pot or barrel 3", "exit to Underground
+  Passage & Cave 2", "bookshelf 1". Each keeps its number while you are in that place
+  (monsters by their place in the game's list, everything else by where it is), and a chest
+  keeps its number once it is opened. Doors with the same name still get side words instead
+  ("left", "right", "middle").
+- Gittingham Palace's grounds: the outer west rampart (where North level 2's west door comes
+  out) leads only to the roof chest; it does not reach the rampart passages up into level 2,
+  which are on the inner rampart by the palace's raised middle. That door is now "door out
+  onto the outer west rampart, which leads only to the roof chest", the two rampart passages
+  say where they are reached from (the palace grounds' walkway in the middle) and give
+  another way onto level 2's north side, and auto walk no longer heads straight for them
+  from places that do not reach them. The walkthrough adds the way from the ground: out of
+  the East part into the east yard, round to the passage into the west room off the grounds,
+  and up the stairs by the healing light.
+- The Starflight Express: the list of stops Sterling offers after "Just let me know which stop
+  you need droppin' off at, then." is read ("The Observatory, 1 of 5", "Alltrades Abbey", ...
+  "Cancel"), with the cursor as you move it. It was silent: his line asks no question, and the
+  stops are a list of their own among the game's messages.
+- The Starflight Express's stops: the cursor is now read from the list's own cursor (the game
+  keeps it lower down in memory than other lists'). Before, the mod could not find it and read
+  a cursor from somewhere else, so moving through the stops said the wrong one, or jumped back
+  to "The Observatory".
+- A walkthrough for the Realm of the Mighty (chapter 17), on the guide key in every part of
+  it: the outside and the blue panels, L1 and the floors below it, L2 to L6 with their chests,
+  Goreham-Hogg and Hootingham-Gore, the long vine and the walled garden, the shortcut door,
+  and the floors above: Goresby-Purrvis, Corvus and Barbarus.
+- A chest just across a wall from where you can walk is no longer counted as within reach
+  because it is close as the crow flies: some spot you can walk to near it must have no wall
+  in between. The Realm of the Mighty's chest in the walled garden by the long vine, which
+  auto walk could not get to, now says it is out of reach and how it is reached (down the long
+  vine from high up, after L5), and auto walk no longer sets off for the vine instead.
+- Auto walk keeps out of a doorway that takes you to another area (a door with no box of its
+  own, standing in an open gap in the walls), unless that door is where you are going: on the
+  way to the Realm of the Mighty's chest behind the left door, it walked into the door and
+  took you into L1.
+- That chest, treasure chest 3 by the two doors, is out of reach from the front: it is on the
+  far side of the building's back wall (the left door only has a small alcove behind it), and
+  the way round the east side did not reach it when tried. The list says so and why.
+
+
+Realm of the Mighty, outside: easier to find your way
+- The ways into the Realm's inside parts now say which part they lead to and how high up they are: "way into Interior 2, up on the ledge above the doors", Interior 3 and 4 each have a lower or upper (or east and west) one, then Interior 5 near the top and Interior 7 at the top by the long vine.
+- The three doors at the bottom are named: the left door into Interior 1 (the way in), the locked right door (a shortcut you open from inside later), and the door back into the Starflight Express.
+- High-up ways in are no longer said to be a walk away when you're on the ground. The garden at the foot of the long vine, and the things in it, count as out of reach unless you're in the garden.
+- Fixed: an exit whose box sits a little below the floor it's on (like the lower way into Interior 3) was treated as an unknown height, so the list said you could walk there.
+
+Realm of the Mighty, L1 (Interior 1): chest 3 and easier navigation
+- Fixed: the mod thought you could step off the side of a ramp, or off a ledge, onto a floor that runs underneath it. In L1 that made the walk to treasure chest 3 go down the east ramp and try to get under it, so it went back and forth on the ramp. Now the list and auto walk don't count those steps. This applies everywhere, so a few things elsewhere that were only "reachable" that way now say there's no way there from here.
+- Treasure chest 3 (east, on the walkway behind the railing) now says how to get to it: from L1's upper part, which you come down to by the stairs from L2. Go down the ramp to the east, south to the ladder, up it, and south along the walkway.
+- The exits have names: the way back outside, the ways down to Interior 1-A (lower and upper) and 1-B, and the stairs up to L2. The four doors into Interior 1-C are listed separately (far west, on top of the raised block, north west, north high up) instead of only "nearest of 4", so you can see that the far west one is the one you can walk to.
+- The L1 walkthrough is corrected, and has a new step for the upper part. It starts with that step when you're up there.
+
+Realm of the Mighty, L4 (Interior 4)
+- The exits have names: the two ways down to L3 (the nearer one by the south entrance, and the north east corner one) and the two ways out to the ledge outside (south east and south west).
+- The L4 walkthrough now starts with the main way on: L4 is a side trip, and the way on is back down to L3, through the door to Goreham-Hogg's room in the middle, and up its stairs to L5.
+
+Realm of the Mighty, L5 (Interior 5)
+- Fixed: the blue chest at the tip of the walled path (treasure chest 1) said there was no way to it while you stood right in front of it. It sits right up against the wall, and the check stopped too close to its middle, which is on the wall's line. A chest is now checked to about a step short of its middle.
+- The exits have names: the way out at the far south, to the outside high up by the top of the long vine (the way on), and the way down to L3, into Goreham-Hogg's big room.
+- The L5 walkthrough now starts by saying the way out at the far south is the way on.
+
+Realm of the Mighty, outside: the seed of life
+- Fixed: from the top, after L5, the seed of life chest in the walled garden still said there was no way to it, so auto walk wouldn't go. It now counts as reachable from the top, "by ladders": auto walk takes you to the top of the long vine and climbs down it first. From the ground it's still out of reach.
+- Also, a chest the mod has a note about now says "by ladders" and lets auto walk use the ladders when a run of ladders does lead there from where you are.
+- The garden notes now say how to get there (climb down the long vine from the top, after L5) instead of "you only reach much later".
+
+Smoother lists, and ladders with a monster in the way
+- Lists respond faster. Reading down a list, each thing out of reach checked again whether a run of ladders leads to it, and each check worked out the floors round you and round each ladder's ends from scratch. That caused a short pause on every line (up to about 40 ms in places with ladders). Those results are now remembered for the map you're on, so only the first line after you move costs anything.
+- Climbing a ladder: auto walk now gives up only when the climb stops getting anywhere, not after 10 seconds. The Realm of the Mighty's long vine takes most of that to climb.
+- If you stop short of a ladder's end because a monster is at its foot or top (a cumulus vex sits at the foot of the long vine), it says so: "Stopped on the ladder: cumulus vex is in the way at its foot. Waiting for it to move." It keeps pressing for up to 30 seconds, until the monster moves off or comes for you.
+
+Realm of the Mighty: from the walled garden to the doors at the front
+- From the walled garden, auto walk to the doors and things down at the front (the left door into L1, the right door, the door back into the Starflight Express) now goes the way that works. It goes into the room off the garden, round to its door at the far end (the shortcut, which opens from inside), out, and on to what you picked. It says so as it starts. Before, it said there was no way there, or headed straight at it.
+- A battle on the way no longer cancels the rest of a walk through a building or room; it carries on afterwards.
+- When a walk goes through a building and out by its other door, it walks round to that door instead of heading straight for it if the map called it out of reach.
+- In the room off the garden: its door is called "door out to the front, by the Starflight: the shortcut, it opens from this side", and its exit is "way back out to the walled garden".
+- From the garden, the doors at the front now say "through the room off the walled garden" instead of "no way there from here".
+- The right door's name now changes once it's open: "right door, the shortcut, open now: into the room off the walled garden, and through it to the garden".
+- In the room off the garden, its far door is called "door out to the front, the right door of the two: the shortcut back towards the Starflight, it opens from this side".
+- The outside walkthrough's garden step now says how the room and the right door connect.
+- Fixed: from the garden, treasure chest 2 (behind the building with the two doors) was said to be "through the room off the walled garden". It isn't reachable that way either, and its note is back.
+
+Getting onto a ladder from its foot
+- Fixed: auto walk couldn't get onto the long vine from the walled garden. Standing right at the vine's foot, it pushed sideways along the slanting wall the vine hangs on, and then lined up from beside it. Now it works out which way that wall lies and walks into it. If that doesn't take, it lines up a step out from the wall, never beside the ladder, and walks straight in.
+
+Realm of the Mighty: the walkthrough uses the list's names
+- Each step of the Realm of the Mighty walkthrough now says which list to open (Exits, Doors, Items, or the people list for bosses) and the name of the exit or door as the list reads it. For example: "in Exits, way into L6, Interior 7, at the top, by the long vine".
+- Exits and doors between the Realm's own floors now say which floor they lead to, as the game's place names do: "exit to L5", "exit to B2, Interior 1-B", "exit outside". Before, they all said "exit to Realm of the Mighty".
+- The ways in outside, and L1's ways down, now carry the floor too: "way into L2, Interior 2, up on the ledge above the doors", "way into L6, Interior 7, at the top, by the long vine", "way down to B2, Interior 1-B".
+- In the walled garden the walkthrough starts with the garden's own step.
+- Fixed: the name for the room off the garden's far door wasn't being used ("door out to the front, the right door of the two ...").
+- The walkthrough now gives each exit, door or item it names its number in that list from where you stand, for example "way into L6, Interior 7, at the top, by the long vine (Exits, 4 of 8)". The lists go nearest first, so the numbers are worked out fresh each time you hear a step. Where it says "the one to L5", every exit that goes there gets its number.
+
+Realm of the Mighty, L6 (Interior 7)
+- The exits have names instead of "exit outside 1, 2 and 3": "exit outside, south, to the red vine and its blue chest", "exit outside, north east, upstairs: the way on, to the blue stairs and Hootingham-Gore", and "exit back out to the top of the long vine, east".
+- The L6 walkthrough names those exits with their numbers in the list, like the other floors.
+- Getting onto a ladder: auto walk now walks round to the spot square in front of the ladder, on the side away from the wall or frame it's fixed to, and then walks straight into it. Before, it pushed at the ladder from whatever side you came up on. In the Realm of the Mighty's Exterior 2, the ladder up to the chest stands in a frame open on one side only, so it never got on.
+
+Realm of the Mighty, Exterior 2 (the outside off L6)
+- The ways back into L6 have names: "way back into L6, at the foot of the ladder: the way on, back in at the bottom" and "way back into L6, upstairs, north east". Before, they wrongly used the names of the ways in from the main outside.
+- Fixed: from the top of a ladder, an exit at its foot said "no way there from here" instead of "by ladders", so auto walk wouldn't go down the ladder to it. The check took the floor at an exit's door to be at the bottom of its box, which sits a step and a half lower.
+
+Realm of the Mighty: Disc 1, and numbers for exits that share a name
+- Disc 1 (L8, where Hootingham-Gore was) has its own walkthrough step: the side trip through "exit to Disc 5" for a chest with a rusty sword, and the way on, "exit to Disc 2", each with its number in the Exits list.
+- Where several exits share a name and the list numbers them ("exit to Disc 2 1", "exit to Disc 2 2"), the walkthrough now gives every one of them its place in the list.
+
+Steep slopes, and doors at the end of a narrow way
+- Fixed: a slope steeper than a step every half pace (the Realm of the Mighty's Exterior 3, the sloping roof down to a chest) counted as a drop, so the chest at its foot said "no way there from here" and auto walk stopped on the ridge. A slope that runs on smoothly between two spots now counts as walkable; a ledge still doesn't.
+- Fixed: a door at the end of a narrow way (Exterior 3's door back into Disc 5) came out as unreachable. Keeping out of doorways is now only done on the Realm of the Mighty's main outside, where it's needed. Exterior 3's door is now called "door back into Disc 5, at the top of the roof".
+- Fixed: walking to a ladder, auto walk could say "Arrived at the ladder" from a step and a half away and stop (Disc 3's short ladder up to a chest). It now walks the last bit straight onto the spot in front of the ladder, then into it and up.
+
+Realm of the Mighty: the summit
+- The outside of the palace at the summit has names: "middle door, into the palace at the summit: the way on"; "door high up, to the palace's top floor, where Corvus is (you get there from inside)"; "way into the palace, up on the west side" and "up on the east side", which you reach from inside; and "exit back down to Disc 7".
+- The walkthrough for the summit outside and the palace says which door to take, with its number. The floors between the discs and the palace are named by where they lead ("exit to Disc 7", "door to the palace at the summit").
+- After the first battle with Corvus, the walkthrough on the palace's top floor says what's next: leave by "door to the outside of the palace at the summit" (with its number), watch the short scene, then go north to the sphere and examine it, to Barbarus and Corvus again.
+
+Realm of the Mighty: after Corvus at the top of the palace
+- The way on, tried in the game: from the palace's top floor, out by its door onto the ledge by the top door; back in by "way into the palace, up on the west side" (or east), which comes in on the ground floor; out by the middle door. A short scene then takes you to the stairs of light, with the dark sphere at the top.
+- At the stairs of light, "Corvus, the boss" in People is the dark sphere. The stairs aren't in the map, so auto walk walks straight up them to it. Heal, then press A at the sphere.
+- The walkthrough for the palace's top floor and the stairs of light says all this with the names and numbers. The two ways in up on the palace's sides now say they're "on the ledge by the top door", where you come out from the top floor.
+
+Auto walk starting halfway up a ladder
+- Fixed: starting auto walk while you were partway up a ladder, to something level with its top or bottom, made it walk instead of climb. Halfway up the Realm of the Mighty's long vine, the walk to "way into L6, Interior 7" swung you up and down the vine and then said it was stuck. Now it finishes the climb to that end first, then walks on.
+- The floor at an exit's door is now found from the map. An exit's box can start below that floor or a little above it (the way into L6 at the top of the long vine), and guessing it threw out the ladder checks.
+- "A monster is in the way on the ladder" now only counts a monster at the height of the end you're climbing to. The genies fly past the long vine at all heights.
+
+Realm of the Mighty: getting back to the dark sphere
+- The room up the ladder from Disc 5 is a dead end under the stairs of light. The walkthrough there now says so and gives the way round: back down to Disc 5, then Disc 1, Disc 2, Disc 3, and Disc 3's ladder down to the stairs of light.
+- Exits to the stairs of light are now called "exit to the stairs of light" instead of "exit to Realm of the Mighty -".
+- After Corvus at the top of the palace, the walkthrough on Disc 1, 2, 3 and 5 starts with the way back to the dark sphere.
+- Fixed: at the summit, "exit back down to Disc 7" said there was no way there. Its floor is sunk below the steps in front of it, but you walk straight down into it, as tried in the game. It's now counted as reachable, and auto walk takes you there.
+- Leaving the palace by its middle door a second time doesn't take you to the stairs of light again; that scene only happens once. The way back to them is down through the discs (Disc 7, Disc 6, Disc 4, then Disc 4's way to the stairs of light), or Disc 1, 2, 3 from below.
+- Fixed: from the walled garden, "way into L6, Interior 7, at the top, by the long vine" said "no way there from here" again. A ledge over that door, inside its box, was taken for the floor you stand on. Now the floor at or just under the bottom of an exit's box comes first. It says "by ladders" again, and auto walk climbs the long vine to it.
+- At the stairs of light, coming in by the door from Disc 3 or Disc 4: auto walk to "Corvus, the boss" now walks you to the foot of the stairs of light in the middle first, then straight up them to the dark sphere. Before, heading straight for the sphere from the side walked you back into the door to Disc 3, round and round.
+- In the Realm of the Mighty, auto walk no longer sends you "through" a disc to get across a floor that's open.
+
+Healing
+- "But nothing happens." after Heal All (or a healing spell or herb outside battle) now says why: "Lebon is dead. Heal All does not bring anyone back." when someone is dead (and if the one who heals is dead, no one is left to cast), or "Everyone's HP is full." when there is nothing to heal. Before, the two sounded the same.
