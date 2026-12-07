@@ -17,7 +17,7 @@ ROM with its BUILD.bat or its installer (github.com/sackchief/dqix-enhanced). Th
    it is), adds the mod to it, builds the game again (a few minutes) and puts the mod in its
    own folder, "DQ9 access" in your Documents. Your save and settings are not touched.
 3. Run Dragon Quest IX as usual (your shortcut, or dqix.exe in the game folder). After a moment
-   you hear "Dragon Quest 9 access 0.58 for the PC version is running. Press K for keys."
+   you hear "Dragon Quest 9 access 0.59 for the PC version is running. Press K for keys."
 
 You can run "Install DQ9 Access.bat" again at any time (there is a copy in the DQ9 access
 folder): for example after updating the PC version itself, which builds the game again
@@ -1503,9 +1503,9 @@ Healing
 - "But nothing happens." after Heal All (or a healing spell or herb outside battle) now says why: "Lebon is dead. Heal All does not bring anyone back." when someone is dead (and if the one who heals is dead, no one is left to cast), or "Everyone's HP is full." when there is nothing to heal. Before, the two sounded the same.
 
 
-CHANGES SINCE 0.58
-------------------
+CHANGES IN 0.59
+---------------
 
 The PC version
-- The mod works with the PC version's v36.5 (6 December), the newest. Before, updating the PC version past v32 stopped with "The new version did not build" and you stayed on the old one: the mod's part of the game's code no longer fitted. The installer now has the mod's part for v36.5, keeps the one for older versions, and uses whichever fits your copy, saying which.
+- The mod works with the PC version's v36.5 (6 December), the newest. Before, updating the PC version past v32 stopped with "The new version did not build" and you stayed on the old one: the mod's part of the game's code no longer fitted. The installer now has the mod's part for v36.5, keeps the one for older versions, and uses whichever fits your copy, saying which. If you updated the PC version and it did not build, close the game once the mod has updated to 0.59 and run Install DQ9 Access.bat: it builds the new version with the mod.
 - The installer keeps what it shows in install-log.txt in the DQ9 access folder.
