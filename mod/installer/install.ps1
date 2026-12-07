@@ -14,8 +14,17 @@ $Docs = [Environment]::GetFolderPath('MyDocuments')
 $ModDir = Join-Path $Docs 'DQ9 access'
 $PatchDir = Join-Path $Here 'game-patch'
 $PatchFile = Join-Path $PatchDir 'access-game.patch'
+# the mod's part of the game's code for each PC version: access-game.patch fits the newest the mod
+# knows; access-game-old.patch (and any other access-game-*.patch) fit older ones. The first that
+# fits your copy is used.
+$Patches = @($PatchFile) + @(Get-ChildItem -LiteralPath $PatchDir -Filter 'access-game-*.patch' -File | Sort-Object Name | ForEach-Object { $_.FullName })
 
 function Say([string]$t) { Write-Host $t }
+# everything this installer shows is also kept in install-log.txt in the mod's folder (for a problem report)
+try {
+    if (-not (Test-Path $ModDir)) { New-Item -ItemType Directory -Path $ModDir | Out-Null }
+    Start-Transcript -LiteralPath (Join-Path $ModDir 'install-log.txt') -Force | Out-Null
+} catch {}
 function Stop-Install([string]$t) {
     Say ''
     Say "THE INSTALL STOPPED: $t"
@@ -131,16 +140,28 @@ if (-not $hasHooks -or $have -lt $man.patch) {
             if ((Invoke-Bash $msys 'patch -p1 -R --dry-run -s -i "$(cygpath -u "$DQ9_APPLIED")" >/dev/null && patch -p1 -R -s -i "$(cygpath -u "$DQ9_APPLIED")"') -ne 0) {
                 Stop-Install 'the older version of the mod in the game''s code could not be taken out. Update the PC version (Help, Check for updates in the game), then run this again.'
             }
-        } elseif ((Invoke-Bash $msys 'patch -p1 -R --dry-run -s -i "$(cygpath -u "$DQ9_PATCH")" >/dev/null') -eq 0) {
-            $same = $true      # put in before this installer, and the same as this version's
         } else {
-            Stop-Install 'the game''s code already has a different version of the mod in it. Update the PC version (Help, Check for updates in the game), then run this again.'
+            foreach ($p in $Patches) {
+                $env:DQ9_PATCH = $p
+                if ((Invoke-Bash $msys 'patch -p1 -R --dry-run -s -i "$(cygpath -u "$DQ9_PATCH")" >/dev/null') -eq 0) { $same = $true; $PatchFile = $p; break }
+            }
+            # put in before this installer, and the same as one of this version's: nothing to change
+            if (-not $same) {
+                Stop-Install 'the game''s code already has a different version of the mod in it. Update the PC version (Help, Check for updates in the game), then run this again.'
+            }
         }
     }
     if (-not $same) {
-        if ((Invoke-Bash $msys 'patch -p1 --forward --dry-run -s -i "$(cygpath -u "$DQ9_PATCH")" >/dev/null') -ne 0) {
+        $fit = $null
+        foreach ($p in $Patches) {
+            $env:DQ9_PATCH = $p
+            if ((Invoke-Bash $msys 'patch -p1 --forward --dry-run -s -i "$(cygpath -u "$DQ9_PATCH")" >/dev/null') -eq 0) { $fit = $p; break }
+        }
+        if (-not $fit) {
             Stop-Install 'this version of the PC version is too different for the mod. Please report it (with the version of your PC version) on the mod''s GitHub page.'
         }
+        $PatchFile = $fit; $env:DQ9_PATCH = $fit
+        Say ('Using ' + (Split-Path $fit -Leaf) + ' for your version of the PC version.')
         [void](Invoke-Bash $msys 'patch -p1 --forward -s -i "$(cygpath -u "$DQ9_PATCH")"')
     }
     # the mod's own files in the game's code (speech, running the script, Lua)

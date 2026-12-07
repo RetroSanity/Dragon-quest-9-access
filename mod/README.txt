@@ -161,7 +161,11 @@ folder.
 
 The PC version itself normally offers to update itself too. That would build the game again
 without the mod, so its automatic check is switched off while the mod is here. If you update
-the PC version by hand (Help, Check for updates), run "Install DQ9 Access.bat" afterwards.
+the PC version by hand (Help, Check for updates), run "Install DQ9 Access.bat" afterwards. The
+update's own build stops with an error ("The new version did not build"), because the mod's part
+of the code is still in the folder: that is expected, and your game keeps working as before. The
+installer then puts the mod into the new version and builds it. Everything the installer shows
+is also kept in install-log.txt in the DQ9 access folder.
 
 
 IF SOMETHING IS SILENT
@@ -1497,3 +1501,11 @@ Realm of the Mighty: getting back to the dark sphere
 
 Healing
 - "But nothing happens." after Heal All (or a healing spell or herb outside battle) now says why: "Lebon is dead. Heal All does not bring anyone back." when someone is dead (and if the one who heals is dead, no one is left to cast), or "Everyone's HP is full." when there is nothing to heal. Before, the two sounded the same.
+
+
+CHANGES SINCE 0.58
+------------------
+
+The PC version
+- The mod works with the PC version's v36.5 (6 December), the newest. Before, updating the PC version past v32 stopped with "The new version did not build" and you stayed on the old one: the mod's part of the game's code no longer fitted. The installer now has the mod's part for v36.5, keeps the one for older versions, and uses whichever fits your copy, saying which.
+- The installer keeps what it shows in install-log.txt in the DQ9 access folder.
