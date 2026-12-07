@@ -417,7 +417,7 @@ diff --git a/runtime/menu_ingame.c b/runtime/menu_ingame.c
      g_txt.on = 1; g_txt.result = -2; g_txt.max = max > 0 && max < (int)sizeof g_txt.buf ? max : (int)sizeof g_txt.buf - 1;
      snprintf(g_txt.title, sizeof g_txt.title, "%s", title ? title : "");
      snprintf(g_txt.prompt, sizeof g_txt.prompt, "%s", prompt ? prompt : "");
-@@ -486,6 +488,186 @@ static int text_lines(int x, int y, int max_w, float px, uint32_t c, const char*
+@@ -486,6 +488,192 @@ static int text_lines(int x, int y, int max_w, float px, uint32_t c, const char*
      return h;
  }
  
@@ -428,21 +428,27 @@ diff --git a/runtime/menu_ingame.c b/runtime/menu_ingame.c
 +static void sp_add(char* out, size_t n, const char* sep, const char* s) {    /* out += sep + s (s empty: nothing) */
 +    if (!s || !*s) return;
 +    size_t l = strlen(out);
-+    if (l && sep) { snprintf(out + l, n - l, "%s", sep); l = strlen(out); }
++    if (l && sep) {
++        if (sep[0] == '.' && strchr(".:!?", out[l - 1])) sep++;      /* (no ".." after a sentence) */
++        snprintf(out + l, n - l, "%s", sep); l = strlen(out);
++    }
 +    snprintf(out + l, n - l, "%s", s);
 +}
-+/* text as it is spoken: line breaks become pauses, and "..." at the end of a label goes */
-+static void sp_clean(char* s) {
-+    char* o = s;
-+    for (char* p = s; *p; p++) {
++/* text as it is spoken: line breaks become pauses ("a\n\nb" -> "a. b"); s holds n bytes */
++static void sp_clean(char* s, size_t n) {
++    char* in = malloc(strlen(s) + 1); if (!in) return;
++    strcpy(in, s);
++    size_t o = 0;
++    for (const char* p = in; *p && o + 3 < n; p++) {
 +        if (*p == '\n' || *p == '\r' || *p == '\t') {
-+            while (o > s && o[-1] == ' ') o--;
-+            if (o > s && o[-1] != '.' && o[-1] != ':' && o[-1] != '!' && o[-1] != '?' && o[-1] != ',' && o[-1] != ' ') *o++ = '.';
-+            if (o > s && o[-1] != ' ') *o++ = ' ';
-+        } else *o++ = *p;
++            while (o > 0 && s[o - 1] == ' ') o--;
++            if (o > 0 && !strchr(".:!?, ", s[o - 1])) s[o++] = '.';
++            if (o > 0 && s[o - 1] != ' ') s[o++] = ' ';
++        } else s[o++] = *p;
 +    }
-+    while (o > s && o[-1] == ' ') o--;
-+    *o = 0;
++    while (o > 0 && s[o - 1] == ' ') o--;
++    s[o] = 0;
++    free(in);
 +}
 +static void sp_label(const char* in, char* out, size_t n) {
 +    snprintf(out, n, "%s", in);
@@ -508,12 +514,12 @@ diff --git a/runtime/menu_ingame.c b/runtime/menu_ingame.c
 +    static char row[600], dtext[4200], dtitle[160], buf[1200];
 +    static uint32_t text_said; static int text_wait;
 +    if (!g_say) return;
-+    char s[6000] = "", t[1200];
++    char s[6000] = "", t[1300];
 +    int now = g_dlg.on ? 'D' : g_txt.on ? 'T' : g_lst.on ? 'L' : g_open ? 'M' : 0;
 +    if (now != was) {
 +        if (now == 'D') {                              /* a message: its title, words and the chosen button */
 +            sp_add(s, sizeof s, NULL, g_dlg.title);
-+            char body[4200]; snprintf(body, sizeof body, "%s", g_dlg.text); sp_clean(body);
++            char body[4200]; snprintf(body, sizeof body, "%s", g_dlg.text); sp_clean(body, sizeof body);
 +            sp_add(s, sizeof s, ". ", body);
 +            if (g_dlg.has_check) { char c[300]; snprintf(c, sizeof c, "%s, check box, %s", g_dlg.check, g_dlg.checked ? "ticked" : "not ticked"); sp_add(s, sizeof s, ". ", c); }
 +            sp_dlg_focus(t, sizeof t); sp_add(s, sizeof s, ". ", t);
@@ -521,7 +527,7 @@ diff --git a/runtime/menu_ingame.c b/runtime/menu_ingame.c
 +            sel = g_dlg.sel; sub = g_dlg.focus_check; key = g_dlg.checked; text_wait = 0;
 +        } else if (now == 'T') {                       /* typing: what for, what is there already */
 +            sp_add(s, sizeof s, NULL, g_txt.title);
-+            char pr[600]; snprintf(pr, sizeof pr, "%s", g_txt.prompt); sp_clean(pr); sp_add(s, sizeof s, ". ", pr);
++            char pr[600]; snprintf(pr, sizeof pr, "%s", g_txt.prompt); sp_clean(pr, sizeof pr); sp_add(s, sizeof s, ". ", pr);
 +            snprintf(t, sizeof t, "Edit: %s", g_txt.buf[0] ? g_txt.buf : "empty"); sp_add(s, sizeof s, ". ", t);
 +            sp_add(s, sizeof s, ". ", "Type on the keyboard and press Enter, or choose letters with the D-pad and A; B deletes, X is space, Start is done");
 +            gen = g_txt_gen; snprintf(buf, sizeof buf, "%s", g_txt.buf); key = g_txt.ky * 16 + g_txt.kx; shift = g_txt.shift;
@@ -550,7 +556,7 @@ diff --git a/runtime/menu_ingame.c b/runtime/menu_ingame.c
 +        if (strcmp(dtitle, g_dlg.title) || strcmp(dtext, g_dlg.text)) text_wait = 1;
 +        if (text_wait && SDL_GetTicks() - text_said >= 3000) {
 +            if (strcmp(dtitle, g_dlg.title)) sp_add(s, sizeof s, NULL, g_dlg.title);
-+            if (strcmp(dtext, g_dlg.text)) { char body[4200]; snprintf(body, sizeof body, "%s", g_dlg.text); sp_clean(body); sp_add(s, sizeof s, ". ", body); }
++            if (strcmp(dtext, g_dlg.text)) { char body[4200]; snprintf(body, sizeof body, "%s", g_dlg.text); sp_clean(body, sizeof body); sp_add(s, sizeof s, ". ", body); }
 +            snprintf(dtitle, sizeof dtitle, "%s", g_dlg.title); snprintf(dtext, sizeof dtext, "%s", g_dlg.text);
 +            text_wait = 0; text_said = SDL_GetTicks();
 +            if (s[0]) g_say(s, 0);

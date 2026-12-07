@@ -1,5 +1,5 @@
 version 0.59
-patch 8
+patch 9
 file 442 Install DQ9 Access.bat
 file 26434 LICENSE-NVDA.txt
 file 128108 README.txt
@@ -12,7 +12,7 @@ file 52950168 phonon.dll
 file 1363968 prism.dll
 file 12274 installer/install.ps1
 file 16888 installer/game-patch/access-game-old.patch
-file 36801 installer/game-patch/access-game.patch
+file 37029 installer/game-patch/access-game.patch
 file 26762 installer/game-patch/files/runtime/access.c
 file 1394 installer/game-patch/files/runtime/access.h
 file 25265 installer/game-patch/files/runtime/access_sound.h
