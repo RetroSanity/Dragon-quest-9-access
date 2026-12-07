@@ -143,6 +143,10 @@ F10            Save a bug report for the PC version.
 F11            Fullscreen on and off. Escape leaves fullscreen, or asks to quit.
 Alt            Opens the menu bar (Game, Graphics, Screen, View, Wireless, Modern, Mods, Help).
                Your screen reader reads it like any Windows menu.
+Escape         Opens the PC version's own menu over the game (also the controller's Guide
+               button, or Select and Start together). The mod reads it: up and down, A or Enter
+               to choose, B or Escape to go back. Its messages (Check for updates, Quit), lists
+               and typing are read too.
 The PC version's keys that were on letters (P for pause, U, K, I and O for the widescreen's
 small screen) and its left trigger and stick clicks were taken off, because the mod uses them.
 
@@ -1509,3 +1513,24 @@ CHANGES IN 0.59
 The PC version
 - The mod works with the PC version's v36.5 (6 December), the newest. Before, updating the PC version past v32 stopped with "The new version did not build" and you stayed on the old one: the mod's part of the game's code no longer fitted. The installer now has the mod's part for v36.5, keeps the one for older versions, and uses whichever fits your copy, saying which. If you updated the PC version and it did not build, close the game once the mod has updated to 0.59 and run Install DQ9 Access.bat: it builds the new version with the mod.
 - The installer keeps what it shows in install-log.txt in the DQ9 access folder.
+
+
+CHANGES SINCE 0.59
+------------------
+
+The PC version's own menu and boxes
+- The PC version's menu over the game (Escape, the Guide button, or Select and Start together)
+  is read: where you are ("Menu", "Graphics"), the chosen row, its value or "ticked", "submenu",
+  and "3 of 12". Moving, going into a submenu and back, and changing a value are read out, and
+  closing it says "Back to the game."
+- Its message boxes are read when they appear: the title, the words and the chosen button ("Close,
+  button, 2 of 2"), then each button as you move left and right, and a check box with up. Boxes
+  whose words change (downloading, waiting for friends) read the new words every few seconds.
+  This includes Help, Check for updates, whose box said nothing before.
+- Its lists (files, controls) read the title and the chosen row, with its value and "1 of 10".
+- Typing (a name, a code, a chat message) reads what it is for and what is there already, each
+  letter as you type or delete it, and the keys of the on-screen keyboard as you move over them.
+- Playing together: new chat messages from your friends are read ("Name says: ..."), and so are
+  the chat box's notes.
+- This needs the PC version's v36.5 (the newest). The mod tells you to run Install DQ9 Access
+  once after it updates, as it changes the game's part of the mod.

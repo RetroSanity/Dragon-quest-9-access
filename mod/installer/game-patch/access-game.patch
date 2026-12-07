@@ -1,7 +1,7 @@
 diff --git a/build.mk b/build.mk
 --- a/build.mk
 +++ b/build.mk
-@@ -40,7 +40,7 @@
+@@ -40,7 +40,7 @@ SLIRP_SRC = $(wildcard third_party/libslirp/src/*.c) third_party/libslirp/glib/g
  SLIRPOBJ = $(patsubst third_party/libslirp/%.c,$(OBJ)/slirp/%.o,$(SLIRP_SRC))
  SLIRP_INC = -Ithird_party/libslirp/src -Ithird_party/libslirp/glib
  ifeq ($(OS),Windows_NT)
@@ -10,7 +10,7 @@ diff --git a/build.mk b/build.mk
  endif
  ifeq ($(shell uname -s),Darwin)
  NET_LIBS = -lresolv     # libslirp asks macOS's resolver for the DNS servers
-@@ -64,6 +64,15 @@
+@@ -64,6 +64,15 @@ TLS_DEFS = -DDQIX_TLS $(shell pkg-config --cflags openssl)
  endif
  endif
  
@@ -26,7 +26,7 @@ diff --git a/build.mk b/build.mk
  GENOBJ = $(patsubst $(GEN)/%.c,$(OBJ)/gen/%.o,$(wildcard $(GEN)/*.c))
  GEN7OBJ = $(patsubst $(GEN7)/%.c,$(OBJ)/gen7/%.o,$(wildcard $(GEN7)/*.c))
  RTOBJ = $(patsubst runtime/%.c,$(OBJ)/rt/%.o,$(RT))
-@@ -71,7 +80,7 @@
+@@ -71,7 +80,7 @@ RTOBJ = $(patsubst runtime/%.c,$(OBJ)/rt/%.o,$(RT))
  # RES: optional extra objects for the program only, e.g. the Windows icon
  # resource the build makes from the ROM (tools/rom_icon.py)
  RES ?=
@@ -35,7 +35,7 @@ diff --git a/build.mk b/build.mk
  	$(CC) -o $@ $^ $(SDL_LIBS) -lm $(NET_LIBS) $(SYS_LIBS) $(LDFLAGS)
  
  # The game as a library (CORE=dqixcore.dll / dqixcore.so): in a session the
-@@ -87,7 +96,7 @@
+@@ -87,7 +96,7 @@ else
  CORE_LDFLAGS ?= -Wl,-Bsymbolic -lpthread
  endif
  core: $(CORE)
@@ -44,6 +44,82 @@ diff --git a/build.mk b/build.mk
  	$(CC) -shared -o $@ $^ -lm $(NET_LIBS) $(SYS_LIBS) $(CORE_LDFLAGS)
  
  $(OBJ)/slirp/%.o: third_party/libslirp/%.c
+diff --git a/runtime/chat.c b/runtime/chat.c
+--- a/runtime/chat.c
++++ b/runtime/chat.c
+@@ -109,12 +109,15 @@ static int line_wrap(int x, int y, int max_w, float px, const ChatLine* l, int d
+     return h;
+ }
+ 
++static void (*g_chat_say)(const char* text, int interrupt);
++void chat_set_speech(void (*say)(const char* text, int interrupt)) { g_chat_say = say; }
+ int chat_shown(void) { return C.shown; }
+ int chat_typing(void) { return C.shown && C.typing; }
+ int chat_contains(int x, int y) { return C.shown && in(C.rect, x, y); }
+ 
+ static void stop_typing(void) { if (C.typing) { C.typing = 0; SDL_StopTextInput(); C.dirty = 1; } }
+-static void start_typing(void) { if (!C.typing) { C.typing = 1; C.collapsed = 0; SDL_StartTextInput(); C.dirty = 1; } }
++static void start_typing(void) { if (!C.typing) { C.typing = 1; C.collapsed = 0; SDL_StartTextInput(); C.dirty = 1;
++                                   if (g_chat_say) g_chat_say("Chat: type your message, Enter sends it, Escape stops.", 1); } }
+ static void say(const char* t) {
+     int r = session_chat_send(t);
+     if (r < 0) { snprintf(C.note, sizeof C.note, "One message at a time..."); C.note_frames = 90; }
+@@ -132,17 +135,18 @@ void chat_type(int with_osk) {
+ void chat_text(const char* utf8) {
+     if (!C.typing) return;
+     size_t n = strlen(C.text), m = strlen(utf8);
+-    if (n + m < sizeof C.text) { memcpy(C.text + n, utf8, m + 1); C.dirty = 1; }
++    if (n + m < sizeof C.text) { memcpy(C.text + n, utf8, m + 1); C.dirty = 1; if (g_chat_say) g_chat_say(!strcmp(utf8, " ") ? "space" : utf8, 1); }
+ }
+ int chat_key(int scancode, int ctrl) {
+     if (!C.typing) return 0;
+     if (scancode == SDL_SCANCODE_RETURN || scancode == SDL_SCANCODE_KP_ENTER) {
+-        if (C.text[0]) say(C.text);
++        if (C.text[0]) { say(C.text); if (g_chat_say) g_chat_say("Sent.", 1); }
+         C.text[0] = 0; stop_typing();
+     } else if (scancode == SDL_SCANCODE_ESCAPE) { stop_typing(); }
+     else if (scancode == SDL_SCANCODE_BACKSPACE) {
+         size_t n = strlen(C.text);
+         while (n > 0) { n--; if (((unsigned char)C.text[n] & 0xC0) != 0x80) break; }
++        if (g_chat_say && C.text[n]) { char t[80]; snprintf(t, sizeof t, "%s deleted", !strcmp(C.text + n, " ") ? "space" : C.text + n); g_chat_say(t, 1); }
+         C.text[n] = 0; C.dirty = 1;
+     } else if (ctrl && scancode == SDL_SCANCODE_V) {
+         char* c = SDL_GetClipboardText();
+@@ -182,7 +186,14 @@ void chat_frame(void) {
+     if (seq != C.seen_seq) {
+         ChatLine l[SESSION_CHAT_KEEP]; int n = session_chat_lines(l, SESSION_CHAT_KEEP);
+         int news = (int)(seq - C.seen_seq); if (news > n) news = n;
+-        for (int i = n - news; i < n; i++) if (l[i].from != C.me && !(l[i].from >= 0 && l[i].from < SESSION_MAX && C.muted[l[i].from])) C.unread++;
++        for (int i = n - news; i < n; i++) if (l[i].from != C.me && !(l[i].from >= 0 && l[i].from < SESSION_MAX && C.muted[l[i].from])) {
++            C.unread++;
++            if (g_chat_say) {                                     /* the Access mod: "Name says: words" */
++                char t[SESSION_CHAT_LEN + 64];
++                if (l[i].name[0]) snprintf(t, sizeof t, "%s says: %s", l[i].name, l[i].text); else snprintf(t, sizeof t, "%s", l[i].text);
++                g_chat_say(t, 0);
++            }
++        }
+         C.seen_seq = seq; C.dirty = 1;
+     }
+     if (!C.collapsed) C.unread = 0;
+@@ -203,6 +214,9 @@ void chat_frame(void) {
+             p = end ? end + 1 : NULL;
+         }
+     }
++    {   static char said[80];                                     /* the Access mod: the box's notes */
++        if (g_chat_say && C.note_frames > 0 && strcmp(said, C.note)) { snprintf(said, sizeof said, "%s", C.note); g_chat_say(C.note, 1); }
++        if (C.note_frames <= 0) said[0] = 0; }
+     if (C.note_frames > 0 && --C.note_frames == 0) C.dirty = 1;
+     if (C.collapsed && C.unread) { int p = (int)(SDL_GetTicks() / 120) % 16; if (p != C.pulse) { C.pulse = p; C.dirty = 1; } }
+     if (C.typing) { int p = (int)(SDL_GetTicks() / 500) & 1; if (p != C.pulse) { C.pulse = p; C.dirty = 1; } }   /* (the cursor) */
+diff --git a/runtime/chat.h b/runtime/chat.h
+--- a/runtime/chat.h
++++ b/runtime/chat.h
+@@ -17,3 +17,5 @@ void chat_type(int with_osk);              /* start typing (with_osk: the on-scr
+  * gets where it goes (x, y, w, h in window pixels; w 0: not shown). */
+ const uint8_t* chat_draw(int ww, int wh, int* rect);
+ void chat_layer_size(int* w, int* h);
++/* Spoken (the Access mod): new messages from the others, and the box's notes ("One message at a time...") */
++void chat_set_speech(void (*say)(const char* text, int interrupt));
 diff --git a/runtime/frontend_none.c b/runtime/frontend_none.c
 --- a/runtime/frontend_none.c
 +++ b/runtime/frontend_none.c
@@ -56,7 +132,7 @@ diff --git a/runtime/frontend_none.c b/runtime/frontend_none.c
  
  /* DQIX_NO3D: build 3D frames but do not draw them (measures what a GPU renderer leaves on the CPU). */
  static void null_vblank(void) {}
-@@ -35,6 +37,7 @@
+@@ -35,6 +37,7 @@ void frontend_init(int argc, char** argv) {
      const char* p = getenv("DQIX_WAV");
      if (p && (g_wav = fopen(p, "wb"))) { wav_header(g_wav, 0); atexit(wav_close); }
      if (getenv("DQIX_NO3D")) g_renderer3d = &g_null3d;
@@ -64,7 +140,7 @@ diff --git a/runtime/frontend_none.c b/runtime/frontend_none.c
      if (getenv("DQIX_EXPORT_MUSIC")) {                          /* tests: the songs as WAV files, then quit */
          extern int music_export(const char*, void (*)(int, int));
          int n = music_export(getenv("DQIX_EXPORT_MUSIC"), NULL);
-@@ -111,3 +114,39 @@
+@@ -111,3 +114,39 @@ void frontend_frame(void) {
  }
  
  void frontend_shutdown(void) { wav_close(); }
@@ -115,7 +191,7 @@ diff --git a/runtime/frontend_sdl.c b/runtime/frontend_sdl.c
  #include "menu.h"
  #include "version.h"
  #include "session.h"
-@@ -1153,6 +1154,7 @@
+@@ -1153,6 +1154,7 @@ static void second_window_fullscreen(void) {
  static void lobby_hook(void);
  static void idle_pump(void);
  static void handle_events(void);
@@ -123,16 +199,25 @@ diff --git a/runtime/frontend_sdl.c b/runtime/frontend_sdl.c
  static int g_cap_action;
  static int controls_ingame(void);
  static void capture_key(SDL_Scancode k, Uint16 mod);
-@@ -1172,6 +1174,8 @@
+@@ -1172,6 +1174,9 @@ void frontend_init(int argc, char** argv) {
          settings_load();
          if (!g_wireless.mac_set && !g_headless) { wireless_mac_new(); settings_save(); }
      }
 +    access_init();                                              /* the Access mod (access/dq9-access.lua), if it is here */
 +    if (g_access_on) { access_controls(); g_update_auto = 0; }   /* an update would rebuild the game without the Access mod */
++    if (g_access_on) { ingame_menu_set_speech(access_say); chat_set_speech(access_say); }   /* the in-game menu, its messages and the chat, read out */
      wireless_apply(1);                                          /* read by firmware_init */
      if (!g_headless) { music_set_volume(g_mus_vol); music_enable(g_mus_pack); }   /* music packs (music.c; off in replays and sessions) */
      if (!g_headless) { transmog_load("transmog.ini"); transmog_enable(g_transmog); }   /* transmog (transmog.c; off in replays and sessions) */
-@@ -2375,6 +2379,7 @@
+@@ -2317,6 +2322,7 @@ static void present_gl(void) {
+             (void)pw;
+         }
+     }
++    ingame_menu_speech_tick();                                    /* the Access mod: what the in-game menu shows, read out */
+     if (ingame_menu_is_open()) {                                  /* the in-game menu over the picture */
+         const uint8_t* m = ingame_menu_draw(w, h, 0);
+         if (m) gl_set_overlay(m, w, h);
+@@ -2375,6 +2381,7 @@ static void update_title(double fps);
  static void notice(const char* fmt, ...) {
      va_list ap; va_start(ap, fmt); vsnprintf(g_notice, sizeof g_notice, fmt, ap); va_end(ap);
      g_notice_until = SDL_GetPerformanceCounter() + g_perf_freq * 2;
@@ -140,7 +225,7 @@ diff --git a/runtime/frontend_sdl.c b/runtime/frontend_sdl.c
      if (g_win) update_title(g_last_fps);
  }
  static int g_lobby_dlg;                                         /* the lobby's in-game window is the one open (lobby_ingame) */
-@@ -2398,7 +2403,8 @@
+@@ -2398,7 +2405,8 @@ static void update_title(double fps) {
      else if (g_paused) snprintf(title, sizeof title, "Dragon Quest IX " DQIX_VERSION " - paused (P to continue)%s", ses);
      else snprintf(title, sizeof title, "Dragon Quest IX " DQIX_VERSION " - %s%s - %.1f fps%s%s%s", g_classic ? "Classic" : "Enhanced",
                    g_gl && g_opt.lcd ? " - DS Lite screen" : "", fps, g_fast ? " (fast)" : "", ses, research_on() ? " - Research mode" : "");
@@ -150,7 +235,7 @@ diff --git a/runtime/frontend_sdl.c b/runtime/frontend_sdl.c
      if (!g_headless && !getenv("DQIX_INPUT_FILE")) {               /* Discord (not in replays) */
          static int was = -1; if (was != g_discord) { was = g_discord; discord_enable(g_discord); }
          discord_activity(session_running() ? "Playing with friends" : "", "DQIX Enhanced " DQIX_VERSION);
-@@ -4663,3 +4669,105 @@
+@@ -4663,3 +4671,105 @@ void frontend_frame(void) {
  }
  
  void frontend_shutdown(void) {}
@@ -267,7 +352,7 @@ diff --git a/runtime/input.c b/runtime/input.c
  
  typedef struct { uint64_t frame; uint32_t keys; int touch; int tx, ty; uint32_t len; } Press;
  
-@@ -258,6 +259,11 @@
+@@ -258,6 +259,11 @@ void input_update(void) {
          since = g_walk_frames > 0 ? 0 : since + 1;
          g_gx_hide = since < 8 && !g_fe_touch ? (g_gx_hide | 1) : (g_gx_hide & ~1);
      }
@@ -290,7 +375,7 @@ diff --git a/runtime/io.c b/runtime/io.c
  #include "text_hd.h"
  /* DQIX_RAMDUMP=dir,frame,frame...: main RAM at those frames (debugging) */
  static void ram_dump_check(void) {
-@@ -187,6 +188,7 @@
+@@ -187,6 +188,7 @@ void time_advance_lines(uint32_t lines) {
          g_subline = 0;
          if (++g_vcount >= LINES_PER_FRAME) {
              g_vcount = 0; g_frame++; wfc_frame(); ram_dump_check();
@@ -298,6 +383,238 @@ diff --git a/runtime/io.c b/runtime/io.c
              if (g_frame_limit && g_frame >= g_frame_limit) rt_exit(0);
          }
          if (g_vcount < 192) gpu_render_line((int)g_vcount);
+diff --git a/runtime/menu_ingame.c b/runtime/menu_ingame.c
+--- a/runtime/menu_ingame.c
++++ b/runtime/menu_ingame.c
+@@ -49,11 +49,12 @@ static struct {
+ void ingame_menu_set_shells(const char* const* names, int n) { g_shells = names; g_nshells = n; }
+ void ingame_menu_set_values(int (*get)(int id, char* out, size_t n), void (*adjust)(int id, int dir)) { g_val_get = get; g_val_adj = adjust; }
+ static int pages_open(void);
++static unsigned g_dlg_gen, g_lst_gen, g_txt_gen;    /* a new message, list or typing (the Access mod reads it out) */
+ int ingame_menu_is_open(void) { return g_open || g_dlg.on || pages_open(); }
+ 
+ void ingame_dialog_begin(const char* title, const char* text, const char* const* buttons, int n, int def, int cancel, const char* check, int checked) {
+     memset(&g_dlg, 0, sizeof g_dlg);
+-    g_dlg.on = 1; g_dlg.result = -1;
++    g_dlg.on = 1; g_dlg.result = -1; g_dlg_gen++;
+     snprintf(g_dlg.title, sizeof g_dlg.title, "%s", title ? title : "");
+     snprintf(g_dlg.text, sizeof g_dlg.text, "%s", text ? text : "");
+     if (n > 8) n = 8;
+@@ -182,7 +183,7 @@ void ingame_list_begin(const char* title, const char* const* items, const char*
+         snprintf(g_lst.text[i], sizeof g_lst.text[i], "%s", items[i] ? items[i] : "");
+         snprintf(g_lst.right[i], sizeof g_lst.right[i], "%s", rights && rights[i] ? rights[i] : "");
+     }
+-    g_lst.on = 1; g_lst.n = n; g_lst.sel = sel >= 0 && sel < n ? sel : 0; g_lst.result = -2;
++    g_lst.on = 1; g_lst.n = n; g_lst.sel = sel >= 0 && sel < n ? sel : 0; g_lst.result = -2; g_lst_gen++;
+     snprintf(g_lst.title, sizeof g_lst.title, "%s", title ? title : "");
+     snprintf(g_lst.foot, sizeof g_lst.foot, "%s", foot ? foot : "A / Enter: choose     B / Esc: back");
+     g_dirty = 1;
+@@ -204,6 +205,7 @@ static struct {
+ } g_txt;
+ void ingame_text_begin(const char* title, const char* prompt, const char* initial, int max) {
+     memset(&g_txt, 0, sizeof g_txt);
++    g_txt_gen++;
+     g_txt.on = 1; g_txt.result = -2; g_txt.max = max > 0 && max < (int)sizeof g_txt.buf ? max : (int)sizeof g_txt.buf - 1;
+     snprintf(g_txt.title, sizeof g_txt.title, "%s", title ? title : "");
+     snprintf(g_txt.prompt, sizeof g_txt.prompt, "%s", prompt ? prompt : "");
+@@ -486,6 +488,186 @@ static int text_lines(int x, int y, int max_w, float px, uint32_t c, const char*
+     return h;
+ }
+ 
++/* ---------------------------------------------------------------- spoken (the Access mod) */
++static void (*g_say)(const char* text, int interrupt);
++void ingame_menu_set_speech(void (*say)(const char* text, int interrupt)) { g_say = say; }
++
++static void sp_add(char* out, size_t n, const char* sep, const char* s) {    /* out += sep + s (s empty: nothing) */
++    if (!s || !*s) return;
++    size_t l = strlen(out);
++    if (l && sep) { snprintf(out + l, n - l, "%s", sep); l = strlen(out); }
++    snprintf(out + l, n - l, "%s", s);
++}
++/* text as it is spoken: line breaks become pauses, and "..." at the end of a label goes */
++static void sp_clean(char* s) {
++    char* o = s;
++    for (char* p = s; *p; p++) {
++        if (*p == '\n' || *p == '\r' || *p == '\t') {
++            while (o > s && o[-1] == ' ') o--;
++            if (o > s && o[-1] != '.' && o[-1] != ':' && o[-1] != '!' && o[-1] != '?' && o[-1] != ',' && o[-1] != ' ') *o++ = '.';
++            if (o > s && o[-1] != ' ') *o++ = ' ';
++        } else *o++ = *p;
++    }
++    while (o > s && o[-1] == ' ') o--;
++    *o = 0;
++}
++static void sp_label(const char* in, char* out, size_t n) {
++    snprintf(out, n, "%s", in);
++    size_t l = strlen(out); while (l && (out[l - 1] == '.' || out[l - 1] == ' ')) out[--l] = 0;
++}
++/* the menu's chosen row: its words, a value, a tick, "submenu"; with_pos: "3 of 12" */
++static void sp_row(char* out, size_t n, int with_pos) {
++    out[0] = 0;
++    if (!g_nrows) { snprintf(out, n, "nothing here"); return; }
++    int sel = g_sel[g_depth];
++    const Row* r = &g_rows[sel];
++    char t[200]; sp_label(r->label, t, sizeof t); sp_add(out, n, NULL, t);
++    if (r->value && g_val_get) { char v[64] = ""; g_val_get(r->id, v, sizeof v); sp_add(out, n, ", ", v); }
++    if (r->kind == MK_ITEM && menu_is_checked(r->id)) sp_add(out, n, ", ", "ticked");
++    if (r->kind == MK_SUB) sp_add(out, n, ", ", "submenu");
++    if (with_pos) {
++        int pos = 0, tot = 0;
++        for (int i = 0; i < g_nrows; i++) if (selectable(&g_rows[i])) { tot++; if (i <= sel) pos++; }
++        char p[32]; snprintf(p, sizeof p, "%d of %d", pos, tot); sp_add(out, n, ", ", p);
++    }
++}
++static void sp_menu_title(char* out, size_t n) {
++    if (!g_depth) { snprintf(out, n, "Menu"); return; }
++    char t[160]; menu_plain_label(g_menu_items[g_path[g_depth - 1]].label, t, sizeof t); sp_label(t, out, n);
++}
++/* the message's chosen button or its check box */
++static void sp_dlg_focus(char* out, size_t n) {
++    out[0] = 0;
++    if (g_dlg.focus_check) { snprintf(out, n, "%s, check box, %s", g_dlg.check, g_dlg.checked ? "ticked" : "not ticked"); return; }
++    char t[64]; sp_label(g_dlg.btn[g_dlg.sel], t, sizeof t);
++    if (g_dlg.n > 1) snprintf(out, n, "%s, button, %d of %d", t, g_dlg.sel + 1, g_dlg.n);
++    else snprintf(out, n, "%s, button", t);
++}
++static void sp_lst_row(char* out, size_t n, int with_pos) {
++    out[0] = 0;
++    if (!g_lst.n) { snprintf(out, n, "nothing here"); return; }
++    sp_add(out, n, NULL, g_lst.text[g_lst.sel]);
++    sp_add(out, n, ", ", g_lst.right[g_lst.sel]);
++    if (with_pos) { char p[32]; snprintf(p, sizeof p, "%d of %d", g_lst.sel + 1, g_lst.n); sp_add(out, n, ", ", p); }
++}
++static void sp_key(char* out, size_t n) {                  /* the chosen key of the screen's keyboard */
++    if (g_txt.ky < 4) {
++        char c = OSK[g_txt.shift][g_txt.ky][g_txt.kx];
++        const char* name = c == '.' ? "full stop" : c == ',' ? "comma" : c == '\'' ? "apostrophe" : c == '-' ? "dash" : c == '_' ? "underscore" :
++                           c == ':' ? "colon" : c == ';' ? "semicolon" : c == '/' ? "slash" : c == '!' ? "exclamation mark" : c == '?' ? "question mark" :
++                           c == '@' ? "at" : c == '#' ? "hash" : c == '$' ? "dollar" : c == '%' ? "percent" : c == '&' ? "and" : c == '*' ? "star" :
++                           c == '(' ? "open bracket" : c == ')' ? "close bracket" : NULL;
++        if (name) snprintf(out, n, "%s", name);
++        else if (c >= 'A' && c <= 'Z') snprintf(out, n, "capital %c", c);
++        else snprintf(out, n, "%c", c);
++    } else snprintf(out, n, "%s", g_txt.kx == 0 ? (g_txt.shift ? "small letters" : "capitals") : g_txt.kx == 1 ? "space" : g_txt.kx == 2 ? "delete" : g_txt.kx == 3 ? "paste" : "done");
++}
++static void sp_typed(char* out, size_t n, const char* t) {   /* a letter typed, as it is spoken */
++    if (!strcmp(t, " ")) { snprintf(out, n, "space"); return; }
++    if (strlen(t) == 1 && t[0] >= 'A' && t[0] <= 'Z') { snprintf(out, n, "capital %s", t); return; }
++    snprintf(out, n, "%s", t);
++}
++
++/* every frame: what is on the screen now, compared with the last frame; what changed is said */
++void ingame_menu_speech_tick(void) {
++    static int was;                                   /* 0 nothing, 'M' the menu, 'D' a message, 'L' a list, 'T' typing */
++    static unsigned gen; static int depth, sel, sub, key, shift;
++    static char row[600], dtext[4200], dtitle[160], buf[1200];
++    static uint32_t text_said; static int text_wait;
++    if (!g_say) return;
++    char s[6000] = "", t[1200];
++    int now = g_dlg.on ? 'D' : g_txt.on ? 'T' : g_lst.on ? 'L' : g_open ? 'M' : 0;
++    if (now != was) {
++        if (now == 'D') {                              /* a message: its title, words and the chosen button */
++            sp_add(s, sizeof s, NULL, g_dlg.title);
++            char body[4200]; snprintf(body, sizeof body, "%s", g_dlg.text); sp_clean(body);
++            sp_add(s, sizeof s, ". ", body);
++            if (g_dlg.has_check) { char c[300]; snprintf(c, sizeof c, "%s, check box, %s", g_dlg.check, g_dlg.checked ? "ticked" : "not ticked"); sp_add(s, sizeof s, ". ", c); }
++            sp_dlg_focus(t, sizeof t); sp_add(s, sizeof s, ". ", t);
++            gen = g_dlg_gen; snprintf(dtitle, sizeof dtitle, "%s", g_dlg.title); snprintf(dtext, sizeof dtext, "%s", g_dlg.text);
++            sel = g_dlg.sel; sub = g_dlg.focus_check; key = g_dlg.checked; text_wait = 0;
++        } else if (now == 'T') {                       /* typing: what for, what is there already */
++            sp_add(s, sizeof s, NULL, g_txt.title);
++            char pr[600]; snprintf(pr, sizeof pr, "%s", g_txt.prompt); sp_clean(pr); sp_add(s, sizeof s, ". ", pr);
++            snprintf(t, sizeof t, "Edit: %s", g_txt.buf[0] ? g_txt.buf : "empty"); sp_add(s, sizeof s, ". ", t);
++            sp_add(s, sizeof s, ". ", "Type on the keyboard and press Enter, or choose letters with the D-pad and A; B deletes, X is space, Start is done");
++            gen = g_txt_gen; snprintf(buf, sizeof buf, "%s", g_txt.buf); key = g_txt.ky * 16 + g_txt.kx; shift = g_txt.shift;
++        } else if (now == 'L') {                       /* a list: its title and the chosen row */
++            sp_add(s, sizeof s, NULL, g_lst.title);
++            sp_lst_row(t, sizeof t, 1); sp_add(s, sizeof s, ". ", t);
++            gen = g_lst_gen; sel = g_lst.sel;
++        } else if (now == 'M') {                       /* the menu (again, after a message from it: only the row) */
++            if (!was) { sp_menu_title(s, sizeof s); }
++            sp_row(t, sizeof t, 1); sp_add(s, sizeof s, ". ", t);
++            depth = g_depth; sel = g_sel[g_depth]; sp_row(row, sizeof row, 0);
++        } else snprintf(s, sizeof s, "Back to the game.");
++        was = now;
++        if (s[0]) g_say(s, 1);
++        return;
++    }
++    if (now == 'D') {
++        if (gen != g_dlg_gen) { was = 0; ingame_menu_speech_tick(); return; }      /* another message straight after: said whole */
++        if (g_dlg.sel != sel || g_dlg.focus_check != sub || g_dlg.checked != key) {
++            if (g_dlg.focus_check && sub && g_dlg.checked != key) snprintf(s, sizeof s, "%s", g_dlg.checked ? "ticked" : "not ticked");
++            else sp_dlg_focus(s, sizeof s);
++            sel = g_dlg.sel; sub = g_dlg.focus_check; key = g_dlg.checked;
++            g_say(s, 1);
++        }
++        /* a live message (downloading, waiting for friends): new words, said at most every 3 seconds */
++        if (strcmp(dtitle, g_dlg.title) || strcmp(dtext, g_dlg.text)) text_wait = 1;
++        if (text_wait && SDL_GetTicks() - text_said >= 3000) {
++            if (strcmp(dtitle, g_dlg.title)) sp_add(s, sizeof s, NULL, g_dlg.title);
++            if (strcmp(dtext, g_dlg.text)) { char body[4200]; snprintf(body, sizeof body, "%s", g_dlg.text); sp_clean(body); sp_add(s, sizeof s, ". ", body); }
++            snprintf(dtitle, sizeof dtitle, "%s", g_dlg.title); snprintf(dtext, sizeof dtext, "%s", g_dlg.text);
++            text_wait = 0; text_said = SDL_GetTicks();
++            if (s[0]) g_say(s, 0);
++        }
++        return;
++    }
++    if (now == 'T') {
++        if (gen != g_txt_gen) { was = 0; ingame_menu_speech_tick(); return; }
++        if (strcmp(buf, g_txt.buf)) {                  /* typed (or deleted, or pasted) */
++            size_t a = strlen(buf), b = strlen(g_txt.buf);
++            if (b > a && !strncmp(buf, g_txt.buf, a)) sp_typed(s, sizeof s, g_txt.buf + a);
++            else if (b < a && !strncmp(buf, g_txt.buf, b)) { char d[64]; snprintf(d, sizeof d, "%s", buf + b); sp_typed(t, sizeof t, d); snprintf(s, sizeof s, "%s deleted", t); }
++            else snprintf(s, sizeof s, "%s", g_txt.buf[0] ? g_txt.buf : "empty");
++            snprintf(buf, sizeof buf, "%s", g_txt.buf);
++            g_say(s, 1);
++        }
++        if (g_txt.ky * 16 + g_txt.kx != key || g_txt.shift != shift) {
++            if (g_txt.shift != shift && g_txt.ky * 16 + g_txt.kx == key) snprintf(s, sizeof s, "%s", g_txt.shift ? "capitals on" : "capitals off");
++            else sp_key(s, sizeof s);
++            key = g_txt.ky * 16 + g_txt.kx; shift = g_txt.shift;
++            g_say(s, 1);
++        }
++        return;
++    }
++    if (now == 'L') {
++        if (gen != g_lst_gen) { was = 0; ingame_menu_speech_tick(); return; }
++        if (g_lst.sel != sel) { sel = g_lst.sel; sp_lst_row(s, sizeof s, 1); g_say(s, 1); }
++        return;
++    }
++    if (now == 'M') {
++        char r[600]; sp_row(r, sizeof r, 0);
++        if (g_depth != depth) {                        /* into a submenu, or back out of one */
++            sp_menu_title(s, sizeof s); sp_row(t, sizeof t, 1); sp_add(s, sizeof s, ". ", t);
++            depth = g_depth; sel = g_sel[g_depth]; snprintf(row, sizeof row, "%s", r);
++            g_say(s, 1);
++        } else if (g_sel[g_depth] != sel) {
++            sp_row(s, sizeof s, 1);
++            sel = g_sel[g_depth]; snprintf(row, sizeof row, "%s", r);
++            g_say(s, 1);
++        } else if (strcmp(row, r)) {                   /* the same row, changed: a value, a tick */
++            const Row* w = &g_rows[sel];
++            if (w->value && g_val_get) { char v[64] = ""; g_val_get(w->id, v, sizeof v); snprintf(s, sizeof s, "%s", v); }
++            else if (w->kind == MK_ITEM) snprintf(s, sizeof s, "%s", menu_is_checked(w->id) ? "ticked" : "not ticked");
++            else snprintf(s, sizeof s, "%s", r);
++            snprintf(row, sizeof row, "%s", r);
++            g_say(s, 1);
++        }
++    }
++}
++
+ /* The menu's layer for a window of w x h pixels: RGBA, rows top-down; NULL
+  * when nothing changed since the last call (*w and *h stay as given). */
+ const uint8_t* ingame_menu_draw(int w, int h, int force) {
+diff --git a/runtime/menu_ingame.h b/runtime/menu_ingame.h
+--- a/runtime/menu_ingame.h
++++ b/runtime/menu_ingame.h
+@@ -37,3 +37,7 @@ int ingame_list_result(void);
+ void ingame_text_begin(const char* title, const char* prompt, const char* initial, int max);
+ void ingame_text_input(const char* utf8);
+ int ingame_text_result(char* out, size_t n);
++/* Spoken (the Access mod): say(text, interrupt) reads out what the menu, a message, a list or the
++ * typing shows, and what changes in them; ingame_menu_speech_tick() every frame of the window. */
++void ingame_menu_set_speech(void (*say)(const char* text, int interrupt));
++void ingame_menu_speech_tick(void);
 diff --git a/runtime/menu_win32.c b/runtime/menu_win32.c
 --- a/runtime/menu_win32.c
 +++ b/runtime/menu_win32.c
@@ -313,7 +630,7 @@ diff --git a/runtime/menu_win32.c b/runtime/menu_win32.c
 diff --git a/tools/build-game.sh b/tools/build-game.sh
 --- a/tools/build-game.sh
 +++ b/tools/build-game.sh
-@@ -192,6 +192,7 @@
+@@ -192,6 +192,7 @@ if ! cmp -s "$ROM" game/data/dqix.nds; then cp "$ROM" game/data/dqix.nds; fi
  cp skins/*.png skins/*.txt game/skins/ 2>/dev/null || true
  mkdir -p game/backdrops && cp backdrops/*.png game/backdrops/ 2>/dev/null || true   # the main menu's art (Dynamic Widescreen)
  mkdir -p game/fonts && cp fonts/* game/fonts/              # HD text (fonts/README.txt)
