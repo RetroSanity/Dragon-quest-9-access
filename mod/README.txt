@@ -1542,5 +1542,9 @@ The PC version's own menu and boxes
   only guesses when there is a delay; if the game ends up somewhere else, that is read instead.
 - Visiting a friend's world (playing together, as their guest): the mod followed their hero, not
   yours, so everything was "a long way off" and auto walk did not move you. It now follows yours.
+- Playing together: a new list, Players, first among the lists, with the others playing with you
+  (their heroes, by name): where they are when they are here, and which place they are in when
+  they are not. Auto walk goes to them and follows them as they move. It is only there when
+  someone is playing with you; their companions stay in People.
 - This needs the PC version's v36.5 (the newest). The mod tells you to run Install DQ9 Access
   once after it updates, as it changes the game's part of the mod.

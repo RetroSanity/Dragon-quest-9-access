@@ -5782,10 +5782,46 @@ function rename_doors(ds)
 		end
 	end
 end
+-- Playing together: the other players' heroes in the party (the party's people with a player's
+-- marker at +0x37c; the companions have none). Here: where they are; on another map: which.
+function other_players()
+	local out, mine = {}, hero_obj()
+	for k = 0, 3 do
+		local p = u32(PLAYER_PTR + 4 * k)
+		if inram(p, 0x380) and p ~= mine and u32(p + 0x37c) ~= 0 then
+			local rec = u32(p + 0x130)
+			local name = inram(rec, 0x40) and cstring(rec + 0x24, 12) or ""
+			if not printable(name) or name == "" then name = "player " .. (k + 1) end
+			local x, z = s32(p + 0x44) / 4096, s32(p + 0x4C) / 4096
+			local map = u16(p + 6)
+			if map == u16(MAPID) then
+				out[#out + 1] = { label = name, x = x, z = z, obj = p, posoff = 0x44, player = true }
+			else
+				local m = MAPIDS[map]
+				local where = m and m[2] or "another place"
+				local px, _, pz = player_pos()
+				out[#out + 1] = { label = name .. ", not here: in " .. where, x = px or 0, z = pz or 0, player = true, elsewhere = true }
+			end
+			PLAYER_OBJS = PLAYER_OBJS or {}
+			PLAYER_OBJS[p] = frame
+		end
+	end
+	return out
+end
+
 local function build_nearby()
 	local px, _, pz = player_pos()
 	if not px then return {} end
 	local list = characters()
+	do   -- (the other players: in their own list, not among the people)
+		local pl = other_players()
+		if #pl > 0 then
+			local keep = {}
+			for _, it in ipairs(list) do if not (it.obj and PLAYER_OBJS and PLAYER_OBJS[it.obj] == frame) then keep[#keep + 1] = it end end
+			list = keep
+			for _, it in ipairs(pl) do list[#list + 1] = it end
+		end
+	end
 	for _, m in ipairs(monsters()) do list[#list + 1] = m end
 	for _, m in ipairs(map_items()) do list[#list + 1] = m end
 	for _, m in ipairs(sparkles()) do list[#list + 1] = m end
@@ -5944,10 +5980,10 @@ local function announce_selected()
 end
 
 -- Categories for the nearby list: N and B (or the controller) only go through the chosen one.
-CATEGORIES = { "People", "Monsters", "Items", "Sparkly spots", "Doors", "Exits", "Vehicles", "Objects", "Marks" }   -- (Events taken out: not useful)
+CATEGORIES = { "Players", "People", "Monsters", "Items", "Sparkly spots", "Doors", "Exits", "Vehicles", "Objects", "Marks" }   -- (Events taken out: not useful)
 -- these are always offered, even when there are none here, so you know they exist
 ALWAYS_SHOWN = { ["Monsters"] = true, ["Sparkly spots"] = true }
-local category = 1
+local category = 2      -- (People; Players, the first, is there only when playing together)
 -- what is on the far side of a door you have just gone through, in the same map (the Quarantomb's
 -- gate: "Through door. In here: jar, stairs to basement.")
 function through_summary(door, px, pz, sx, sz)
@@ -6255,6 +6291,7 @@ function vehicles()
 	return out
 end
 local function category_of(it)
+	if it.player then return "Players" end
 	if it.vehicle then return "Vehicles" end
 	if it.sea then return "Exits" end
 	if it.monster then return "Monsters" end
@@ -8396,6 +8433,7 @@ end
 local function start_walk()
 	local it = sel_item
 	if not it then say("Pick something on the list first.") return end
+	if it.player and it.elsewhere then say(it.label .. ". Go there first; then they are in this list to walk to.", true) return end
 	if it.vehicle and it.elsewhere then
 		if SHIP and SHIP.zoomed then
 			say("The ship is not on this map. When you use Zoom or a chimaera wing it follows you, to the dock nearest where you arrive: go out into the fields by the town you came to, and it is in this list.", true)
