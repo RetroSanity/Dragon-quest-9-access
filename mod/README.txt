@@ -1532,5 +1532,9 @@ The PC version's own menu and boxes
   letter as you type or delete it, and the keys of the on-screen keyboard as you move over them.
 - Playing together: new chat messages from your friends are read ("Name says: ..."), and so are
   the chat box's notes.
+- Auto walk when playing together: every press reaches the game late then (up to a third of a
+  second, more the further apart you are), so auto walk turned and stopped late, overshot, and
+  missed doors. It now measures the wait on its first steps, steers by where you will be when
+  its presses arrive, and waits that much longer at doors. Playing on your own is as before.
 - This needs the PC version's v36.5 (the newest). The mod tells you to run Install DQ9 Access
   once after it updates, as it changes the game's part of the mod.

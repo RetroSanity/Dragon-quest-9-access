@@ -2684,10 +2684,21 @@ local function map_name()
 	return nil
 end
 
-local function player_pos()
+-- Playing together (the PC version's sessions), every press reaches the game a few frames late
+-- (up to a third of a second) on every PC. WALK_LAG is that wait, in frames, as auto walk measures
+-- it (from its first press to the hero starting to move); while auto walk steers, the hero's
+-- place is where he will be by the time its presses arrive (WALK_PRED), so it turns and stops in
+-- time instead of overshooting, and its waits wait that much longer.
+WALK_LAG = WALK_LAG or 0
+WALK_PRED = nil
+function player_pos_real()
 	local p = u32(PLAYER_PTR)
 	if not inram(p, 0x60) then return nil end
 	return s32(p + 0x44) / 4096, s32(p + 0x48) / 4096, s32(p + 0x4C) / 4096
+end
+local function player_pos()
+	if WALK_PRED then return WALK_PRED[1], WALK_PRED[2], WALK_PRED[3] end
+	return player_pos_real()
 end
 
 -- Unit vectors for "up" and "right" on screen, in world x/z.
@@ -8927,7 +8938,7 @@ function ladder_step(px, py, pz)
 	local onit = py > L.bot + 0.25 and py < L.top - 0.25 and d < 1.3
 	-- (at the other end's height: keep pressing a moment so you step off the ladder)
 	if lw.since and math.abs(py - goal) < 0.3 then lw.at_goal = lw.at_goal or frame else lw.at_goal = nil end
-	if lw.at_goal and (d > 0.6 or frame - lw.at_goal > 20) then
+	if lw.at_goal and (d > 0.6 or frame - lw.at_goal > 20 + WALK_LAG) then
 		-- at the other end
 		local after = lw.after
 		stop_walk()
@@ -9005,7 +9016,7 @@ function ladder_step(px, py, pz)
 	if d < 1.6 then
 		lw.near = lw.near or frame
 		-- (right at its end, or still not on after a second: into the wall it hangs on)
-		if d < 0.6 or frame - lw.near > 60 then
+		if d < 0.6 or frame - lw.near > 60 + WALK_LAG then
 			if lw.face == nil then
 				local ex, ez = L.x, L.z
 				if lw.up and L.bx then ex, ez = L.bx, L.bz elseif not lw.up and L.tx then ex, ez = L.tx, L.tz end
@@ -9138,7 +9149,7 @@ function exit_push(w, px, pz, dx, dz, d)
 	local moved = math.abs(px - p.bx) + math.abs(pz - p.bz)
 	if moved > 0.15 then p.bx, p.bz, p.prog = px, pz, frame end
 	-- stuck against something for a moment, or walking away from it: try the next way
-	if frame - p.prog > 20 or (frame - p.since > 30 and d > p.best + 1.0) then
+	if frame - p.prog > 20 + WALK_LAG or (frame - p.since > 30 + WALK_LAG and d > p.best + 1.0) then
 		p.i, p.since, p.best, p.prog = p.i + 1, frame, 1e9, frame
 		if not p.tries[p.i] then
 			local label, tx, tz = w.label, w.x, w.z
@@ -9223,7 +9234,7 @@ function through_step()
 		THROUGH_LEG = nil
 	end
 end
-local function walk_step(host_pressed)
+function walk_step_inner(host_pressed)
 	if not walk then return end
 	-- (not after walking into a monster: that battle was the point)
 	local function keep_resume() if walk and walk.item and not walk.monster and (frame - walk.start) > 60 then walk_resume = { it = walk.item, code = walk.code, frame = frame } end end
@@ -9270,7 +9281,7 @@ local function walk_step(host_pressed)
 					local t = frame - sp.t
 					if t < 12 then pcall(function() joypad.set(DIRS[dir_toward(sx, sz) + 1]) end) return end
 					if t < 18 then pcall(function() joypad.set({ A = true }) end) return end
-					if t < 24 then return end
+					if t < 24 + WALK_LAG then return end
 					sp.done = true
 					SMASHED[smashed_key(sp.x, sp.z)] = true
 					local it, code = walk.item, walk.code
@@ -9378,7 +9389,7 @@ local function walk_step(host_pressed)
 	end
 	if walk.stage == "in" then
 		if d < 0.3 then walk.push = walk.push + 1 end
-		if walk.push > 40 or (frame - walk.progress > 40) then
+		if walk.push > 40 + WALK_LAG or (frame - walk.progress > 40 + WALK_LAG) then
 			-- (first, square on: straight up, down, left or right on the screen at it, the way you
 			-- walk into a door yourself - Stornway's Quester's Rest door did not open to auto walk's
 			-- slanting push, and opened at once walking up into it; then the other side)
@@ -9408,7 +9419,7 @@ local function walk_step(host_pressed)
 				say(label:gsub("^%l", string.upper) .. " is locked.", true)
 				return
 			end
-			if frame - walk.giveup < 40 then return end
+			if frame - walk.giveup < 40 + WALK_LAG then return end
 			stop_walk("At " .. walk.label .. ", but it did not open. Try walking into it yourself.") return
 		end
 	elseif walk.exit and not walk.door and d < 0.7 then
@@ -9441,11 +9452,11 @@ local function walk_step(host_pressed)
 	elseif not walk.door and not (walk.item and walk.item.fy and walk.gy and py_l and math.abs(py_l - walk.gy) > 1.5)
 		and (d < (walk.obj and (walk.boss and 3.5 or 1.4) or (walk.face and 0.35 or 0.7))
 		-- (a boss is big: Lleviathan is talked to from a few steps away)
-		or (walk.boss and walk.obj and d < 5 and walk.fbest and frame - walk.fprog > 45)
+		or (walk.boss and walk.obj and d < 5 and walk.fbest and frame - walk.fprog > 45 + WALK_LAG)
 		-- (nearly at the spot in front of someone and no closer for a second: a follower or a
 		-- bit of furniture is in the way, and A reaches from here)
 		-- (but a sign only reads from its front: not stuck against its back)
-		or (walk.face and d < 1.1 and walk.fbest and frame - walk.fprog > 60
+		or (walk.face and d < 1.1 and walk.fbest and frame - walk.fprog > 60 + WALK_LAG
 			and (not walk.front_side or (px - walk.front_side[1]) * walk.front_side[3] + (pz - walk.front_side[2]) * walk.front_side[4] > 0.2)
 			and (not walk.sign_box or in_sign_box({ walk.sign_box }, px, pz, -0.05)))) then
 		-- (across a counter, the talk only reaches straight across: get right in front of them)
@@ -9457,7 +9468,7 @@ local function walk_step(host_pressed)
 			walk.settle = walk.settle or { at = frame, x = px, z = pz, still = frame }
 			local st = walk.settle
 			if math.abs(px - st.x) + math.abs(pz - st.z) > 0.02 then st.x, st.z, st.still = px, pz, frame end
-			if frame - st.still < 12 and frame - st.at < 75 then return end
+			if frame - st.still < 12 + WALK_LAG and frame - st.at < 75 + WALK_LAG then return end
 			walk.settle = nil
 			if (d > 0.45 or (walk.sign_box and not in_sign_box({ walk.sign_box }, px, pz, -0.05))) and (walk.resettle or 0) < 3 then
 				walk.resettle = (walk.resettle or 0) + 1
@@ -9543,7 +9554,7 @@ local function walk_step(host_pressed)
 				if not walk.direct then walk.direct, walk.dbest, walk.dprog = true, d, frame end
 				if d < walk.dbest - 0.2 then walk.dbest, walk.dprog = d, frame end
 				-- (a monster running away: keep after it straight, it is no nearer for a while)
-				if frame - walk.dprog < 45 or walk.monster then
+				if frame - walk.dprog < 45 + WALK_LAG or walk.monster then
 					if walk.obj then walk.co, walk.path = nil, nil end
 					pcall(function() joypad.set(DIRS[dir_toward(dx, dz) + 1]) end)
 					return
@@ -9820,7 +9831,7 @@ local function walk_step(host_pressed)
 				aimx, aimz = s0[1] + ax / L * ahead - px, s0[2] + az / L * ahead - pz
 			end
 			if wd < walk.wbest - 0.2 then walk.wbest, walk.wprog, walk.wpx, walk.wpz = wd, frame, px, pz end
-			if frame - walk.wprog > 30 then
+			if frame - walk.wprog > 30 + WALK_LAG then
 				-- something the walls do not show is in the way: remember it and plan around it
 				-- (only when you have stood still against it: sliding along a slanted wall, or round
 				-- a bend, gets no nearer for a moment without anything being there)
@@ -9976,6 +9987,45 @@ local function walk_step(host_pressed)
 	end
 	local b = {}
 	for k, v in pairs(DIRS[walk.dir + 1]) do b[k] = v end	pcall(function() joypad.set(b) end)
+end
+
+-- auto walk, a frame: measures WALK_LAG on the walk's first steps, and steers by WALK_PRED
+local function walk_step(host_pressed)
+	if not walk then return end
+	local px, py, pz = player_pos_real()
+	if px then
+		local h = walk.lag_hist or {}
+		walk.lag_hist = h
+		h[#h + 1] = { frame, px, py, pz }
+		while #h > 6 do table.remove(h, 1) end
+		if not walk.lag_done and walk.lag_p0 then                         -- (the first press, till the hero moves)
+			local mx, mz = px - walk.lag_p0[2], pz - walk.lag_p0[3]
+			local t = frame - walk.lag_p0[1]
+			if mx * mx + mz * mz > 0.0004 then
+				walk.lag_done = true
+				-- (a few frames is the game's own way; already walking when auto walk began: no measure)
+				local lag = t - 3
+				if t >= 4 then WALK_LAG = lag >= 8 and math.min(30, lag) or 0 end
+				if WALK_LAG > 0 then log_line("walk lag " .. WALK_LAG .. " frames") end
+			elseif t > 60 then walk.lag_done = true end
+		end
+		if WALK_LAG > 0 and #h >= 3 then
+			local a, b = h[1], h[#h]
+			local dt = b[1] - a[1]
+			if dt > 0 then
+				local vx, vz = (b[2] - a[2]) / dt, (b[4] - a[4]) / dt
+				WALK_PRED = { px + vx * WALK_LAG, py, pz + vz * WALK_LAG }
+			end
+		end
+	end
+	local pad0 = LAST_PAD
+	local ok, err = pcall(walk_step_inner, host_pressed)
+	WALK_PRED = nil
+	local pd = LAST_PAD
+	if walk and not walk.lag_p0 and px and pd ~= pad0 and type(pd) == "table" and (pd.Up or pd.Down or pd.Left or pd.Right) then
+		walk.lag_p0 = { frame, px, pz }                                    -- (its first press)
+	end
+	if not ok then error(err, 0) end
 end
 
 ------------------------------------------------------------------------------ alerts --------
