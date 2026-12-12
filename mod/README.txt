@@ -1540,5 +1540,7 @@ The PC version's own menu and boxes
   is going as you press up, down, left or right, instead of waiting for the game. It learns
   each menu's moves from your first press in it (that one is read when the game catches up), and
   only guesses when there is a delay; if the game ends up somewhere else, that is read instead.
+- Visiting a friend's world (playing together, as their guest): the mod followed their hero, not
+  yours, so everything was "a long way off" and auto walk did not move you. It now follows yours.
 - This needs the PC version's v36.5 (the newest). The mod tells you to run Install DQ9 Access
   once after it updates, as it changes the game's part of the mod.

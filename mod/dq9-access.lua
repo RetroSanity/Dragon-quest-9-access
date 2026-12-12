@@ -1417,6 +1417,19 @@ YESNO_VTABLE = 0x0214E628
 local yesno_obj = 0x0239CA5C
 local yesno_visible, yesno_choice, yesno_search_frame = false, -1, -1000
 PLAYER_PTR = 0x020F33E0
+-- Your hero: the party's first, unless you are a guest in a friend's world (multiplayer), where
+-- the first is the host's hero and yours is further down the party. Yours is the one tied to the
+-- hero's record in your own save (+0x130 points there, at 0x020F5490).
+HERO_RECORD = 0x020F5490
+function hero_obj()
+	local p0 = u32(PLAYER_PTR)
+	if not inram(p0, 0x140) or u32(p0 + 0x130) == HERO_RECORD then return p0 end
+	for k = 1, 3 do
+		local p = u32(PLAYER_PTR + 4 * k)
+		if inram(p, 0x140) and u32(p + 0x130) == HERO_RECORD then return p end
+	end
+	return p0
+end
 
 function set_yesno_obj_g(a) yesno_obj = a end
 local function find_yesno(force)
@@ -1471,7 +1484,7 @@ local function read_yesno()
 			yesno_question = dlg_last_raw
 		end
 	end
-	local player = u32(PLAYER_PTR)
+	local player = hero_obj()
 	local choice = inram(player, 0x260) and u8(player + 0x250) or 0
 	-- (the event's two choices stay counted after the question is gone: a message without a
 	-- question in it, such as Heal All's "Retro casts Heal.", is not asking yes or no)
@@ -2697,7 +2710,7 @@ end
 WALK_LAG = WALK_LAG or 0
 WALK_PRED = nil
 function player_pos_real()
-	local p = u32(PLAYER_PTR)
+	local p = hero_obj()
 	if not inram(p, 0x60) then return nil end
 	return s32(p + 0x44) / 4096, s32(p + 0x48) / 4096, s32(p + 0x4C) / 4096
 end
@@ -9494,7 +9507,7 @@ function walk_step_inner(host_pressed)
 			-- last step's direction could leave you with your back to a sign), up to a second
 			local facing = true
 			do
-				local pp = u32(PLAYER_PTR)
+				local pp = hero_obj()
 				if inram(pp, 0x60) then
 					local r = u16(pp + 0x54) / 4096
 					local wx, wz = fx, fz
@@ -11917,7 +11930,7 @@ function read_choice()
 		local pages, rows, page = u32(choice.ctl + 8), u32(choice.ctl + 0x10), u32(choice.ctl + 0x18)
 		if pages > 1 and pages <= 20 and rows >= 1 and rows <= 20 and page < pages and cur < rows then cur = page * rows + cur end
 	else
-		local player = u32(PLAYER_PTR)
+		local player = hero_obj()
 		cur = inram(player, 0x260) and u8(player + 0x250) or 0
 	end
 	local n = #choice.items
@@ -12376,7 +12389,7 @@ local function capture(quiet)
 		end
 	end
 	f:write("menu " .. hexdump(cstring(MENU, 2400)) .. "\n")
-	f:write(string.format("yesno %08X %d choice %d event %d %d\n", u32(yesno_obj), u8(yesno_obj + 0x28), u8(u32(PLAYER_PTR) + 0x250), u32(EVENT_CHOICE_COUNT), u32(EVENT_CHOICE_CURSOR)))
+	f:write(string.format("yesno %08X %d choice %d event %d %d\n", u32(yesno_obj), u8(yesno_obj + 0x28), u8(hero_obj() + 0x250), u32(EVENT_CHOICE_COUNT), u32(EVENT_CHOICE_CURSOR)))
 	for _, c in ipairs(characters()) do f:write(string.format("obj %08X %.2f %.2f\n", c.obj, c.x, c.z)) end
 	-- the screen's boxes of words and numbers, when the screen is built from them
 	pcall(function()
