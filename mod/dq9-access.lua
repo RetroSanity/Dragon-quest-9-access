@@ -835,6 +835,7 @@ local function describe_item(it, cursor, count, items)
 	return s
 end
 
+describe_item_g = describe_item
 local menu_head = nil
 menu_hist, menu_hist_n, menu_cursor_frame = {}, 0, -1000
 
@@ -1245,8 +1246,10 @@ local function read_menu()
 	if not same_menu then
 		transfer_mode = title == "To who?" and (last_menu_item == "Transfer" or (transfer_mode and menu_title == "To who?")) or nil
 	end
+	local moved_from = same_menu and menu_cursor or nil
 	menu_sig, menu_cursor, menu_items, menu_title = sig, cursor, items, title
 	local text = describe_item(it, cursor, count, items)
+	local predicted = moved_from and pcall(menu_pred_arrived, sig, moved_from, cursor, text) and MENU_PRED_HIT
 	-- a spell out in the world: what it costs, from the game's "MP Required" window
 	if MP_REQ and frame - MP_REQ.frame <= 12 and not in_battle() and not title then
 		local c, h = MP_REQ.cost, MP_REQ.have
@@ -1322,7 +1325,9 @@ local function read_menu()
 		SPELL_DESC_SAY = nil
 	end
 	if same_menu then
-		say(text, true)
+		if predicted == true then                                        -- (said already, as the button went down)
+		elseif predicted then queue(predicted)                           -- (said, all but this)
+		else say(text, true) end
 		if dsc then queue(dsc) end
 	else
 		-- (the title, unless it is the item just picked, or was said a moment ago: "Spells &
@@ -13684,12 +13689,65 @@ function scene_step()
 	if #said > 0 and #said <= 4 then queue(table.concat(said, ". ") .. ".") end
 end
 
+-- Playing together, the game's menus move a third of a second after the button (every press
+-- reaches the game late, on every PC). So the mod says where the cursor is going as the button
+-- goes down: once it has seen how far that button moves the cursor in this menu (one down, two
+-- down in a grid...), and only if that delay is there (MENU_LAG, from the last moves). When the
+-- game catches up it says nothing more, or puts right a wrong guess.
+MENU_LAG, MENU_STEP, MENU_PRESSQ, MENU_PRED = 0, {}, {}, nil
+function menu_pred_arrived(sig, from, to, text)
+	MENU_PRED_HIT = nil
+	while #MENU_PRESSQ > 0 and frame - MENU_PRESSQ[1].frame > 90 do table.remove(MENU_PRESSQ, 1) end
+	local p = table.remove(MENU_PRESSQ, 1)
+	if p then
+		MENU_STEP[sig] = MENU_STEP[sig] or {}
+		local was = MENU_STEP[sig][p.dir]
+		if not p.chained then MENU_LAG = frame - p.frame end
+		if p.from == from then
+			MENU_STEP[sig][p.dir] = to - from
+			if was and was ~= to - from then MENU_STEP[sig][p.dir] = nil end   -- (wraps, or not a plain list: no guessing)
+		end
+		local pr = p.pred                                                 -- (what was said for this press)
+		if pr and pr.sig == sig and pr.cursor == to then
+			if text == pr.text then MENU_PRED_HIT = true
+			elseif text:sub(1, #pr.text) == pr.text then
+				MENU_PRED_HIT = text:sub(#pr.text + 1):gsub("^,%s*", "")
+				if MENU_PRED_HIT == "" then MENU_PRED_HIT = true end
+			end
+		end
+	end
+	if #MENU_PRESSQ == 0 or (MENU_PRED and MENU_PRED.sig ~= sig) then MENU_PRED = nil end
+end
+function menu_pred_press(dir)
+	while #MENU_PRESSQ > 0 and frame - MENU_PRESSQ[1].frame > 90 do table.remove(MENU_PRESSQ, 1) end
+	-- (where this press moves the cursor from: after the presses still on their way)
+	local from = menu_cursor
+	if #MENU_PRESSQ > 0 then from = MENU_PRED and MENU_PRED.sig == menu_sig and MENU_PRED.cursor or nil end
+	local p = { dir = dir, frame = frame, chained = #MENU_PRESSQ > 0, from = from }
+	MENU_PRESSQ[#MENU_PRESSQ + 1] = p
+	local lag = math.max(MENU_LAG or 0, WALK_LAG or 0)
+	if lag < 8 or in_battle() or not menu_sig or menu_sig == "" or not menu_items or not from then MENU_PRED = nil return end
+	-- (a menu is up: one has been read since A or B was last pressed, which may have closed it)
+	if last_menu_spoken <= (MENU_AB_FRAME or -1) or frame - last_menu_spoken > 60 * 120 then MENU_PRED = nil return end
+	local step = MENU_STEP[menu_sig] and MENU_STEP[menu_sig][dir]
+	local it = step and step ~= 0 and menu_items[from + step]
+	if not it then MENU_PRED = nil return end
+	local text = describe_item_g(it, from + step, last_menu_count or 0, menu_items)
+	MENU_PRED = { sig = menu_sig, cursor = from + step, text = text }
+	p.pred = MENU_PRED
+	say(text, true)
+end
+
 while true do
 	frame = frame + 1
 	local pad = pad_state()
 	for _, n in ipairs({ "a", "b", "x", "y", "start", "select", "up", "down", "left", "right", "l", "r" }) do
 		if pad[n] and not pad_prev[n] then last_button_frame, last_button_name = frame, n USER_INPUT_FRAME = frame end
 	end
+	for _, n in ipairs({ "up", "down", "left", "right" }) do
+		if pad[n] and not pad_prev[n] and not walk then pcall(menu_pred_press, n) end
+	end
+	if (pad.a and not pad_prev.a) or (pad.b and not pad_prev.b) then MENU_PRED, MENU_PRESSQ, MENU_AB_FRAME = nil, {}, frame end
 	-- A on something in the equipment list opens its little Equip / Move / Discard list; A or B there closes it
 	if last_button_frame == frame and (last_button_name == "a" or last_button_name == "b") then
 		if equip_popup_open then equip_popup_open, equip_popup_arm = false, nil

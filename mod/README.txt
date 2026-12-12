@@ -1536,5 +1536,9 @@ The PC version's own menu and boxes
   second, more the further apart you are), so auto walk turned and stopped late, overshot, and
   missed doors. It now measures the wait on its first steps, steers by where you will be when
   its presses arrive, and waits that much longer at doors. Playing on your own is as before.
+- The game's menus when playing together: they move late too, so the mod says where the cursor
+  is going as you press up, down, left or right, instead of waiting for the game. It learns
+  each menu's moves from your first press in it (that one is read when the game catches up), and
+  only guesses when there is a delay; if the game ends up somewhere else, that is read instead.
 - This needs the PC version's v36.5 (the newest). The mod tells you to run Install DQ9 Access
   once after it updates, as it changes the game's part of the mod.
