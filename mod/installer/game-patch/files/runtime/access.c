@@ -326,7 +326,7 @@ static void load_script(void) {
  * loaded as usual (its file changed). An update that also changes the game
  * (a newer "patch") is said: the installer has to build the game again.
  * No update: a file called no-auto-update.txt in the mod's folder. */
-#define ACCESS_PATCH 9
+#define ACCESS_PATCH 10
 #define UPDATE_HOST L"raw.githubusercontent.com"
 #define UPDATE_REPO "RetroSanity/Dragon-quest-9-access/main"
 static volatile int g_upd_done;                 /* 1: the thread has finished (g_upd_msg: what to say) */
@@ -513,6 +513,15 @@ void access_init(void) {
     if (!f) return;                                                   /* no Access mod here: the game as usual */
     fclose(f);
     snprintf(g_path, sizeof g_path, "%s", path);
+    if (!getenv("DQIX_SPEECH_LOG")) {                                 /* what the game's part says, written down (dq9-access-game-speech.txt) */
+        char lp[1200]; snprintf(lp, sizeof lp, "%s", path);
+        char* sl = strrchr(lp, '/'); char* bs = strrchr(lp, '\\'); if (bs > sl) sl = bs;
+        if (sl) {
+            snprintf(sl + 1, sizeof lp - (size_t)(sl + 1 - lp), "dq9-access-game-speech.txt");
+            remove(lp);
+            _putenv_s("DQIX_SPEECH_LOG", lp);
+        }
+    }
     speech_init();
     g_access_on = 1;
     /* the window's menu bar from the keyboard, as in any Windows program, so a screen reader

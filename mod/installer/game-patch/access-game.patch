@@ -417,7 +417,7 @@ diff --git a/runtime/menu_ingame.c b/runtime/menu_ingame.c
      g_txt.on = 1; g_txt.result = -2; g_txt.max = max > 0 && max < (int)sizeof g_txt.buf ? max : (int)sizeof g_txt.buf - 1;
      snprintf(g_txt.title, sizeof g_txt.title, "%s", title ? title : "");
      snprintf(g_txt.prompt, sizeof g_txt.prompt, "%s", prompt ? prompt : "");
-@@ -486,6 +488,192 @@ static int text_lines(int x, int y, int max_w, float px, uint32_t c, const char*
+@@ -486,6 +488,204 @@ static int text_lines(int x, int y, int max_w, float px, uint32_t c, const char*
      return h;
  }
  
@@ -507,6 +507,17 @@ diff --git a/runtime/menu_ingame.c b/runtime/menu_ingame.c
 +    snprintf(out, n, "%s", t);
 +}
 +
++/* A box's opening words wait a moment: the window often gets the keyboard back just then (after
++ * the menu bar, say), and the screen reader's own words about the window would cut them off.
++ * Anything said meanwhile says them first. */
++static char g_sp_pending[6000]; static uint32_t g_sp_due;
++static void sp_flush(void) { if (g_sp_pending[0]) { g_say(g_sp_pending, 1); g_sp_pending[0] = 0; } }
++static void sp_say(const char* text, int interrupt) {
++    if (g_sp_pending[0]) { sp_flush(); interrupt = 0; }
++    g_say(text, interrupt);
++}
++static void sp_open(const char* text) { snprintf(g_sp_pending, sizeof g_sp_pending, "%s", text); g_sp_due = SDL_GetTicks() + 400; }
++
 +/* every frame: what is on the screen now, compared with the last frame; what changed is said */
 +void ingame_menu_speech_tick(void) {
 +    static int was;                                   /* 0 nothing, 'M' the menu, 'D' a message, 'L' a list, 'T' typing */
@@ -514,6 +525,7 @@ diff --git a/runtime/menu_ingame.c b/runtime/menu_ingame.c
 +    static char row[600], dtext[4200], dtitle[160], buf[1200];
 +    static uint32_t text_said; static int text_wait;
 +    if (!g_say) return;
++    if (g_sp_pending[0] && (int32_t)(SDL_GetTicks() - g_sp_due) >= 0) sp_flush();
 +    char s[6000] = "", t[1300];
 +    int now = g_dlg.on ? 'D' : g_txt.on ? 'T' : g_lst.on ? 'L' : g_open ? 'M' : 0;
 +    if (now != was) {
@@ -541,7 +553,7 @@ diff --git a/runtime/menu_ingame.c b/runtime/menu_ingame.c
 +            depth = g_depth; sel = g_sel[g_depth]; sp_row(row, sizeof row, 0);
 +        } else snprintf(s, sizeof s, "Back to the game.");
 +        was = now;
-+        if (s[0]) g_say(s, 1);
++        if (s[0]) sp_open(s);
 +        return;
 +    }
 +    if (now == 'D') {
@@ -550,7 +562,7 @@ diff --git a/runtime/menu_ingame.c b/runtime/menu_ingame.c
 +            if (g_dlg.focus_check && sub && g_dlg.checked != key) snprintf(s, sizeof s, "%s", g_dlg.checked ? "ticked" : "not ticked");
 +            else sp_dlg_focus(s, sizeof s);
 +            sel = g_dlg.sel; sub = g_dlg.focus_check; key = g_dlg.checked;
-+            g_say(s, 1);
++            sp_say(s, 1);
 +        }
 +        /* a live message (downloading, waiting for friends): new words, said at most every 3 seconds */
 +        if (strcmp(dtitle, g_dlg.title) || strcmp(dtext, g_dlg.text)) text_wait = 1;
@@ -559,7 +571,7 @@ diff --git a/runtime/menu_ingame.c b/runtime/menu_ingame.c
 +            if (strcmp(dtext, g_dlg.text)) { char body[4200]; snprintf(body, sizeof body, "%s", g_dlg.text); sp_clean(body, sizeof body); sp_add(s, sizeof s, ". ", body); }
 +            snprintf(dtitle, sizeof dtitle, "%s", g_dlg.title); snprintf(dtext, sizeof dtext, "%s", g_dlg.text);
 +            text_wait = 0; text_said = SDL_GetTicks();
-+            if (s[0]) g_say(s, 0);
++            if (s[0]) sp_say(s, 0);
 +        }
 +        return;
 +    }
@@ -571,19 +583,19 @@ diff --git a/runtime/menu_ingame.c b/runtime/menu_ingame.c
 +            else if (b < a && !strncmp(buf, g_txt.buf, b)) { char d[64]; snprintf(d, sizeof d, "%s", buf + b); sp_typed(t, sizeof t, d); snprintf(s, sizeof s, "%s deleted", t); }
 +            else snprintf(s, sizeof s, "%s", g_txt.buf[0] ? g_txt.buf : "empty");
 +            snprintf(buf, sizeof buf, "%s", g_txt.buf);
-+            g_say(s, 1);
++            sp_say(s, 1);
 +        }
 +        if (g_txt.ky * 16 + g_txt.kx != key || g_txt.shift != shift) {
 +            if (g_txt.shift != shift && g_txt.ky * 16 + g_txt.kx == key) snprintf(s, sizeof s, "%s", g_txt.shift ? "capitals on" : "capitals off");
 +            else sp_key(s, sizeof s);
 +            key = g_txt.ky * 16 + g_txt.kx; shift = g_txt.shift;
-+            g_say(s, 1);
++            sp_say(s, 1);
 +        }
 +        return;
 +    }
 +    if (now == 'L') {
 +        if (gen != g_lst_gen) { was = 0; ingame_menu_speech_tick(); return; }
-+        if (g_lst.sel != sel) { sel = g_lst.sel; sp_lst_row(s, sizeof s, 1); g_say(s, 1); }
++        if (g_lst.sel != sel) { sel = g_lst.sel; sp_lst_row(s, sizeof s, 1); sp_say(s, 1); }
 +        return;
 +    }
 +    if (now == 'M') {
@@ -591,18 +603,18 @@ diff --git a/runtime/menu_ingame.c b/runtime/menu_ingame.c
 +        if (g_depth != depth) {                        /* into a submenu, or back out of one */
 +            sp_menu_title(s, sizeof s); sp_row(t, sizeof t, 1); sp_add(s, sizeof s, ". ", t);
 +            depth = g_depth; sel = g_sel[g_depth]; snprintf(row, sizeof row, "%s", r);
-+            g_say(s, 1);
++            sp_say(s, 1);
 +        } else if (g_sel[g_depth] != sel) {
 +            sp_row(s, sizeof s, 1);
 +            sel = g_sel[g_depth]; snprintf(row, sizeof row, "%s", r);
-+            g_say(s, 1);
++            sp_say(s, 1);
 +        } else if (strcmp(row, r)) {                   /* the same row, changed: a value, a tick */
 +            const Row* w = &g_rows[sel];
 +            if (w->value && g_val_get) { char v[64] = ""; g_val_get(w->id, v, sizeof v); snprintf(s, sizeof s, "%s", v); }
 +            else if (w->kind == MK_ITEM) snprintf(s, sizeof s, "%s", menu_is_checked(w->id) ? "ticked" : "not ticked");
 +            else snprintf(s, sizeof s, "%s", r);
 +            snprintf(row, sizeof row, "%s", r);
-+            g_say(s, 1);
++            sp_say(s, 1);
 +        }
 +    }
 +}
