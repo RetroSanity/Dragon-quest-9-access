@@ -12528,7 +12528,7 @@ local function pad_edge(pressed, names)
 	return false
 end
 
--- Following another player (playing together): LT + RT on them in the Players list. Auto walk
+-- Following another player (playing together): LT + RB on them in the Players list. Auto walk
 -- goes after them whenever they are more than a few steps off, and waits when you are close;
 -- battles and talking pause it. Through doors and exits too: where they were last seen in this
 -- place, the door or exit nearest it is the one they took, and auto walk goes through it after
@@ -12605,8 +12605,9 @@ end
 Y_NAMES = { "y", "b4" }
 BACK_NAMES = { "back", "select", "view", "b7" }
 RT_NAMES = { "righttrigger", "triggerright", "rt", "z-" }
---   LT + RT (the right trigger): the story guide, where to go next (LT + Back does it too); on
---   another player in the Players list: follow them
+--   LT + RT (the right trigger): the story guide, where to go next (LT + Back does it too)
+--   LT + RB (the right bumper), on another player in the Players list: follow them
+RB_NAMES = { "rightshoulder", "rb", "r1", "b6" }
 local function handle_pad_combos(k)
 	if not lt_held then
 		if pad_edge(k, L3_NAMES) then say_party(true) end
@@ -12627,12 +12628,13 @@ local function handle_pad_combos(k)
 	if pad_edge(k, Y_NAMES) then
 		if BEACON then beacon_status() else route_request() end
 	end
-	if pad_edge(k, RT_NAMES) then
+	if pad_edge(k, RT_NAMES) or pad_edge(k, BACK_NAMES) then say_guide() end
+	if pad_edge(k, RB_NAMES) then
 		-- (on another player, in the Players list: follow them about, till any button)
 		if FOLLOW then follow_stop("Stopped following " .. FOLLOW.label .. ".")
 		elseif sel_item and sel_item.player and not sel_item.elsewhere and sel_item.obj then follow_start(sel_item)
-		else say_guide() end
-	elseif pad_edge(k, BACK_NAMES) then say_guide() end
+		else say("Pick another player in the Players list first.") end
+	end
 end
 
 ------------------------------------------------------------------------------ route ---------
@@ -13415,7 +13417,7 @@ local function handle_keys()
 			say("Marked, mark " .. n)
 		else say("Cannot mark here.") end
 	end
-	if k[KEYS.walk] and kb_shift then                                   -- Shift+J: follow another player (as LT + RT)
+	if k[KEYS.walk] and kb_shift then                                   -- Shift+J: follow another player (as LT + RB)
 		if FOLLOW then follow_stop("Stopped following " .. FOLLOW.label .. ".")
 		elseif sel_item and sel_item.player and not sel_item.elsewhere and sel_item.obj then follow_start(sel_item)
 		else say("Pick another player in the Players list first.") end
