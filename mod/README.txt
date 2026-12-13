@@ -1549,6 +1549,8 @@ The PC version's own menu and boxes
 - Following another player: pick them in the Players list, then the left trigger and the right
   bumper together (Shift+J on the keyboard). Auto walk keeps after them, a few steps behind,
   and through the doors and exits they take ("After Gordan, through the exit to Stornway").
-  Battles and talking pause it. Any button, or the same again, stops it.
+  Battles, talking and menus pause it, and it carries on after them by itself (the buttons you
+  press in them do not stop it). Walking off yourself with the D-pad or the stick, or the same
+  buttons again, stops it.
 - This needs the PC version's v36.5 (the newest). The mod tells you to run Install DQ9 Access
   once after it updates, as it changes the game's part of the mod.

@@ -218,7 +218,7 @@ DLG_SPOKEN_FRAME, USER_INPUT_FRAME, LAST_SAY_FRAME, SKILL_UI_FRAME = -1000, -100
 local function say(text, interrupt)
 	if not text or text == "" then return end
 	-- (following another player: each short walk after them goes without a word)
-	if FOLLOW and (text:find("^Walking to") or text:find("^Arrived at") or text:find("^In front of")) then return end
+	if FOLLOW and (text:find("^Walking to") or text:find("^Arrived at") or text:find("^In front of") or text == "Stopped.") then return end
 	-- (Zoom or a chimaera wing: the ship moves with you, to the water by where you arrive)
 	if SHIP_ZOOMED and (text:find("casts Zoom", 1, true) or text:lower():find("chimaera wing", 1, true)) then pcall(SHIP_ZOOMED) end
 	-- (at sea the auto walk sails)
@@ -12536,7 +12536,7 @@ end
 FOLLOW = nil
 function follow_start(it)
 	FOLLOW = { obj = it.obj, label = (it.label or "them"):gsub(",.*$", ""), start = frame, next = frame, trail = {} }
-	say("Following " .. FOLLOW.label .. ". Press any button to stop.", true)
+	say("Following " .. FOLLOW.label .. ". The D-pad stops it.", true)
 end
 function follow_stop(msg)
 	FOLLOW = nil
@@ -12546,7 +12546,22 @@ end
 function follow_tick(pressed)
 	local f = FOLLOW
 	if not f then return end
-	if pressed and frame - f.start > 10 then follow_stop("Stopped following " .. f.label .. ".") return end
+	-- Your own buttons. In a battle, talking, a menu, or a few seconds after any of them (the A
+	-- presses that see a battle through), they do not stop it: it carries on after. Out in the open,
+	-- a button other than the D-pad (a menu, talking to someone) waits for you a few seconds; the
+	-- D-pad or the stick (walking off yourself) stops it.
+	-- (a menu is up: one read since A or B was last pressed, and not a battle's)
+	local menu_up = last_menu_spoken > (MENU_AB_FRAME or -1) and last_menu_spoken > (battle_seen_frame or -1000)
+	local busy = in_battle() or frame - (battle_seen_frame or -1000) < 240 or frame - last_dialogue_frame < 120 or menu_up
+	if busy then f.idle = frame end
+	if last_button_frame == frame and frame - f.start > 10 and not lt_held then
+		local n = last_button_name
+		local dir = n == "up" or n == "down" or n == "left" or n == "right"
+		if dir and not busy and frame - (f.idle or -1000) > 60 and frame - (f.btn or -1000) > 240 then
+			follow_stop("Stopped following " .. f.label .. ".") return
+		end
+		if not dir then f.btn = frame end
+	end
 	local p = f.obj
 	if not inram(p, 0x380) or u32(p + 0x37c) == 0 then follow_stop(f.label .. " is no longer here. Stopped following.") return end
 	local theirs, mine = u16(p + 6), u16(MAPID)
@@ -12556,7 +12571,7 @@ function follow_tick(pressed)
 		f.trail[theirs] = { x = x, z = z, frame = frame }
 	end
 	if mine ~= f.here then f.here, f.tries, f.next = mine, 0, frame + 60 end   -- (just come through: let the place settle)
-	if in_battle() or frame - last_dialogue_frame < 30 or frame < f.next then return end
+	if busy or frame - (f.idle or -1000) < 60 or frame - (f.btn or -1000) < 240 or frame < f.next then return end
 	local px, _, pz = player_pos()
 	if not px then return end
 	if theirs ~= mine then
@@ -13878,7 +13893,7 @@ while true do
 	for _, n in ipairs({ "up", "down", "left", "right" }) do
 		if pad[n] and not pad_prev[n] and not walk then pcall(menu_pred_press, n) end
 	end
-	if (pad.a and not pad_prev.a) or (pad.b and not pad_prev.b) then MENU_PRED, MENU_PRESSQ, MENU_AB_FRAME = nil, {}, frame end
+	if (pad.a and not pad_prev.a) or (pad.b and not pad_prev.b) or (pad.x and not pad_prev.x) then MENU_PRED, MENU_PRESSQ, MENU_AB_FRAME = nil, {}, frame end
 	-- A on something in the equipment list opens its little Equip / Move / Discard list; A or B there closes it
 	if last_button_frame == frame and (last_button_name == "a" or last_button_name == "b") then
 		if equip_popup_open then equip_popup_open, equip_popup_arm = false, nil
