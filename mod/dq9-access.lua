@@ -217,6 +217,8 @@ end
 DLG_SPOKEN_FRAME, USER_INPUT_FRAME, LAST_SAY_FRAME, SKILL_UI_FRAME = -1000, -1000, -1000, -1000
 local function say(text, interrupt)
 	if not text or text == "" then return end
+	-- (following another player: each short walk after them goes without a word)
+	if FOLLOW and (text:find("^Walking to") or text:find("^Arrived at") or text:find("^In front of")) then return end
 	-- (Zoom or a chimaera wing: the ship moves with you, to the water by where you arrive)
 	if SHIP_ZOOMED and (text:find("casts Zoom", 1, true) or text:lower():find("chimaera wing", 1, true)) then pcall(SHIP_ZOOMED) end
 	-- (at sea the auto walk sails)
@@ -7948,7 +7950,7 @@ local function stop_walk(msg)
 		walk_resume = { it = walk.item, code = walk.code, frame = frame }
 	end
 	walk = nil
-	if msg and (msg:find("^Arrived") or msg:find("^In front of")) and sound then pcall(sound.play, "chime", 0, 0, -0.5, 0.8) end
+	if msg and (msg:find("^Arrived") or msg:find("^In front of")) and sound and not FOLLOW then pcall(sound.play, "chime", 0, 0, -0.5, 0.8) end
 	if msg then say(msg, true) end
 end
 dq9_debug = function() return walk end
@@ -8753,6 +8755,7 @@ local function start_walk()
 	end
 	say((walk.try_note or "") .. "Walking to " .. it.label .. ". Press any button to stop.", true)
 end
+START_WALK = start_walk
 -- Ladders on the way. Picking a ladder end walks onto it and climbs to the other end. Picking
 -- something at another height (a door down on Dourbridge's riverside walkway) that the map of
 -- walls cannot reach from here goes by the ladder whose ends are at your height and its.
@@ -12525,6 +12528,71 @@ local function pad_edge(pressed, names)
 	return false
 end
 
+-- Following another player (playing together): LT + RT on them in the Players list. Auto walk
+-- goes after them whenever they are more than a few steps off, and waits when you are close;
+-- battles and talking pause it. Through doors and exits too: where they were last seen in this
+-- place, the door or exit nearest it is the one they took, and auto walk goes through it after
+-- them. Any button, or LT + RT again, stops it.
+FOLLOW = nil
+function follow_start(it)
+	FOLLOW = { obj = it.obj, label = (it.label or "them"):gsub(",.*$", ""), start = frame, next = frame, trail = {} }
+	say("Following " .. FOLLOW.label .. ". Press any button to stop.", true)
+end
+function follow_stop(msg)
+	FOLLOW = nil
+	if walk then STOP_WALK() end
+	if msg then say(msg, true) end
+end
+function follow_tick(pressed)
+	local f = FOLLOW
+	if not f then return end
+	if pressed and frame - f.start > 10 then follow_stop("Stopped following " .. f.label .. ".") return end
+	local p = f.obj
+	if not inram(p, 0x380) or u32(p + 0x37c) == 0 then follow_stop(f.label .. " is no longer here. Stopped following.") return end
+	local theirs, mine = u16(p + 6), u16(MAPID)
+	local x, z = s32(p + 0x44) / 4096, s32(p + 0x4C) / 4096
+	-- where they were last seen in each place (on their way through it)
+	if theirs == mine or not f.trail[theirs] or frame - f.trail[theirs].frame > 2 then
+		f.trail[theirs] = { x = x, z = z, frame = frame }
+	end
+	if mine ~= f.here then f.here, f.tries, f.next = mine, 0, frame + 60 end   -- (just come through: let the place settle)
+	if in_battle() or frame - last_dialogue_frame < 30 or frame < f.next then return end
+	local px, _, pz = player_pos()
+	if not px then return end
+	if theirs ~= mine then
+		-- gone on: through the door or exit nearest where they were last seen here
+		if walk then return end
+		local seen = f.trail[mine]
+		if not seen then
+			local m = MAPIDS[theirs]
+			follow_stop(f.label .. " is in " .. (m and m[2] or "another place") .. ", and I did not see which way they went. Stopped following.")
+			return
+		end
+		if (f.tries or 0) >= 3 then follow_stop("Could not get through after " .. f.label .. ". Stopped following.") return end
+		local best, bd = nil, 8 * 8
+		for _, it in ipairs(build_nearby_g()) do
+			if (it.kind == 0 or it.kind == 1) and not it.elsewhere and it.x then
+				local dd = (it.x - seen.x) ^ 2 + (it.z - seen.z) ^ 2
+				if dd < bd then best, bd = it, dd end
+			end
+		end
+		if not best then follow_stop(f.label .. " went out of here, but I cannot find the way they took. Stopped following.") return end
+		f.tries = (f.tries or 0) + 1
+		f.next = frame + 60
+		say("After " .. f.label .. ", through " .. (best.label or "the way out") .. ".", true)
+		sel_item = best
+		START_WALK()
+		return
+	end
+	local d = math.sqrt((x - px) ^ 2 + (z - pz) ^ 2)
+	if walk and walk.item and walk.item.player and d < 1.6 then STOP_WALK() return end
+	if not walk and d > 3 then
+		f.next = frame + 30
+		sel_item = { label = f.label, x = x, z = z, obj = p, posoff = 0x44, player = true }
+		START_WALK()
+	end
+end
+
 -- The controller:
 --   pressing in the left stick: everyone's HP and MP (in a battle too)
 --   pressing in the right stick: gold (in a shop too)
@@ -12537,7 +12605,8 @@ end
 Y_NAMES = { "y", "b4" }
 BACK_NAMES = { "back", "select", "view", "b7" }
 RT_NAMES = { "righttrigger", "triggerright", "rt", "z-" }
---   LT + RT (the right trigger): the story guide, where to go next (LT + Back does it too)
+--   LT + RT (the right trigger): the story guide, where to go next (LT + Back does it too); on
+--   another player in the Players list: follow them
 local function handle_pad_combos(k)
 	if not lt_held then
 		if pad_edge(k, L3_NAMES) then say_party(true) end
@@ -12558,7 +12627,12 @@ local function handle_pad_combos(k)
 	if pad_edge(k, Y_NAMES) then
 		if BEACON then beacon_status() else route_request() end
 	end
-	if pad_edge(k, RT_NAMES) or pad_edge(k, BACK_NAMES) then say_guide() end
+	if pad_edge(k, RT_NAMES) then
+		-- (on another player, in the Players list: follow them about, till any button)
+		if FOLLOW then follow_stop("Stopped following " .. FOLLOW.label .. ".")
+		elseif sel_item and sel_item.player and not sel_item.elsewhere and sel_item.obj then follow_start(sel_item)
+		else say_guide() end
+	elseif pad_edge(k, BACK_NAMES) then say_guide() end
 end
 
 ------------------------------------------------------------------------------ route ---------
@@ -13341,7 +13415,11 @@ local function handle_keys()
 			say("Marked, mark " .. n)
 		else say("Cannot mark here.") end
 	end
-	if k[KEYS.walk] then if walk then stop_walk("Stopped.") else start_walk() end end
+	if k[KEYS.walk] and kb_shift then                                   -- Shift+J: follow another player (as LT + RT)
+		if FOLLOW then follow_stop("Stopped following " .. FOLLOW.label .. ".")
+		elseif sel_item and sel_item.player and not sel_item.elsewhere and sel_item.obj then follow_start(sel_item)
+		else say("Pick another player in the Players list first.") end
+	elseif k[KEYS.walk] then if FOLLOW then follow_stop("Stopped following " .. FOLLOW.label .. ".") elseif walk then stop_walk("Stopped.") else start_walk() end end
 	if k[KEYS.route] then if BEACON then beacon_status() else route_request() end end
 	if k[KEYS.beacon] then beacon_toggle() end
 	if k[KEYS.alerts] then
@@ -13858,6 +13936,7 @@ while true do
 		PT("alerts") if not walk then alerts(pad) end
 		PT("handle_keys") handle_keys() pcall(snap_file_step)
 		pcall(watch_tricks, pad)
+		pcall(follow_tick, controller_pressed)
 		PT("walk_step") walk_step(controller_pressed)
 		PT("learn_walls") pcall(learn_walls_tick)
 		PT("learn_locked") pcall(learn_locked_tick)

@@ -1546,5 +1546,9 @@ The PC version's own menu and boxes
   (their heroes, by name): where they are when they are here, and which place they are in when
   they are not. Auto walk goes to them and follows them as they move. It is only there when
   someone is playing with you; their companions stay in People.
+- Following another player: pick them in the Players list, then the left trigger and the right
+  trigger together (Shift+J on the keyboard). Auto walk keeps after them, a few steps behind,
+  and through the doors and exits they take ("After Gordan, through the exit to Stornway").
+  Battles and talking pause it. Any button, or the same again, stops it.
 - This needs the PC version's v36.5 (the newest). The mod tells you to run Install DQ9 Access
   once after it updates, as it changes the game's part of the mod.
