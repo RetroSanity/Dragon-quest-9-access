@@ -13171,19 +13171,39 @@ function misc_step()
 	end
 end
 
-HELP = "R repeat. Control stops speech. W where am I. H health. M magic. L next attribute, one at a time, Shift L previous. U equipment. G gold. I last information. O all menu options. " ..
-	"Page Down and Page Up, next and previous nearby thing. Control with Page Down and Page Up, next and previous category. " ..
-	"Control Home, route there. Control End, walk there. " ..
-	"N and B also go through the nearby things, V next category. D directions again. P route there. J walk there. F beacon there, to walk yourself, F again stops it. Shift M mark this spot. " ..
-	"Y story guide: where to go next, and what opens the locked doors here. T alerts on or off. C save a debug snapshot. K keys. " ..
-	"On the controller, hold the left trigger: D-pad right and left change category, down and up go through the things in it, " ..
-	"pressing in the left stick walks there, pressing in the right stick starts the 3D beacon to it, to walk there yourself on headphones, again to stop it, " ..
-	"the top face button gives the route to it, step by step, and the right trigger gives the story guide. " ..
-	"Without the trigger: pressing in the left stick gives everyone's HP and MP, pressing in the right stick gives your gold."
+HELP_LINES = {
+	"Access help. Up and Down read a line. Left and Right jump to the first and last line. K or I closes help.",
+	"R repeats the last announcement. Press and release Control to stop speech.",
+	"W reads your location.",
+	"H reads party health. M reads magic points.",
+	"L reads the next attribute. Shift plus L reads the previous attribute.",
+	"U reads equipment. G reads gold.",
+	"I reads the current information. O reads the menu options.",
+	"Page Down or N selects the next nearby destination.",
+	"Page Up or B selects the previous nearby destination.",
+	"V or Control plus Page Down selects the next category.",
+	"Control plus Page Up selects the previous category.",
+	"D reads directions to the selected destination.",
+	"P or Control plus Home requests the route to the selected destination.",
+	"J or Control plus End starts or stops Autowalk.",
+	"F starts or stops the 3D beacon for manual navigation.",
+	"Shift plus M marks the current spot.",
+	"Y reads the story guide, including what opens locked doors.",
+	"T toggles the alerts.",
+	"C saves a debug snapshot.",
+	"On a controller, hold the left trigger and press D-pad Left or Right to change category.",
+	"Hold the left trigger and press D-pad Up or Down to change destination.",
+	"Hold the left trigger and press the left stick to start or stop Autowalk.",
+	"Hold the left trigger and press the right stick to start or stop the beacon.",
+	"Hold the left trigger and press the top face button for the route.",
+	"Hold the left trigger and press the right trigger for the story guide.",
+	"Without holding the left trigger, press the left stick for party vitals or the right stick for gold.",
+}
 
 -- the nearby list on the keyboard: Page Up / Page Down go through the things in a category,
 -- Optional screen readers all use the same contextual I-key review.
 ACCESS_DETAILS = dofile(DIR .. "dq9-access-details.lua")(say)
+ACCESS_HELP = {current = function() return "help", HELP_LINES, true end}
 function access_detail_input(k)
 	if kb_ctrl or kb_shift then return false end
 	local pressed, held = {}, false
@@ -13192,9 +13212,15 @@ function access_detail_input(k)
 		pressed[name] = k[name] or pad_edge(k, pad_names)
 		held = held or keys_prev[name] or pad_edge(keys_prev, pad_names)
 	end
-	return ACCESS_DETAILS:input(k[KEYS.info], pressed, held, function()
+	local function mask()
 		joypad.set({Up = false, Down = false, Left = false, Right = false})
-	end)
+	end
+	if k[KEYS.help] and not gk.on and kb_name == nil then
+		ACCESS_DETAILS:toggle(ACCESS_HELP, "Help closed.")
+		ACCESS_DETAILS:input(false, {}, held, mask)
+		return true
+	end
+	return ACCESS_DETAILS:input(k[KEYS.info], pressed, held, mask)
 end
 
 -- with Ctrl through the categories; Ctrl+Home gives the route, Ctrl+End walks there
@@ -13259,7 +13285,6 @@ local function handle_keys()
 		say(ALERTS_ON and "Alerts on" or "Alerts off")
 	end
 	if k[KEYS.capture] then capture() end
-	if k[KEYS.help] then say(HELP) end
 	if k[KEYS.guide] then say_guide() end
 end
 

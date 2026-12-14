@@ -4,6 +4,19 @@ return function(say)
 	local self, page, release = {sources = {}}, nil, false
 	local directions = {"Up", "Down", "Left", "Right"}
 
+	function self:toggle(source, close_label)
+		if page and page.source == source then
+			page, release = nil, true
+			say(close_label, true)
+			return
+		end
+		local key, rows, owns = source:current()
+		if owns and rows and rows[1] then
+			page = {source = source, key = key, rows = rows, line = 1, closed = close_label}
+			say(rows[1], true)
+		end
+	end
+
 	function self:observe(frame, button)
 		for _, source in ipairs(self.sources) do
 			if source.observe then source:observe(frame, button) end
@@ -24,8 +37,9 @@ return function(say)
 	function self:input(detail, pressed, held, mask)
 		if detail then
 			if page then
+				local label = page.closed or "Details closed."
 				page, release = nil, true
-				say("Details closed.", true)
+				say(label, true)
 			else
 				for _, source in ipairs(self.sources) do
 					local key, rows, owns = source:current()
