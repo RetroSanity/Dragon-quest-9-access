@@ -1,8 +1,8 @@
-version 0.59
+version 0.60
 patch 10
 file 442 Install DQ9 Access.bat
 file 26434 LICENSE-NVDA.txt
-file 130551 README.txt
+file 131289 README.txt
 file 13478 dq9-access-attributes.lua
 file 2119 dq9-access-details.lua
 file 46415 dq9-access-doors.lua

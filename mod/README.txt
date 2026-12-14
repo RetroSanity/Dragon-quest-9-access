@@ -17,7 +17,7 @@ ROM with its BUILD.bat or its installer (github.com/sackchief/dqix-enhanced). Th
    it is), adds the mod to it, builds the game again (a few minutes) and puts the mod in its
    own folder, "DQ9 access" in your Documents. Your save and settings are not touched.
 3. Run Dragon Quest IX as usual (your shortcut, or dqix.exe in the game folder). After a moment
-   you hear "Dragon Quest 9 access 0.59 for the PC version is running. Press K for keys."
+   you hear "Dragon Quest 9 access 0.60 for the PC version is running. Press K for keys."
 
 You can run "Install DQ9 Access.bat" again at any time (there is a copy in the DQ9 access
 folder): for example after updating the PC version itself, which builds the game again
@@ -91,6 +91,7 @@ Ctrl + Page Down   Next category of the nearby list.
 Ctrl + Page Up     Previous category.
 Ctrl + Home        The route to the thing you picked, step by step, for you to walk yourself.
 Ctrl + End         Walk there for you. Press it again, or any game button, to stop.
+Shift + J          On another player in the Players list (playing together): follow them about.
 N and B also go through the things in a category, V goes to the next category, D gives the
 directions again, P gives the route and J walks there.
 
@@ -103,7 +104,8 @@ L   Attributes, one at a time: who it is (name, vocation, level), then experienc
     agility and so on, each with "3 of 13". After the last one it goes on to the next person
     in the party. Shift + L goes back one.
 U   What everyone has equipped.
-I   Repeat the last information window, such as experience earned.
+I   Repeat the last information window, such as experience earned. On someone's Attributes or
+    on Whole Party: go through it line by line (up and down; I again to stop).
 O   Read every option in the menu that is open.
 
 Speech and other keys:
@@ -130,6 +132,8 @@ Hold the left trigger (LT), then:
   Top face button (Y)            The route to the thing you picked, step by step (while the
                                  beacon is on: how far there is to go and the next turns).
   Right trigger (RT)             The story guide, as Y on the keyboard (Back does it too).
+  Right bumper (RB)              On another player in the Players list (playing together):
+                                 follow them about, as Shift+J on the keyboard.
 
 
 THE GAME'S OWN KEYS
@@ -1515,8 +1519,12 @@ The PC version
 - The installer keeps what it shows in install-log.txt in the DQ9 access folder.
 
 
-CHANGES SINCE 0.59
-------------------
+CHANGES IN 0.60
+---------------
+
+Once the mod has updated itself to 0.60, close the game and run Install DQ9 Access.bat once (the
+mod reminds you): part of this is in the game's own code. The menu and boxes below need the PC
+version's v36.5, the newest; the rest works with any.
 
 The PC version's own menu and boxes
 - The PC version's menu over the game (Escape, the Guide button, or Select and Start together)
@@ -1530,29 +1538,32 @@ The PC version's own menu and boxes
 - Its lists (files, controls) read the title and the chosen row, with its value and "1 of 10".
 - Typing (a name, a code, a chat message) reads what it is for and what is there already, each
   letter as you type or delete it, and the keys of the on-screen keyboard as you move over them.
-- Playing together: new chat messages from your friends are read ("Name says: ..."), and so are
-  the chat box's notes.
-- Auto walk when playing together: every press reaches the game late then (up to a third of a
-  second, more the further apart you are), so auto walk turned and stopped late, overshot, and
-  missed doors. It now measures the wait on its first steps, steers by where you will be when
-  its presses arrive, and waits that much longer at doors. Playing on your own is as before.
-- The game's menus when playing together: they move late too, so the mod says where the cursor
-  is going as you press up, down, left or right, instead of waiting for the game. It learns
-  each menu's moves from your first press in it (that one is read when the game catches up), and
-  only guesses when there is a delay; if the game ends up somewhere else, that is read instead.
-- Visiting a friend's world (playing together, as their guest): the mod followed their hero, not
-  yours, so everything was "a long way off" and auto walk did not move you. It now follows yours.
-- Playing together: a new list, Players, first among the lists, with the others playing with you
-  (their heroes, by name): where they are when they are here, and which place they are in when
-  they are not. Auto walk goes to them and follows them as they move. It is only there when
-  someone is playing with you; their companions stay in People.
+- What the game's part of the mod says is written down in dq9-access-game-speech.txt, in the DQ9
+  access folder, to look at if something is not read.
+
+Playing together
+- Joining a friend is read all the way through: your name, the code, connecting, and waiting.
+- New chat messages from your friends are read ("Name says: ..."), and so are the chat box's
+  notes.
+- Visiting a friend's world (as their guest): the mod followed their hero, not yours, so
+  everything was "a long way off" and auto walk did not move you. It now follows yours.
+- A new list, Players, first among the lists, with the others playing with you (their heroes, by
+  name): where they are when they are here, and which place they are in when they are not. It is
+  only there when someone is playing with you; their companions stay in People.
 - Following another player: pick them in the Players list, then the left trigger and the right
   bumper together (Shift+J on the keyboard). Auto walk keeps after them, a few steps behind,
   and through the doors and exits they take ("After Gordan, through the exit to Stornway").
   Battles, talking and menus pause it, and it carries on after them by itself (the buttons you
   press in them do not stop it). Walking off yourself with the D-pad or the stick, or the same
   buttons again, stops it.
-- This needs the PC version's v36.5 (the newest).
+- Auto walk: every press reaches the game late when playing together (up to a third of a second,
+  more the further apart you are), so auto walk turned and stopped late, overshot, and missed
+  doors. It now measures the wait on its first steps, steers by where you will be when its
+  presses arrive, and waits that much longer at doors. Playing on your own is as before.
+- The game's menus move late too, so the mod says where the cursor is going as you press up,
+  down, left or right, instead of waiting for the game. It learns each menu's moves from your
+  first press in it (that one is read when the game catches up), and only guesses when there is
+  a delay; if the game ends up somewhere else, that is read instead.
 
 Attributes and Whole Party, line by line (thank you, bladestorm360)
 - Opening someone's Attributes, or Whole Party, says its heading. Press I to go through it a line
@@ -1562,5 +1573,6 @@ Attributes and Whole Party, line by line (thank you, bladestorm360)
 
 Fixes from others (thank you, Lethal-Lawnmower)
 - Misc., Quick Save: moving between Yes and No is read (it said only the first answer).
-- The title screen: after "Quick save log found", the Load quick save data / Cancel choice is read. The mod tells you to run Install DQ9 Access
-  once after it updates, as it changes the game's part of the mod.
+- The title screen: after "Quick save log found", the Load quick save data / Cancel choice is read.
+- Lethal-Lawnmower also found Misc. jumping on to Mod settings with one press (fixed the same way
+  in 0.58), and were first to make the PC version's own menu talk.
