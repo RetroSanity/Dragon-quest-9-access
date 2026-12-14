@@ -1554,6 +1554,12 @@ The PC version's own menu and boxes
   buttons again, stops it.
 - This needs the PC version's v36.5 (the newest).
 
+Attributes and Whole Party, line by line (thank you, bladestorm360)
+- Opening someone's Attributes, or Whole Party, says its heading. Press I to go through it a line
+  at a time: up and down move one line, left and right jump to the first and last, and I again
+  closes it. Y still changes to the next person, and the review starts again from their first
+  line. (It used to read the whole page out at once.)
+
 Fixes from others (thank you, Lethal-Lawnmower)
 - Misc., Quick Save: moving between Yes and No is read (it said only the first answer).
 - The title screen: after "Quick save log found", the Load quick save data / Cancel choice is read. The mod tells you to run Install DQ9 Access

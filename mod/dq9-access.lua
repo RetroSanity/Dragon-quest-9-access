@@ -13418,8 +13418,8 @@ HELP = "R repeat. Control stops speech. W where am I. H health. M magic. L next 
 	"the top face button gives the route to it, step by step, and the right trigger gives the story guide. " ..
 	"Without the trigger: pressing in the left stick gives everyone's HP and MP, pressing in the right stick gives your gold."
 
--- the nearby list on the keyboard: Page Up / Page Down go through the things in a category,
--- Optional screen readers all use the same contextual I-key review.
+-- Optional screen readers all use the same contextual I-key review (from bladestorm360's pull
+-- request #6).
 ACCESS_DETAILS = dofile(DIR .. "dq9-access-details.lua")(say)
 ACCESS_STATISTICS = access_statistics_source()
 ACCESS_DETAILS.sources[#ACCESS_DETAILS.sources + 1] = ACCESS_STATISTICS
@@ -13436,6 +13436,7 @@ function access_detail_input(k)
 	end)
 end
 
+-- the nearby list on the keyboard: Page Up / Page Down go through the things in a category,
 -- with Ctrl through the categories; Ctrl+Home gives the route, Ctrl+End walks there
 PAGE_UP, PAGE_DOWN = { "PageUp", "Prior" }, { "PageDown", "Next" }
 function any_key(k, names)
