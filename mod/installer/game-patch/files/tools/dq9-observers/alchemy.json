@@ -1,0 +1,30 @@
+{
+  "ov002_00.c": [
+    {
+      "address": "02158198",
+      "function": "access_alchemy_screen",
+      "parameters": "uint32_t",
+      "call": "access_alchemy_screen(c->r[4]);"
+    },
+    {
+      "address": "02154614",
+      "function": "access_alchemy_card_retire",
+      "parameters": "uint32_t",
+      "call": "access_alchemy_card_retire(c->r[0]);"
+    },
+    {
+      "address": "021547c8",
+      "function": "access_alchemy_card_retire",
+      "parameters": "uint32_t",
+      "call": "access_alchemy_card_retire(c->r[0]);"
+    }
+  ],
+  "ov023_00.c": [
+    {
+      "address": "021df388",
+      "function": "access_item_card_vocations",
+      "parameters": "uint32_t, uint32_t, uint32_t",
+      "call": "access_item_card_vocations(c->r[10], c->r[13] + 0x1Eu, c->r[4]);"
+    }
+  ]
+}

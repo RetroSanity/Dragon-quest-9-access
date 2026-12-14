@@ -11154,7 +11154,7 @@ local function read_layout()
 					for _, e in ipairs(extra) do line = line .. ", " .. e[2] end
 					line = line .. ", " .. at .. " of " .. #cells
 					-- (a recipe: what it takes, and what you have of it)
-					if text ~= "not found yet" then
+					if text ~= "not found yet" and not (access_visible_alchemy_card and access_alchemy_book()) then
 						local okr, rt = pcall(recipe_text, text)
 						if okr and rt then line = line .. ". " .. rt end
 					end
@@ -13551,6 +13551,33 @@ ACCESS_ITEM_DETAILS = dofile(DIR .. "dq9-access-item-details.lua")({
 	rarity = access_visible_item_rarity, sources = access_visible_inventory_sources,
 })
 ACCESS_DETAILS.sources[#ACCESS_DETAILS.sources + 1] = ACCESS_ITEM_DETAILS
+function access_alchemy_pointer(address, length)
+	if not address or address < 0x02000000 or address >= 0x03000000 then return end
+	local canonical = 0x02000000 + ((address - 0x02000000) & 0x3FFFFF)
+	return inram(canonical,length) and canonical or nil
+end
+function access_alchemy_book()
+	local p = access_alchemy_pointer(u32(LAYOUT_PTR),0x3C)
+	if not p or not inram(p - 4,0x40) then return end
+	local L, W = p - 4, access_alchemy_pointer(u32(p),62*0x30)
+	if W and u16(L+8) >= 62 and box_shown(W,61) and layout_box(L,W,61) == "Alchenomicon" then
+		return p
+	end
+end
+function access_alchemy_window(L,id)
+	for _, window in ipairs(layout_windows_cached(L)) do
+		if window.id & 0xFF == id and window_open(L,window) then return true end
+	end
+	return false
+end
+ACCESS_ALCHEMY = dofile(DIR .. "dq9-access-alchemy.lua")({
+	u8 = u8, u16 = u16, u32 = u32, inram = inram, cstring = cstring, clean = clean,
+	guest_pointer = access_alchemy_pointer, recipe_list = access_alchemy_book,
+	recipe_card = access_visible_alchemy_card, vocation_mask = access_visible_recipe_vocations,
+	vocations = VOCATIONS, window = access_alchemy_window, layout_box = layout_box, queue = queue,
+	enabled = function() return u8(0x02109DA4) > 0 and not in_battle() and not pending and not fading() end,
+})
+ACCESS_DETAILS.sources[#ACCESS_DETAILS.sources + 1] = ACCESS_ALCHEMY
 function access_detail_input(k)
 	ACCESS_ITEM_DETAILS.read_at = frame
 	if kb_ctrl or kb_shift then return false end
@@ -14114,7 +14141,7 @@ while true do
 			end
 		elseif frame % 30 == 0 and frame - last_dialogue_frame > 90 and frame - battle_seen_frame > 120 then snapshot_experience() end
 		ACCESS_DETAILS:observe(frame, last_button_frame == frame and last_button_name or nil)
-		if not ACCESS_STATISTICS:owns() then
+		if not ACCESS_STATISTICS:owns() and not ACCESS_ALCHEMY:owns_prompt() then
 			PT("read_dialogue") read_dialogue()
 			PT("spell_cost_tick") spell_cost_tick()
 			PT("read_menu") read_menu()
@@ -14122,18 +14149,18 @@ while true do
 		pcall(watch_target_sub, menu_items, menu_cursor, menu_raw_seen)
 		PT("watch_spinner") watch_spinner()
 		PT("read_greeting_entry") read_greeting_entry()
-		PT("read_yesno") read_yesno()
+		if not ACCESS_ALCHEMY:owns_prompt() then PT("read_yesno") read_yesno() end
 		PT("read_battle_phase") read_battle_phase()
 		PT("watch_battle_actor") watch_battle_actor()
 		PT("read_title") read_title()
 		PT("read_equip_screen") read_equip_screen()
 		if not ACCESS_STATISTICS:owns() then
-			PT("read_layout") read_layout()
+			if not ACCESS_ALCHEMY:owns_prompt() then PT("read_layout") read_layout() end
 			PT("watch_mon_page") watch_mon_page()
 			PT("read_ui_screen") read_ui_screen()
 		end
 		PT("read_records_menu") read_records_menu(pad)
-		PT("read_choice") read_choice()
+		if not ACCESS_ALCHEMY:owns_prompt() then PT("read_choice") read_choice() end
 		PT("watch_two_choice") watch_two_choice()
 		PT("read_create") read_create()
 		PT("watch_events") if frame % 15 == 0 then watch_events() end
