@@ -3,14 +3,11 @@ patch 7
 file 442 Install DQ9 Access.bat
 file 26434 LICENSE-NVDA.txt
 file 126455 README.txt
+file 2119 dq9-access-details.lua
 file 46415 dq9-access-doors.lua
 file 2526928 dq9-access-maps.bin
 file 14018 dq9-access-objects.lua
-file 817578 dq9-access.lua
-file 873984 openal_soft.dll
-file 52950168 phonon.dll
-file 1363968 prism.dll
-file 12274 installer/install.ps1
+file 818339 dq9-access.lua
 file 16888 installer/game-patch/access-game-old.patch
 file 16668 installer/game-patch/access-game.patch
 file 26762 installer/game-patch/files/runtime/access.c
@@ -78,9 +75,11 @@ file 4552 installer/game-patch/files/third_party/lua/lvm.h
 file 1322 installer/game-patch/files/third_party/lua/lzio.c
 file 1438 installer/game-patch/files/third_party/lua/lzio.h
 file 2235 installer/game-patch/files/third_party/lua/onelua.c
+file 12274 installer/install.ps1
 file 26044 openal-licence/COPYING.txt
+file 873984 openal_soft.dll
+file 52950168 phonon.dll
 file 15860 prism-licences/LICENSE
-file 6006 prism-licences/NOTICE
 file 3328 prism-licences/LICENSES/concurrentqueue/LICENSE.md
 file 11560 prism-licences/LICENSES/djinni/LICENSE
 file 2645 prism-licences/LICENSES/dr_wav/LICENSE
@@ -93,6 +92,8 @@ file 914 prism-licences/LICENSES/nvgt/LICENSE.md
 file 15333 prism-licences/LICENSES/prism/mpl-2.0.txt
 file 10351 prism-licences/LICENSES/simdutf/apache-2.0.txt
 file 1633 prism-licences/LICENSES/wayland-protocols/LICENSE
+file 6006 prism-licences/NOTICE
+file 1363968 prism.dll
 file 11358 steam-audio-licence/LICENSE.txt
 file 478 steam-audio-licence/README.txt
 file 36284 steam-audio-licence/THIRDPARTY.txt

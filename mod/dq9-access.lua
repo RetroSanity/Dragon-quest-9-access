@@ -13182,6 +13182,21 @@ HELP = "R repeat. Control stops speech. W where am I. H health. M magic. L next 
 	"Without the trigger: pressing in the left stick gives everyone's HP and MP, pressing in the right stick gives your gold."
 
 -- the nearby list on the keyboard: Page Up / Page Down go through the things in a category,
+-- Optional screen readers all use the same contextual I-key review.
+ACCESS_DETAILS = dofile(DIR .. "dq9-access-details.lua")(say)
+function access_detail_input(k)
+	if kb_ctrl or kb_shift then return false end
+	local pressed, held = {}, false
+	for _, name in ipairs({"Up", "Down", "Left", "Right"}) do
+		local pad_names = DPAD[name:lower()]
+		pressed[name] = k[name] or pad_edge(k, pad_names)
+		held = held or keys_prev[name] or pad_edge(keys_prev, pad_names)
+	end
+	return ACCESS_DETAILS:input(k[KEYS.info], pressed, held, function()
+		joypad.set({Up = false, Down = false, Left = false, Right = false})
+	end)
+end
+
 -- with Ctrl through the categories; Ctrl+Home gives the route, Ctrl+End walks there
 PAGE_UP, PAGE_DOWN = { "PageUp", "Prior" }, { "PageDown", "Next" }
 function any_key(k, names)
@@ -13190,6 +13205,7 @@ function any_key(k, names)
 end
 local function handle_keys()
 	local k = key_edges()
+	if not lt_held and access_detail_input(k) then return end
 	handle_pad_combos(k)
 	-- Ctrl pressed and let go on its own stops speech (as with a screen reader)
 	if kb_ctrl and not kb_ctrl_prev then kb_ctrl_alone = true end
@@ -13666,6 +13682,7 @@ while true do
 				exp_frozen, exp_freeze_pos = false, nil
 			end
 		elseif frame % 30 == 0 and frame - last_dialogue_frame > 90 and frame - battle_seen_frame > 120 then snapshot_experience() end
+		ACCESS_DETAILS:observe(frame, last_button_frame == frame and last_button_name or nil)
 		PT("read_dialogue") read_dialogue()
 		PT("spell_cost_tick") spell_cost_tick()
 		PT("read_menu") read_menu()
