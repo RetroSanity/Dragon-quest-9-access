@@ -12220,26 +12220,38 @@ local function say_attributes(only)
 	say(#out > 0 and table.concat(out, ". Next, ") or "No party information.", true)
 end
 
--- Picking someone in the Attributes menu opens a picture of their attributes: read it out.
-local attr_due, attr_who, pad_prev_a = nil, nil, false
+-- Status reads follow the native menu, rather than a timer after the old cursor.
 pad_prev_a2 = false
-local function watch_attributes(pad)
-	-- (the menu's text stays in memory after it closes: it must be on screen now, with nothing said
-	-- since but its options, and you must not be free to walk)
-	if pad.a and not pad_prev_a and menu_title == "Attributes" and menu_items[menu_cursor]
-		and last_menu_spoken > last_dialogue_frame and u8(0x02109DA4) ~= 1
-		and cstring(MENU, 200):find("Attributes</TITLE>", 1, true) and cstring(MENU, 200):find("<CURSOR=", 1, true) then
-		local who = menu_items[menu_cursor].text
-		attr_due, attr_who = frame + 50, (who ~= "Whole Party") and who or nil
+function access_status_record(address, whole)
+	local name, maxhp = cstring(address, 12), u16(address + 0x30)
+	if not printable(name) or maxhp < 2 or maxhp >= 1000 or name == "NineJJ" then return end
+	local record = {name = name}
+	if whole then
+		record.voc = u8(address + 0x914)
+		local level = u16(address + 0x130 + 2 * record.voc)
+		record.level = level > 0 and level < 100 and level or nil
 	end
-	pad_prev_a = pad.a
-	if attr_due and frame >= attr_due then
-		attr_due = nil
-		say_attributes(attr_who)
-		if attr_who then
-			for i, r in ipairs(party_records()) do if r.name == attr_who then attr_step.who, attr_step.item = i, 1 end end
-		end
-	end
+	return record
+end
+function access_statistics_source()
+	local deadline
+	local reader = dofile(DIR .. "dq9-access-attributes.lua")({
+		u8 = u8, u16 = u16, u32 = u32, mem_str = mem_str,
+		inram = inram, cstring = cstring, clean = clean, item_name = item_name,
+		vocations = VOCATIONS, record = access_status_record,
+		checkpoint = function() if deadline and os.clock() >= deadline then coroutine.yield() end end,
+		resume = function(job)
+			deadline = os.clock() + 0.00075
+			local ok, result = coroutine.resume(job)
+			deadline = nil
+			return ok, result
+		end,
+	})
+	return dofile(DIR .. "dq9-access-statistics.lua")(reader, {
+		say = say, enabled = function()
+			return u8(0x02109DA4) > 1 and not fading() and not in_battle() and not pending
+		end,
+	})
 end
 
 local function say_gold()
@@ -13184,6 +13196,8 @@ HELP = "R repeat. Control stops speech. W where am I. H health. M magic. L next 
 -- the nearby list on the keyboard: Page Up / Page Down go through the things in a category,
 -- Optional screen readers all use the same contextual I-key review.
 ACCESS_DETAILS = dofile(DIR .. "dq9-access-details.lua")(say)
+ACCESS_STATISTICS = access_statistics_source()
+ACCESS_DETAILS.sources[#ACCESS_DETAILS.sources + 1] = ACCESS_STATISTICS
 function access_detail_input(k)
 	if kb_ctrl or kb_shift then return false end
 	local pressed, held = {}, false
@@ -13683,9 +13697,11 @@ while true do
 			end
 		elseif frame % 30 == 0 and frame - last_dialogue_frame > 90 and frame - battle_seen_frame > 120 then snapshot_experience() end
 		ACCESS_DETAILS:observe(frame, last_button_frame == frame and last_button_name or nil)
-		PT("read_dialogue") read_dialogue()
-		PT("spell_cost_tick") spell_cost_tick()
-		PT("read_menu") read_menu()
+		if not ACCESS_STATISTICS:owns() then
+			PT("read_dialogue") read_dialogue()
+			PT("spell_cost_tick") spell_cost_tick()
+			PT("read_menu") read_menu()
+		end
 		pcall(watch_target_sub, menu_items, menu_cursor, menu_raw_seen)
 		PT("watch_spinner") watch_spinner()
 		PT("read_greeting_entry") read_greeting_entry()
@@ -13694,14 +13710,15 @@ while true do
 		PT("watch_battle_actor") watch_battle_actor()
 		PT("read_title") read_title()
 		PT("read_equip_screen") read_equip_screen()
-		PT("read_layout") read_layout()
-		PT("watch_mon_page") watch_mon_page()
-		PT("read_ui_screen") read_ui_screen()
+		if not ACCESS_STATISTICS:owns() then
+			PT("read_layout") read_layout()
+			PT("watch_mon_page") watch_mon_page()
+			PT("read_ui_screen") read_ui_screen()
+		end
 		PT("read_records_menu") read_records_menu(pad)
 		PT("read_choice") read_choice()
 		PT("watch_two_choice") watch_two_choice()
 		PT("read_create") read_create()
-		PT("watch_attributes") watch_attributes(pad)
 		PT("watch_events") if frame % 15 == 0 then watch_events() end
 		PT("mark_searched")
 		if pad.a and not pad_prev_a2 and not in_battle() and frame - last_menu_frame > 30 then pcall(mark_searched) end
