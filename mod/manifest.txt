@@ -1,8 +1,8 @@
-version 0.60
+version 0.61
 patch 11
 file 442 Install DQ9 Access.bat
 file 26434 LICENSE-NVDA.txt
-file 131289 README.txt
+file 133193 README.txt
 file 7409 dq9-access-alchemy.lua
 file 13478 dq9-access-attributes.lua
 file 2510 dq9-access-details.lua

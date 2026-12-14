@@ -17,7 +17,7 @@ ROM with its BUILD.bat or its installer (github.com/sackchief/dqix-enhanced). Th
    it is), adds the mod to it, builds the game again (a few minutes) and puts the mod in its
    own folder, "DQ9 access" in your Documents. Your save and settings are not touched.
 3. Run Dragon Quest IX as usual (your shortcut, or dqix.exe in the game folder). After a moment
-   you hear "Dragon Quest 9 access 0.60 for the PC version is running. Press K for keys."
+   you hear "Dragon Quest 9 access 0.61 for the PC version is running. Press K for keys."
 
 You can run "Install DQ9 Access.bat" again at any time (there is a copy in the DQ9 access
 folder): for example after updating the PC version itself, which builds the game again
@@ -104,8 +104,9 @@ L   Attributes, one at a time: who it is (name, vocation, level), then experienc
     agility and so on, each with "3 of 13". After the last one it goes on to the next person
     in the party. Shift + L goes back one.
 U   What everyone has equipped.
-I   Repeat the last information window, such as experience earned. On someone's Attributes or
-    on Whole Party: go through it line by line (up and down; I again to stop).
+I   Repeat the last information window, such as experience earned. On someone's Attributes, on
+    Whole Party, on an item in your bag, on equipment, on something in a shop, or on a recipe:
+    go through it line by line (up and down; I again to stop).
 O   Read every option in the menu that is open.
 
 Speech and other keys:
@@ -118,7 +119,8 @@ Y          Story guide: where to go next. In a dungeon that has a walkthrough (B
 T          Turn the "blocked" alert on or off.
 F          The 3D beacon to the thing you picked, to walk there yourself. F again stops it.
 C          Save a snapshot of what the game is showing to dq9-access-log.txt.
-K          Hear the list of keys.
+K          The list of keys, a line at a time: up and down, left and right for the first and
+           last, K or I closes it.
 
 Controller (Xbox-style):
 Press in the left stick (L3)    Everyone's HP and MP (in a battle too).
@@ -1576,3 +1578,34 @@ Fixes from others (thank you, Lethal-Lawnmower)
 - The title screen: after "Quick save log found", the Load quick save data / Cancel choice is read.
 - Lethal-Lawnmower also found Misc. jumping on to Mod settings with one press (fixed the same way
   in 0.58), and were first to make the PC version's own menu talk.
+
+
+CHANGES IN 0.61
+---------------
+
+Once the mod has updated itself to 0.61, close the game and run Install DQ9 Access.bat once (the
+mod reminds you): part of the Krak Pot reading is in the game's own code.
+
+All of these are from bladestorm360. Thank you!
+
+Finding your way (the new navigation)
+- Directions (D), the route (P), the beacon and auto walk (J) all share one new route finder. It
+  knows more of every place: the floors and walls, doors, ladders and vines, and what the story
+  has opened, and it plans from where you are each time. It carries on to what you picked through
+  a door or a change of map, and after a battle.
+- Treasure map grottos: their floors, stairs and chests are found and walked to.
+- At sea, the coasts are named, and the different landings on the same land are told apart.
+- The Realm of the Mighty: its separate landings, the timed lights, the treasure outside and the
+  way to the final arena.
+- Playing together: the Players list and following another player (LT + RB, or Shift+J) now use
+  the new route finder. The buttons you press in battles, talks and menus still do not stop it.
+
+Line by line, with I
+- Items: I on an item in your bag, on equipment, or on something in a shop goes through its
+  details a line at a time: the description, the price, how many you hold, its base stats, and
+  how it compares for each person.
+- The Krak Pot: its questions are read in order, before the first choice, and I on a recipe (at
+  the pot, or in Battle Records, Alchenomicon) goes through it: the name, whether you have made it,
+  the description, and each ingredient with how many it needs and how many you have.
+- K: the list of keys is now read a line at a time, and includes the newest keys.
+
