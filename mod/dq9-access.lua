@@ -10814,7 +10814,7 @@ function compare_text(L, W, count, w)
 		end
 	end
 	if #out == 0 then return nil end
-	return table.concat(out, ". ")
+	return table.concat(out, ". "), out
 end
 -- the comparison on show next to the list the cursor is in
 function open_slots(L)
@@ -10838,8 +10838,8 @@ function shop_compare(L, W, count, selwin)
 				if sl.id == (w.id & 0xFF) and sl.w == w.w and sl.h == w.h and sl.x == w.x and sl.y == w.y then open = true break end
 			end
 			if open then
-				local t = compare_text(L, W, count, w)
-				if t then return t end
+				local t, rows = compare_text(L, W, count, w)
+				if t then return t, rows end
 			end
 		end
 	end
@@ -10882,6 +10882,75 @@ local function watch_pot(L, W)
 	for _, s in ipairs(slots) do sig = sig .. s.id .. "x" .. s.n .. ";" end
 	if pot_sig and sig ~= pot_sig then queue(pot_text(slots)) end
 	pot_sig = sig
+end
+function access_shop_base(L, id)
+	local shop = u32(0x021D840C)
+	if not inram(shop, 0x8A0) then return end
+	local layout = u32(shop + 0x89C)
+	if layout ~= L then return end
+	local card = shop + 0x3C
+	if u8(card + 0x776) ~= 1 or u16(card + 0x770) ~= id or u16(card + 0x772) ~= id then
+		return
+	end
+	-- A nonnegative member index switches the card to character comparison.
+	if u8(card + 0x77A) < 0x80 then return {} end
+	local record = u32(card + 0x4C)
+	if not inram(record, 0x1A) or u16(record + 0x18) ~= id then return end
+	local stats = u32(record)
+	if not inram(stats, 0x18) then return {} end
+	local labels = u32(0x021FF9F4)
+	if not inram(labels, 8) then return end
+	local count, entries = u16(labels) & 0xFFF, u32(labels + 4)
+	if count == 0 or not inram(entries, count * 8) then return end
+	local rows = {}
+	for group = 0, 3 do
+		local packed = u32(stats + 8 + group * 4)
+		for field = 0, 2 do
+			local index = group * 3 + field
+			local value = (packed >> (field * 10)) & 0x3FF
+			local percent = index >= 2 and index <= 4
+			if value ~= 0 and index ~= 5 then
+				local lo, hi, id, label = 0, count - 1, 12 + index
+				while lo <= hi do
+					local mid = (lo + hi) // 2
+					local entry = entries + mid * 8
+					local label_id = u16(entry)
+					if label_id == id then
+						local pointer = u32(entry + 4)
+						if inram(pointer) then label = clean(cstring(pointer, 48)) end
+						break
+					elseif label_id < id then lo = mid + 1
+					else hi = mid - 1 end
+				end
+				if not label or label == "" then return end
+				local number = percent and value / 10 or value >= 512 and value - 1024 or value
+				rows[#rows + 1] = "Base " .. label:lower() .. " " .. string.format("%.10g",number) .. (percent and "%" or "")
+				if #rows == 4 then return rows end
+			end
+		end
+	end
+	return rows
+end
+
+function access_shop_item_review(L, W, selection, name, extra, comparison)
+	local shop = u32(0x021D840C)
+	if not inram(shop, 0x8A0) or u32(shop + 0x89C) ~= L then return end
+	local id = ITEM_ID_BY_NAME and ITEM_ID_BY_NAME[name:lower()]
+	if not id then item_desc_of(name) id = ITEM_ID_BY_NAME and ITEM_ID_BY_NAME[name:lower()] end
+	if not id then return end
+	local rows = {name}
+	local desc = item_desc_of(name)
+	if desc and desc ~= "" then rows[#rows + 1] = desc end
+	for i, entry in ipairs(extra) do
+		local value = entry[2]
+		rows[#rows + 1] = value:match("^%d+$") and (i == 1 and value .. " gold" or value .. " held") or value
+	end
+	for _, row in ipairs(access_shop_base(L,id) or {}) do rows[#rows + 1] = row end
+	if comparison then
+		rows[#rows + 1] = "Character comparison"
+		for _, row in ipairs(comparison) do rows[#rows + 1] = row end
+	end
+	ACCESS_ITEM_DETAILS:publish("shop", string.pack("<I4I4I2I2", L, W, selection, id), rows, frame)
 end
 local function read_layout()
 	local p = u32(LAYOUT_PTR)
@@ -10992,11 +11061,12 @@ local function read_layout()
 	line = line:gsub("Lv%.,%s*(%d+)", "level %1")
 	-- the comparison is redrawn a few frames after the cursor moves: until then it still shows
 	-- the last item, so wait for it before saying the line
-	local compare = nil
+	local compare, comparison_rows
 	if shop then
 		if line ~= lay_base then lay_base, lay_base_since = line, frame end
 		if frame - lay_base_since < 10 then return end
-		compare = shop_compare(L, W, count, selwin)
+		compare, comparison_rows = shop_compare(L, W, count, selwin)
+		access_shop_item_review(L, W, sel, text, extra, comparison_rows)
 	end
 	-- the little Equip / Move / Discard / Cancel list on the equipment screen stays in memory
 	-- after it closes, and the list of who to equip then moves its old cursor
@@ -12195,7 +12265,7 @@ function stat_panel_read()
 		end
 		return nil
 	end
-	if shown(35) then return "cannot equip" end
+	if shown(35) then return "cannot equip", {"Cannot equip"} end
 	local out = {}
 	local worn = false
 	for r = 0, 3 do
@@ -12219,7 +12289,26 @@ function stat_panel_read()
 		end
 	end
 	if #out == 0 then return nil end
-	return (worn and "equipped, " or "") .. table.concat(out, ", ")
+	return (worn and "equipped, " or "") .. table.concat(out, ", "), out
+end
+
+function access_equipment_item_review(grid, shown, state, mode)
+	if not ACCESS_ITEM_DETAILS or equip_popup_open or state ~= equip_state or (equip_due and frame < equip_due) then return end
+	local id = u16(shown)
+	local title = item_name(id)
+	if not title then return end
+	local rows = {title}
+	local description = item_desc_of(title)
+	if description then rows[#rows + 1] = description end
+	if mode == "grid" and not equip_stats_due then
+		local _, comparisons = stat_panel_read()
+		if comparisons then
+			rows[#rows + 1] = "Character comparison"
+			for _, row in ipairs(comparisons) do rows[#rows + 1] = row end
+		end
+	end
+	local key = string.pack("<I4I2",grid,id) .. state
+	ACCESS_ITEM_DETAILS:publish("equip", key, rows, frame)
 end
 
 local function read_equip_screen()
@@ -12256,6 +12345,7 @@ local function read_equip_screen()
 	local cols, rows, cx, cy = u32(b + 8), u32(b + 12), u32(b + 0x18), u32(b + 0x1C)
 	local mode = (cols == 1 and rows == 8) and "slots" or (cols == 8 and rows == 1) and "tabs" or "grid"
 	local state = mode .. cx .. "," .. cy
+	access_equipment_item_review(b, shown, state, mode)
 	-- what the highlighted thing does to the numbers, said once the top screen has caught up
 	-- (the box empties a few frames after the cursor moves and is filled again after about ten)
 	if equip_stats_due then
@@ -13445,7 +13535,24 @@ ACCESS_DETAILS = dofile(DIR .. "dq9-access-details.lua")(say)
 ACCESS_STATISTICS = access_statistics_source()
 ACCESS_DETAILS.sources[#ACCESS_DETAILS.sources + 1] = ACCESS_STATISTICS
 ACCESS_HELP = {current = function() return "help", HELP_LINES, true end}
+ACCESS_ITEM_DETAILS = dofile(DIR .. "dq9-access-item-details.lua")({
+	u8 = u8, u16 = u16, u32 = u32, inram = inram, clean = clean, cstring = cstring,
+	guest_pointer = function(pointer, length)
+		if not pointer or pointer < 0x02000000 or pointer >= 0x03000000 then return end
+		local address = 0x02000000 + ((pointer - 0x02000000) & 0x3FFFFF)
+		return inram(address, length) and address or nil
+	end,
+	enabled = function() return u8(0x02109DA4) > 1 and not pending and not fading() end,
+	equipment = function()
+		local depth = u8(0x02109DA4)
+		return depth >= 2 and depth <= 8 and u8(0x02109DAE + depth - 1) == 5 and not equip_popup_open
+	end,
+	frame = function() return frame end,
+	rarity = access_visible_item_rarity, sources = access_visible_inventory_sources,
+})
+ACCESS_DETAILS.sources[#ACCESS_DETAILS.sources + 1] = ACCESS_ITEM_DETAILS
 function access_detail_input(k)
+	ACCESS_ITEM_DETAILS.read_at = frame
 	if kb_ctrl or kb_shift then return false end
 	local pressed, held = {}, false
 	for _, name in ipairs({"Up", "Down", "Left", "Right"}) do

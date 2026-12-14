@@ -6,10 +6,11 @@ file 131289 README.txt
 file 13478 dq9-access-attributes.lua
 file 2510 dq9-access-details.lua
 file 46415 dq9-access-doors.lua
+file 4120 dq9-access-item-details.lua
 file 2526928 dq9-access-maps.bin
 file 14018 dq9-access-objects.lua
 file 681 dq9-access-statistics.lua
-file 834405 dq9-access.lua
+file 838943 dq9-access.lua
 file 873984 openal_soft.dll
 file 52950168 phonon.dll
 file 1363968 prism.dll
