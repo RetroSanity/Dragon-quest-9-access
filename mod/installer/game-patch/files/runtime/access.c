@@ -47,6 +47,8 @@ static uint32_t rd(uint32_t off, int n) {
     for (int i = 0; i < n; i++) v |= (uint32_t)g_main_ram[(off + (uint32_t)i) & (MAIN_RAM_SIZE - 1)] << (8 * i);
     return v;
 }
+#include "access-card-observers.inc"
+
 static int mm_u8(lua_State* l)  { lua_pushinteger(l, rd(ram_off(l, 1), 1)); return 1; }
 static int mm_s8(lua_State* l)  { lua_pushinteger(l, (int8_t)rd(ram_off(l, 1), 1)); return 1; }
 static int mm_u16(lua_State* l) { lua_pushinteger(l, rd(ram_off(l, 1), 2)); return 1; }
@@ -302,6 +304,10 @@ static void load_script(void) {
     reg("mainmemory", mm); reg("memory", mem); reg("joypad", jp); reg("input", in); reg("speech", sp);
     static const luaL_Reg snd[] = { { "ready", snd_ready }, { "play", snd_play }, { "engine", snd_engine }, { NULL, NULL } };
     reg("console", con); reg("event", ev); reg("emu", emu); reg("gameinfo", gi); reg("sound", snd);
+    lua_pushcfunction(L, visible_alchemy_card);
+    lua_setglobal(L, "access_visible_alchemy_card");
+    lua_pushcfunction(L, visible_recipe_vocations);
+    lua_setglobal(L, "access_visible_recipe_vocations");
     lua_pushboolean(L, 1); lua_setglobal(L, "DQIX_PC");                /* the script can tell it is the PC version */
     lua_pushstring(L, g_dir); lua_setglobal(L, "ACCESS_DIR");          /* the mod's folder, for its other files */
     g_co = lua_newthread(L);

@@ -313,7 +313,14 @@ diff --git a/runtime/menu_win32.c b/runtime/menu_win32.c
 diff --git a/tools/build-game.sh b/tools/build-game.sh
 --- a/tools/build-game.sh
 +++ b/tools/build-game.sh
-@@ -192,6 +192,7 @@
+@@ -84,2 +84,6 @@
++if [ -f tools/dq9-access-observers.py ]; then
++    $PY tools/dq9-access-observers.py build/recomp "$CODE"
++fi
++
+ # The program's icon: the game's own (the one the DS menu shows), made from the
+ # ROM like everything else, so nothing from the game is kept in this project.
+@@ -192,6 +196,7 @@
  cp skins/*.png skins/*.txt game/skins/ 2>/dev/null || true
  mkdir -p game/backdrops && cp backdrops/*.png game/backdrops/ 2>/dev/null || true   # the main menu's art (Dynamic Widescreen)
  mkdir -p game/fonts && cp fonts/* game/fonts/              # HD text (fonts/README.txt)
