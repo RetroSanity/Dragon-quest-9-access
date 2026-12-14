@@ -67,6 +67,13 @@ NEARBY_ALERTS = false          -- people and monsters coming close (true: say th
 SCENE_DESC_ON = false          -- (scene description: taken out on request; the movies are still described)
 DIR = ACCESS_DIR or (DQIX_PC and "access/" or "")   -- the mod's folder (the PC game says where it is)
 -- the mod's sounds (Mod settings, at the end of the Misc. menu; kept in dq9-access-settings.txt)
+DQ9_GROTTO = dofile(DIR .. "dq9-access-grotto.lua")
+function cue_level(cue)
+	return cue == "walk_blocked" and WALK_BEEP_VOL or BEACON_VOL
+end
+function play_cue(wave, level, x, y, z, gain, pitch)
+	if sound and level > 0 then pcall(sound.play, wave, x, y, z, gain * level / 10, pitch or 1) end
+end
 WALK_BEEP_ON = true
 WALK_BEEP_VOL = 6              -- 0 to 10
 BEACON_VOL = 8                 -- 0 to 10
@@ -217,8 +224,6 @@ end
 DLG_SPOKEN_FRAME, USER_INPUT_FRAME, LAST_SAY_FRAME, SKILL_UI_FRAME = -1000, -1000, -1000, -1000
 local function say(text, interrupt)
 	if not text or text == "" then return end
-	-- (following another player: each short walk after them goes without a word)
-	if FOLLOW and (text:find("^Walking to") or text:find("^Arrived at") or text:find("^In front of") or text == "Stopped.") then return end
 	-- (Zoom or a chimaera wing: the ship moves with you, to the water by where you arrive)
 	if SHIP_ZOOMED and (text:find("casts Zoom", 1, true) or text:lower():find("chimaera wing", 1, true)) then pcall(SHIP_ZOOMED) end
 	-- (at sea the auto walk sails)
@@ -517,6 +522,16 @@ end
 local dlg_sig = nil
 local on_new_message = nil     -- set further down: learns who you talked to
 local experience_fix = nil     -- set further down: puts the amount into "receives some experience"
+function rendered_dialogue()
+	local owner = u32(0x0210781C)
+	if not inram(owner,0x99C) or u32(owner+0x998) == 0 then return end
+	local start, finish = u32(owner+0x54), u32(owner+0x58)
+	local length = finish-start+2
+	if length < 2 or length > 1200 or not inram(start,length) then return nil,nil,true end
+	local stop = u8(finish)
+	if stop < 1 or stop > 13 or u8(finish+1) ~= 255 then return nil,nil,true end
+	return cstring(start,length),start,false
+end
 local function read_dialogue()
 	-- Cheap check first: the first bytes and the page pointers change whenever anything does
 	-- (the game also blanks the buffer for a frame between messages).
@@ -2716,20 +2731,96 @@ EVENT_SPOTS = {
 	[9108] = { {19,2,19,99,6.04,3.89,-1.45,2.29,51} },
 }
 
+-- Additional vertical bounds and gates are read from a local bake.
+do
+	local file = io.open(DIR .. "dq9-access-event-volumes.txt", "r")
+	if file then
+		local rooms, count, valid = {}, 0, true
+		for line in file:lines() do
+			count = count + 1
+			if count > 4096 or #line > 256 then valid = false break end
+			local values = {}
+			for field in line:gmatch("%S+") do
+				local number = tonumber(field)
+				local value = field == "T" or number or false
+				if (not number and field ~= "-" and field ~= "T" and field ~= "F")
+					or (number and math.abs(number) > 0xFFFFFFFF) then
+					valid = false
+					break
+				end
+				values[#values + 1] = value
+			end
+			local room = table.remove(values, 1)
+			if not valid or type(room) ~= "number" or room % 1 ~= 0 or room < 1 or room >= 0xFFFF
+				or #values < 9 or #values > 16
+				or (values[10] and type(values[10]) ~= "number") or (values[11] and type(values[11]) ~= "number")
+				or (values[10] and values[11] and values[10] > values[11]) then
+				valid = false
+				break
+			end
+			local events = rooms[room] or {}
+			rooms[room] = events
+			events[#events + 1] = values
+		end
+		file:close()
+		if valid then
+			for room, events in pairs(rooms) do EVENT_SPOTS[room] = events end
+		end
+	end
+end
+
 map_code_frame, map_code_val = -1, ""
+function grotto_navigation_room(id)
+	local room = MAPIDS[id]
+	if room and (DQ9_GROTTO.is_generated(id) or DQ9_GROTTO.is_boss_room(id)) then return room end
+end
+
 local function map_code()
-	if map_code_frame ~= frame then map_code_frame, map_code_val = frame, cstring(MAPCODE, 12) end
+	if map_code_frame ~= frame then
+		-- Sea and grotto field IDs identify the room even while the
+		-- underlying scene string is short or still belongs to the entrance.
+		local id = u16(MAPID)
+		local grotto = grotto_navigation_room(id)
+		map_code_frame = frame
+		map_code_val = id == 10000 and "O00M0000" or grotto and (grotto[1] .. "00") or cstring(MAPCODE, 12)
+	end
 	local c = map_code_val
 	if c:match("^%u%d%dM%d%d") then return c end
 	return nil
 end
+function navigation_controls_ready()
+	-- Sea steering and the grotto field mode leave both stacks empty.
+	-- A menu or event occupies one of them before taking player control.
+	local id = u16(MAPID)
+	if id == 10000 or grotto_navigation_room(id) then return u16(0x02109DA4) == 0 end
+	return u8(0x02109DA4) == 1
+end
 local function map_name()
+	local code = map_code()
+	local area = code and code:match("^(F%d%d)M")
+	local id = u16(MAPID)
+	local record = MAPIDS[id]
+	if id == 10000 and record then return record[2] end
+	if record and record[1]:match("^F%d%d$") then
+		-- A regional transition can register its destination while retaining
+		-- its incoming scene code and the previous area's HUD label.
+		local name = record[2] or AREAS[record[1]]
+		if name then return name end
+	end
+	if area and (not record or record[1]:sub(1, 3) ~= area) then return nil end
 	local n = cstring(MAPNAME, 40)
 	-- ("Tower of Trades -???": the room the game has no name for yet)
-	-- ("None": a scene with no place, the dream after the Alltrades Abbey inn, said as
-	-- "None, inside")
-	if printable(n) and clean(n) ~= "None" then return (clean(n):gsub("%s*%-%s*%?+$", "")) end
+	if printable(n) then return (clean(n):gsub("%s*%-%s*%?+$", "")) end
 	return nil
+end
+
+function multiplayer_controlled_actor()
+	if u32(0x020FEFEC) == 0 then return end
+	local id = u8(PLAYER_PTR - 8 + 0x397C)
+	if id <= 0xE8 then
+		local actor = u32(PLAYER_PTR + 4 * id)
+		if inram(actor, 0x50) and u16(actor) & 0x800 ~= 0 and u16(actor + 4) == id then return actor end
+	end
 end
 
 -- Playing together (the PC version's sessions), every press reaches the game a few frames late
@@ -2750,8 +2841,10 @@ local function player_pos()
 end
 
 -- Unit vectors for "up" and "right" on screen, in world x/z.
-local function screen_axes()
-	local px, _, pz = player_pos()
+local function screen_axes(origin)
+	local px, pz
+	if origin then px, pz = origin.x, origin.z
+	else local x, _, z = player_pos() px, pz = x, z end
 	if not px then return 0, -1, 1, 0 end
 	local cx, cz = s32(CAMERA) / 4096, s32(CAMERA + 8) / 4096
 	local ux, uz = px - cx, pz - cz
@@ -2782,13 +2875,27 @@ local function steps(n, word)
 	return n .. (n == 1 and " step " or " steps ") .. word
 end
 
-local function directions_to(tx, tz)
-	local px, _, pz = player_pos()
+local function directions_to(tx, tz, face, origin)
+	local px, py, pz
+	if origin then px, py, pz = origin.x, origin.fy, origin.z
+	else px, py, pz = player_pos() end
 	if not px then return "unknown" end
-	local ux, uz, rx, rz = screen_axes()
 	local dx, dz = tx - px, tz - pz
+	if dx * dx + dz * dz < 1.2^2 then
+		if face and face.x and face.z and py
+			and (not face.fy or math.abs(face.fy - (py - 409 / 4096)) < 0.55)
+			and (not face.y0 or py >= face.y0 - 0.12) and (not face.y1 or py <= face.y1 + 0.12) then
+			local fx, fz = face.x - px, face.z - pz
+			if fx * fx + fz * fz > 0.04^2 then
+				local bearing = math.floor((math.atan2 or math.atan)(fx, -fz) / (math.pi / 4) + 0.5) % 8
+				local names = {"north", "northeast", "east", "southeast", "south", "southwest", "west", "northwest"}
+				return "right next to you, face " .. names[bearing + 1], true
+			end
+		end
+		return "right next to you"
+	end
+	local ux, uz, rx, rz = screen_axes(origin)
 	local fwd, right = dx * ux + dz * uz, dx * rx + dz * rz
-	if math.sqrt(dx * dx + dz * dz) < 1.2 then return "right next to you" end
 	local a = steps(fwd, fwd >= 0 and "up" or "down")
 	local b = steps(right, right >= 0 and "right" or "left")
 	if a and b then
@@ -2816,35 +2923,13 @@ EXIT_NAMES = { [4107] = "stairs up to the Great Hall",       -- Observatory leve
                [4109] = "archway into the Observatory" }       -- the round hall inside level 3
 -- names for one exit in one place: "where you are (first 6 letters of the map code)|where it goes"
 EXIT_NAMES_AT = {
-	["X01M01|4103"] = "Stairs to tree 1",      -- Observatory level 1-2 outside: the stairs up to level 3 (Exterior 3)
-	["X01M02|4104"] = "Stairs to tree 2",      -- Observatory level 3 outside (map X01M02): the stairs up to Exterior 4
-	-- the Realm of the Almighty: the steps each side of the temple door go into the same hall as
-	-- the door (the door is the easy way in)
-	["X03M02|4303"] = "side steps into the Temple of the Almighty, the same hall as its door",
-	["X03M03|4304"] = "stairs up to the temple's top floor, the way on",
-	["X03M03|4302"] = "way back out to the square in front of the temple",
-	-- Gittingham Palace, the rooms off the grounds: the stairs up, and the way down to the
-	-- Oubliette, sealed by a shining barrier until King Godwyn is beaten
-	["C04M06|407"] = "stairs up to level 2",
-	-- the Realm of the Mighty's outside: each way in named for the part it leads into, and where
-	["X04M00|4408"] = "way into L2, Interior 2, up on the ledge above the doors",
-	["X04M12|4400"] = "way back out to the walled garden",
-	["X04M11|4400"] = "way out, south, to the outside high up, by the top of the long vine",
-	["X04M11|4409"] = "way down to L3, into Goreham-Hogg's big room",
-	["X04M04|4400"] = "way back outside, to the Starflight Express",
-	["X04M04|4407"] = "door into Interior 1-C, L1's other part",
-	["X04M04|4405"] = "way down to B1, Interior 1-A",
-	["X04M04|4406"] = "way down to B2, Interior 1-B",
-	["X04M04|4408"] = "stairs up to L2, Interior 2, from L1's upper part",
-	["X04M00|4409"] = "way into L3, Interior 3, high up",
-	["X04M00|4410"] = "way into L4, Interior 4, higher still",
-	["X04M00|4411"] = "way into L5, Interior 5, near the top",
-	["X04M00|4412"] = "way into the room off the walled garden, at the bottom of the long vine",
-	["X04M00|4413"] = "way into L6, Interior 7, at the top, by the long vine",
-	["C04M01|400"] = "front door, out to the palace entrance",
-	["C04M04|403"] = "door back to the West part",
-	["C04M04|402"] = "door back to the East part",
-	["C04M06|8701"] = "way down to the Oubliette, sealed by a shining barrier until King Godwyn is beaten",
+	-- The Observatory after the attack uses a different scene and room IDs.
+	["X01M01|4103"] = "stairs up toward the world tree, via Level 3",
+	["X01M03|4104"] = "stairs up to the world tree",
+	["X05M01|4503"] = "stairs up toward the world tree, via Level 3",
+	["X05M03|4504"] = "stairs up to the world tree",
+	["X05M01|4507"] = "stairs up to the Great Hall",
+	["X05M05|4507"] = "stairs up to the Great Hall",
 	["M08M05|1808"] = "stairs down to the secret shop, in the item shop's shut-off back room (the shop's upper door outside, with the Ultimate Key)",
 }
 -- names for one door in one place, as for exits above
@@ -2852,78 +2937,18 @@ DOOR_LABELS_AT = { ["T01|9001"] = "tower door, it opens with the Bow party trick
 	-- Dourbridge's item shop: its back room, with the door up to the bridge and the stairs down to
 	-- the secret shop, is shut off from the shop; it is reached by the upper door outside, which
 	-- the Ultimate Key opens
-	-- the Starflight Express' front carriage: its back door says Mountain Pass (where the train
-	-- once lay) but leads to carriage 3
-	["S14M01|5101"] = "door to the back carriage",
-	-- Gittingham Palace: the throne room door, which Goresby-Purrvis guards
-	["C04|409"] = "door to the throne room, guarded by Goresby-Purrvis",
-	["C04|407"] = "door into level 2's walled in middle walkway, with stairs up to level 3",
-	["X04|4404"] = "left door, into L1, Interior 1: the way in",
-	["X04M02|4419"] = "door back into Disc 5, at the top of the roof",
-	["X04M22|4423"] = "middle door, into the palace at the summit: the way on",
-	["X04M22|4424"] = "door high up, to the palace's top floor, where Corvus is (you get there from inside)",
-	["X04M12|4400"] = "door out to the front, the right door of the two: the shortcut back towards the Starflight, it opens from this side",
-	-- (open once you have been out through it from the room behind it)
-	["X04|4412"] = function()
-		local ok, l = pcall(door_lock, u16(MAPID), door_gids_at(6.2, -20.0, 0.6))
-		if ok and l then return "right door, locked: you open it from inside later, as a shortcut" end
-		return "right door, the shortcut, open now: into the room off the walled garden, and through it to the garden"
-	end,
-	["X04|6401"] = "door back into the Starflight Express",
-	["S14M01|4504"] = "door out of the train, onto the Observatory's top floor",
 	["M08M05|1800"] = "door up to the bridge, in the shop's shut-off back room; that is reached by the shop's upper door outside, which opens with the Ultimate Key" }
 -- names for exits told apart by where they are, for maps with several exits that the game's
 -- names cannot tell apart ("exit outside" three times on Tywll Cave's 2nd floor):
 -- map code (first 6 letters) -> { x, z, name }, the nearest within 3 steps
 EXIT_NAMES_XY = {
-	X04M01 = { { -2.9, -44.1, "way back into L6, at the foot of the ladder: the way on, back in at the bottom" },
-	           { 6.1, -44.9, "way back into L6, upstairs, north east" } },
-	X04M22 = { { -7.8, -75.4, "way into the palace, up on the west side, on the ledge by the top door" },
-	           { 7.0, -75.4, "way into the palace, up on the east side, on the ledge by the top door" },
-	           { 0.0, -50.0, "exit back down to Disc 7" } },
-	X04M13 = { { 9.5, -31.5, "exit outside, north east, upstairs: the way on, to the blue stairs and Hootingham-Gore" },
-	           { -0.3, 4.2, "exit outside, south, to the red vine and its blue chest" },
-	           { 19.1, -14.5, "exit back out to the top of the long vine, east" } },
-	X04M10 = { { 11.2, 8.9, "way down to L3, the nearer one, by the south entrance" },
-	           { 14.0, -15.1, "way down to L3, north east corner" },
-	           { 13.0, 17.5, "way out, south east, to the ledge outside" },
-	           { -15.0, 17.0, "way out, south west, to the ledge outside" } },
-	X04M04 = { { -13.4, -29.0, "door into Interior 1-C, on top of the raised block west of the fork" },
-	           { -25.9, -28.4, "door into Interior 1-C, far west" },
-	           { -20.1, -38.4, "door into Interior 1-C, north west" },
-	           { -15.2, -45.0, "door into Interior 1-C, north, high up" },
-	           { -27.9, -9.4, "way down to B1, Interior 1-A, the lower one" },
-	           { -30.7, -15.5, "way into B1, Interior 1-A, the upper one" } },
-	X04M00 = { { 6.0, -28.5, "way into L3, Interior 3, the lower of its two, high up" },
-	           { 10.4, -33.0, "way into L3, Interior 3, the upper of its two" },
-	           { -0.5, -34.3, "way into L4, Interior 4, the east one of its two, higher still" },
-	           { -4.7, -37.0, "way into L4, Interior 4, the west one of its two, higher still" } },
-	C04M09 = { { 0.2, 10.5, "way back down to the top of the palace grounds, where Goresby-Purrvis stood" } },
-	C04M08 = { { 0.0, 1.7, "stairs down to level 2's middle walkway, the way round to the ramparts and level 2's middle door" },
-	           { 6.3, -3.4, "stairs down to level 2's north side, in the walled off part of level 3 with the bookshelves; the main part of level 3 does not reach them" },
-	           { -7.4, 8.1, "way out onto the raised middle of the palace grounds, west side, up towards the throne room" },
-	           { 7.4, 8.2, "way out onto the raised middle of the palace grounds, east side, up towards the throne room" } },
-	C04M06 = { { -10.6, 11.9, "way out to the palace grounds' west yard" },
-	           { 10.7, 12.0, "way out to the palace grounds' east yard" },
-	           { 1.6, -19.0, "stairs up to level 2, to the room behind its middle door" },
-	           { 12.1, -8.7, "stairs up to level 2, by the healing light" } },
-	C04M07 = { { 6.5, -8.4, "stairs up to level 3's walled off bookshelf room (recipes), which leads nowhere else" },
-	           { 0.0, 2.0, "stairs up to level 3, in the middle" },
-	           { 8.6, -3.6, "stairs down to level 1, by the healing light" },
-	           { -0.1, -13.3, "stairs down to level 1's middle, by the priest and the way down to the Oubliette" },
-	           { 0.0, 14.5, "door out south, onto the palace grounds' walkway, the way round to the ramparts" },
-	           { -13.5, -3.0, "way out west, onto the west rampart" },
-	           { 13.5, -3.0, "way out east, onto the east rampart, towards the seed of skill chest" } },
-	C04M04 = { { -10.6, 4.3, "stairs up to North level 2's west side, which does not reach the bookshelf" },
-	           { 10.6, 4.3, "stairs up to North level 2's east side, where the bookshelf is" } },
-	C04M05 = { { 0.8, 5.2, "hole in the floor in the middle: drop through it, down into the walled middle of the North part, among its six chests" },
-	           { -13.0, 6.3, "stairs down to the North part's west half" },
-	           { 12.8, 6.4, "stairs down to the North part's east half" },
-	           { -21.0, 16.2, "door out onto the outer west rampart, which leads only to the roof chest" } },
-	C04 = { { -10.4, 7.1, "passage on the ground, into the west room off the palace grounds" },
-	        { 10.6, 7.1, "passage on the ground, into the east room off the palace grounds" },
-	        { -11.4, -4.5, "passage up on the west rampart, into level 2" },
-	        { 11.4, -4.5, "passage up on the east rampart, into level 2" } },
+	F28 = { { 6.449, -33.801, "east entrance to the Wyrmward bridge" },
+	        { -14.037, -4.488, "west entrance to the Wyrmward bridge" } },
+	S15 = { { 9.0, -21.0, "Wormwood Canyon, east bank" },
+	        { -7.5, 15.0, "Wormwood Canyon, west bank" } },
+	D03M01 = { { 10.31, -1.82, "roof entrance to the eastern tower" } },
+	D03M04 = { { -1.958, -2.942, "stairs out to the eastern tower roof" },
+	           { -1.862, 4.355, "ground-floor exit to Brigadoom" } },
 	M07 = { { 14.2, -16.65, "door to the north east house, where the slime is" },
 	        { 16.8, -16.7, "stairs down to the cellar, beside the north east house" },
 	        { 0.5, -1.56, "doorway by the big stone tree" },
@@ -2966,12 +2991,73 @@ EXIT_NAMES_XY = {
 	           { -2.5, 31.4, "exit outside, to the steps up from the shore" },
 	           { -1.8, -17.4, "opening into a side cave, north" },
 	           { -10.1, -24.0, "opening up the stairs into a side cave, north west" } },
-	D06M03 = { { 3.2, 17.9, "exit back to the 1st floor" }, { -6.7, 16.4, "exit back to the 1st floor" } },
+	D06M03 = { { 3.2, 17.9, "exit back to the 1st floor, through the north opening" }, { -6.7, 16.4, "exit back to the 1st floor, through the north-west stairs" } },
 	D06M04 = { { 19.2, 24.0, "exit outside, to the east end of the ledge" },
 	           { -7.2, 29.0, "exit outside, to the west end of the ledge" },
 	           { 22.1, -11.4, "stairs down to the far side of the cave, the way on" } },
 	D06M05 = { { 11.7, 32.7, "exit back into the 2nd floor" },
 	           { 5.5, -24.3, "stairs up to Cuddiedig Cliff, where Lleviathan is" } },
+	-- The lower Realm exterior and main hall each lead to several heights
+	-- of the same room. Use the original placement to distinguish the exits.
+	X04 = {
+		{-3.30, -30.10, "stairs back to Interior 2"},
+		{6.00, -28.50, "stairs onward into Interior 3, lower entrance"},
+		{10.40, -33.00, "stairs back to Interior 3 from the red-chest ledge"},
+		{-0.50, -34.30, "east stairs into Interior 4, main section"},
+		{-4.65, -36.96, "west stairs into Interior 4, isolated landing by the blue chest bridge"},
+		{2.30, -36.10, "stairs into Interior 5, the island with treasure chests"},
+		{7.11, -41.40, "stairs into Interior 7, the upper treasury"},
+		{13.20, -11.00, "passage to Interior 6, by the ground-level red chest"},
+		{0, -21, "entrance to Interior 1, the main route"},
+		{6.20, -20.00, "door to Interior 6, the shortcut"},
+	},
+	X04M04 = {
+		{-27.89, -9.39, "lower west stairs to Interior 1-A, the basement"},
+		{-25.45, -4.96, "stairs down to Interior 1-B, a side treasury"},
+		{-30.70, -15.50, "upper west stairs to Interior 1-A, the basement"},
+		{-25.82, -28.38, "lower west passage to the side annex, Interior 1-C"},
+		{-13.40, -29.00, "middle passage to the side annex, Interior 1-C"},
+		{-15.20, -45.00, "upper north passage to the side annex, Interior 1-C"},
+		{-20.15, -38.31, "far west passage to the side annex, Interior 1-C"},
+		{0, -58, "north stairs onward to Interior 2, beyond the light bridges"},
+		{0.50, 0, "south exit back to the lower exterior"},
+	},
+	X04M05 = {
+		{0, 5, "stairs to the lower main hall, Interior 1"},
+		{-13.80, -16.20, "stairs down to Interior 1-B, the side treasury"},
+		{-12.25, -43.75, "stairs up to the upper main hall, Interior 1"},
+	},
+	X04M06 = {
+		{0, 4.50, "stairs back to the lower main hall, Interior 1"},
+		{-15.12, -15.70, "stairs up to Interior 1-A, the basement"},
+	},
+	X04M07 = {
+		{-11.70, 35.00, "south exit back to the lower main hall"},
+		{7.30, 28.20, "southeast exit to the main hall's raised west chest"},
+		{10.20, -25.40, "north exit to the upper main hall"},
+		{0.40, -1.50, "middle exit to the far west aisle of the main hall"},
+	},
+	X04M08 = {
+		{0, 3, "stairs back to Interior 1"},
+		{-10.80, 41.50, "stairs onward to the exterior ledge and its next light"},
+	},
+	X04M09 = {
+		{0, 16, "stairs back to the lower exterior ledge"},
+		{19.60, 16, "east stairs to the red-chest ledge outside"},
+		{-18.90, 4.22, "southwest passage onward to Interior 4"},
+		{-20.10, -12.20, "northwest passage onward to Interior 4"},
+		{0, -13.65, "north stairs to Interior 5, the island with treasure chests"},
+	},
+	X04M10 = {
+		{11.18, 8.90, "east passage back to Interior 3"},
+		{14, -15.10, "northeast passage back to Interior 3"},
+		{13.04, 17.50, "east stairs out to the high exterior and blue chest bridge"},
+		{-15, 17, "west stairs out toward the blue chest and next light bridge"},
+	},
+	X04M11 = {
+		{0, 54, "south exit to the Realm of the Mighty exterior"},
+		{0.3, -26.37, "north stairs back to Interior 3"},
+	},
 	-- the Tower of Trades: seven floors, then the Ceremonial Chamber
 	T01M01 = { { -12.5, -15.7, "stairs up to the 2nd floor, north west" },
 	           { 12.5, -15.7, "stairs up to the 2nd floor, north east" },
@@ -2990,102 +3076,12 @@ EXIT_NAMES_XY = {
 	T01M07 = { { 0.0, 0.4, "stairs down to the 6th floor" },
 	           { 0.0, -21.0, "shining gate to the Ceremonial Chamber, where the boss is, north" } },
 	T01M08 = { { 0.0, 9.0, "exit back to the 7th floor" } },
-	-- Gleeba's Mirage Mahal: floor 1 (the ground floor), floor 2, and floor 3, the dome on the
-	-- roof; the outside part has the front terrace (by floor 2's south door) and the roof
-	C02 = { { 0.0, -17.1, "Mirage Mahal's main door, into floor 1" },
-	        { -10.6, -28.7, "Mirage Mahal's upper door, west, into floor 2" }, { 10.6, -28.7, "Mirage Mahal's upper door, east, into floor 2" } },
-	C02M02 = { { 10.9, 0.0, "stairs up to floor 2, east" }, { -10.8, 0.0, "stairs up to floor 2, west" } },
-	C02M04 = { { -4.8, -29.0, "way down into the dried-up well" } },
-	C02M05 = { { 10.0, 3.1, "stairs down to floor 1, east" }, { -9.8, 2.6, "stairs down to floor 1, west" },
-	           { 0.0, 6.3, "stairs up to floor 3, the dome" },
-	           { 14.0, 13.3, "way out to the front terrace, east" }, { -14.0, 13.4, "way out to the front terrace, west" },
-	           { 14.2, 3.0, "stairs up to the roof, east" }, { -14.2, 3.0, "stairs up to the roof, west" } },
-	C02M01 = { { 0.0, -27.0, "south door into the dome, floor 3" },
-	           { 0.0, -34.9, "north door into the dome, to the room with the red chest" },
-	           { 10.5, -29.0, "way back in from the terrace to floor 2, east" }, { -10.5, -29.0, "way back in from the terrace to floor 2, west" },
-	           { 10.6, -33.0, "stairs down from the roof to floor 2, east" }, { -10.6, -33.0, "stairs down from the roof to floor 2, west" } },
-	C02M07 = { { 0.0, 6.8, "south door out to the roof" }, { 0.0, -6.2, "north door out to the roof" },
-	           { 0.0, 3.0, "stairs down to floor 2" } },
-	C02M15 = { { 0.0, -5.2, "jump into the well, down to the Plumbed Depths" } },
-	-- the Plumbed Depths (D08), under Gleeba: B1's upper part, through the ghost king's room
-	-- (in by its roof, out by its south door) to B1's lower part, up the ladder to the stairs
-	-- down to B2, down the ladder in B2's hole to B3, where the Queen and the boss are
-	D08M02 = { { 1.4, 12.2, "way back up to the dried-up well" }, { 1.4, -15.2, "way on, north, into B1" } },
-	D08M03 = { { -16.0, 15.5, "way back south, to the start" },
-	           { 0.6, -0.9, "stairs up onto the roof of the ghost king's room, and down into it, the way on" },
-	           { -3.5, -17.1, "stairs down to B2, the way on, at the top of the ladder" } },
-	D08M04 = { { 1.7, -5.7, "stairs back up to the roof" } },
-	D08M07 = { { -13.2, 4.8, "stairs down, west, to the graves and a chest" } },
-	D08M08 = { { 14.0, -1.0, "stairs back up to the jail" } },
-	D08M05 = { { 1.9, 17.9, "stairs back up to B1" } },
-	-- Swinedimples Academy (M11): the grounds, the school hall and corridor to the west, the
-	-- main building (floors 1 and 2, the chapel behind it, a small room on its roof), and the
-	-- dormitory to the east (the cafeteria, floors 2 and 3)
-	M11 = { { 0.0, 39.5, "way out of the Academy, to the fields" } },
-	M11M01 = { { -38.2, 36.0, "way out to the Academy grounds" } },
-	M11M02 = { { -25.5, -7.0, "way east, to the main building" }, { -38.0, 13.5, "way west, to the school hall" } },
-	M11M03 = { { 0.0, 20.4, "front door, out to the Academy grounds" },
-	           { -5.0, -14.0, "stairs up to floor 2, west" }, { 5.0, -14.0, "stairs up to floor 2, east" } },
-	M11M04 = { { 0.0, -15.0, "way out of the chapel, to the main building" } },
-	M11M05 = { { -7.0, -14.2, "stairs down to floor 1, west" }, { 7.0, -14.2, "stairs down to floor 1, east" },
-	           { 1.2, -14.5, "stairs up to the small room on the roof" } },
-	M11M06 = { { 0.0, -0.5, "stairs down to the main building, floor 2" } },
-	M11M07 = { { 3.5, -8.0, "stairs up to the dormitory, floor 2" }, { 3.0, 12.5, "way out to the Academy grounds" } },
-	M11M08 = { { 1.5, -7.8, "stairs down to the cafeteria" }, { 4.5, -5.4, "stairs up to floor 3" } },
-	D13M01 = { { 12.2, -17.4, "stairs down to B2, the way on" }, { 18.0, 21.0, "stairs back up to the Academy, by the grave" } },
-	D13M02 = { { 19.1, -16.7, "stairs back up to B1" }, { 4.2, 9.6, "open door in the wall past the beds, to the classroom, where the boss is" } },
-	D13M03 = { { 4.1, 12.8, "way back out to B2" } },
-	M11M09 = { { 0.5, 0.6, "stairs down to the dormitory, floor 2" }, { 0.0, 5.2, "way out, onto the grounds' upper level by the dormitory" } },
 }
--- ladders that lead to another floor though the game counts them as part of this one (the
--- Plumbed Depths' ladder down the hole on B2 takes you to B3): map code -> { x, z, height of
--- the end you start at, name }. They are listed with the exits; the other end is left out.
-LADDER_EXITS = {
-	D08M05 = { { 0.0, -7.2, 0.5, "ladder down the hole to B3, the way on" } },
-	D08M06 = { { 0.0, 14.0, 0.1, "ladder back up to B2" } },
-}
--- names for doors told apart by where they are, as for exits above
-DOOR_NAMES_XY = {
-	C04M07 = { { 0.0, -6.3, "middle door, behind a shining barrier until King Godwyn is beaten: the way down to the Oubliette" } },
-	C02M02 = { { 0.0, 26.3, "main door, out to Gleeba" }, { 0.0, -6.0, "door north, to the back hall with the way down to the dried-up well" },
-	           { -14.2, -13.1, "side room door, west" }, { 14.2, -13.0, "side room door, east" } },
-	C02M03 = { { -14.1, -13.5, "door back to floor 1's hall" }, { 14.1, -13.5, "door back to floor 1's hall" } },
-	C02M04 = { { 0.0, -7.0, "door back to floor 1's hall" } },
-	C02M05 = { { 0.0, 16.7, "door south, out to the front terrace" },
-	           { -10.1, -12.5, "west room door" }, { 10.1, -12.5, "east room door" } },
-	C02M06 = { { -10.2, -13.6, "door back to floor 2's hall" }, { 10.1, -13.7, "door back to floor 2's hall" } },
-	C02M01 = { { 0.0, -23.0, "door from the front terrace into floor 2" } },
-	D08M03 = { { -2.3, 5.0, "ghost king's room, south door" }, { -8.6, -11.1, "purple door to the jail" } },
-	D08M04 = { { -2.5, 5.0, "south door, out to B1's lower part, the way on" } },
-	D08M07 = { { 3.5, 8.6, "door back out to B1" } },
-	M11 = { { 21.0, 21.0, "dormitory door, to the cafeteria" }, { 21.2, 11.0, "dormitory's upper door, to floor 3" },
-	        { 0.0, -1.6, "main building's front door" }, { -18.5, 15.6, "school hall door" },
-	        { 0.0, 32.6, "Academy gate" }, { -2.3, -7.3, "door into the small room on the main building's roof" } },
-	M11M01 = { { -38.2, 14.0, "door to the corridor and the main building" } },
-	M11M03 = { { -25.4, -7.0, "door west, to the corridor and the school hall" }, { 0.0, -12.0, "chapel door, north" } },
-	M11M06 = { { -3.2, 4.6, "door out onto the main building's roof" } },
-}
--- places whose exit names are written for each floor's own code, never borrowed from the file
--- the floors share
-OWN_FLOOR_NAMES = { C04 = true }
-function door_name_xy(x, z)
-	local saved = EXIT_NAMES_XY
-	EXIT_NAMES_XY = DOOR_NAMES_XY
-	local ok, nm = pcall(exit_name_xy, x, z)
-	EXIT_NAMES_XY = saved
-	return ok and nm or nil
-end
 function exit_name_xy(x, z)
 	-- (by the floor's own code first: the file's can be shared by several floors)
 	local here = here_map_code()
 	local list = here and EXIT_NAMES_XY[here:sub(1, 6)]
-	if not list then
-		local own = here
-		here = map_code()
-		list = here and EXIT_NAMES_XY[here:sub(1, 6)]
-		-- (not another floor of a place whose names go by each floor's own code)
-		if list and own and OWN_FLOOR_NAMES[own:sub(1, 3)] and here:sub(1, 6) ~= own:sub(1, 6) then list = nil end
-	end
+	if not list then here = map_code() list = here and EXIT_NAMES_XY[here:sub(1, 6)] end
 	-- (the outside of a place, "M07M0000" in memory: listed under its bare code, "M07")
 	if not list then
 		local m = MAPIDS[u16(MAPID)]
@@ -3103,10 +3099,6 @@ function exit_name_here(id)
 	local own = here_map_code()
 	if own and EXIT_NAMES_AT[own:sub(1, 6) .. "|" .. id] then return EXIT_NAMES_AT[own:sub(1, 6) .. "|" .. id] end
 	local here = map_code()
-	-- (not another floor of a place listed in OWN_FLOOR_NAMES: Gittingham Palace's floors all
-	-- share the file C04M01, and the throne room's way down was called the entrance hall's
-	-- front door)
-	if here and own and OWN_FLOOR_NAMES[own:sub(1, 3)] and here:sub(1, 6) ~= own:sub(1, 6) then return nil end
 	return here and EXIT_NAMES_AT[here:sub(1, 6) .. "|" .. id]
 end
 -- the door into a named room of a building: "Princess" is the Princess's room
@@ -3130,22 +3122,16 @@ function tidy_floor(name, door)
 	if door and name:match(".+ Lv 1$") then return (name:gsub(" Lv 1$", "")) end
 	return (name:gsub("(.+) Lv (%d+)$", "%1, floor %2"):gsub("(.+) B1$", "%1, basement"))
 end
--- the Realm of the Mighty's parts all share its name ("exit to Realm of the Mighty"): say which
--- floor, as the game's own place names do ("L4, Interior 4"), so the walkthrough can name them
-X04_FLOORS = { [4400] = "outside", [4404] = "L1, Interior 1", [4405] = "B1, Interior 1-A", [4406] = "B2, Interior 1-B",
-	[4407] = "L1's other part, Interior 1-C", [4408] = "L2", [4409] = "L3", [4410] = "L4", [4411] = "L5",
-	[4412] = "the room off the walled garden", [4413] = "L6",
-	[4403] = "the stairs of light", [4414] = "Disc 1", [4416] = "Disc 2", [4417] = "Disc 3", [4418] = "Disc 4", [4419] = "Disc 5", [4420] = "Disc 6", [4421] = "Disc 7",
-	[4422] = "the outside of the palace at the summit", [4423] = "the palace at the summit", [4424] = "the palace's top floor, where Corvus is" }
 local function door_name(id, kind)
-	if kind == 0 and exit_name_here(id) then return exit_name_here(id) end
-	local cur = MAPIDS[u16(MAPID)]
-	local curc = ((cur and cur[1]) or map_code() or "")
-	if X04_FLOORS[id] and curc:sub(1, 3) == "X04" and (kind == 0 or not DOOR_LABELS_AT[curc:sub(1, 6) .. "|" .. id]) then
-		local f = X04_FLOORS[id]
-		if f == "outside" then return kind == 1 and "door outside" or "exit outside" end
-		return (kind == 1 and "door to " or "exit to ") .. f
+	-- The rear door keeps its authored Mountain Pass ID even when the
+	-- scenario sends the party to Carriage 3. Name the physical door.
+	if kind == 1 and id == 5101 and u16(MAPID) == 6401 then return "Rear carriage door" end
+	if kind == 1 and (id == 4107 or id == 4507) then return "door to the Great Hall" end
+	if kind == 1 and u16(MAPID) == 4400 then
+		if id == 4404 then return "door to Interior 1, the main route" end
+		if id == 4412 then return "door to Interior 6, the shortcut" end
 	end
+	if kind == 0 and exit_name_here(id) then return exit_name_here(id) end
 	local m = MAPIDS[id]
 	local name = (m and m[2]) or learned[id]
 	if name and (not m or #m[1] > 3) then name = tidy_floor(name, kind == 1) end
@@ -3212,7 +3198,6 @@ local function door_name(id, kind)
 	do
 		local mm = MAPIDS[u16(MAPID)]
 		local dn = DOOR_LABELS_AT[((mm and mm[1]) or map_code() or ""):sub(1, 6) .. "|" .. id]
-		if type(dn) == "function" then local okd, v = pcall(dn) dn = okd and v or nil end
 		if dn then return dn end
 	end
 	-- a part of a building with a name of its own after the dash ("Interior Lv 2 - Princess",
@@ -3251,21 +3236,59 @@ function door_name_plain(id, kind, name)
 	end
 	return name .. " door"
 end
-function door_gimmick_near(x, z, id, y0, y1)
+-- The inn lift owns its original doorway action. The separate dialogue
+-- actor is placed beyond the lift panel and supplies the game's prompt.
+function inn_lift_role(room)
+	if room >= 50101 and room <= 50401 and room % 100 == 1 then
+		return 207, room == 50101 and 6 or room == 50301 and 5 or 4, 50108
+	end
+	if room == 50108 then return 207, 6 end
+	if room >= 50501 and room <= 50523 then return 200 + room % 100, 4 end
+end
+function door_interaction_volume(g)
+	-- The field's kind-2 selector uses this actor's box and facing separately.
+	local x, y, z = s32(g + 8) / 4096, s32(g + 0x0C) / 4096, s32(g + 0x10) / 4096
+	local w, h, d = s32(g + 0x14) / 8192, s32(g + 0x18) / 8192, s32(g + 0x1C) / 8192
+	if w <= 0 or h <= 0 or d <= 0 then return end
+	local heading, angle = u16(g + 0x20), u16(g + 0x22)
+	local flags = u16(g + 0x2E)
+	if heading >= 0x8000 then heading = heading - 0x10000 end
+	if angle >= 0x8000 then angle = angle - 0x10000 end
+	local _, walks
+	if motion_links_for then _, walks = motion_links_for(u16(MAPID), u16(g + 0x30), g, true) end
+	return { x = x, z = z, x0 = x - w, x1 = x + w, y0 = y - h, y1 = y + h, z0 = z - d, z1 = z + d,
+		sine = math.sin(angle / 4096), cosine = math.cos(angle / 4096),
+		nx = math.sin(heading / 4096), nz = math.cos(heading / 4096),
+		both_sides = flags & 0x100 ~= 0, marker = g,
+		verified_walks = walks }
+end
+function same_room_door_flags(d)
+	local g = d.same_room_door and d.door_volume and d.door_volume.marker
+	if not g then return end
+	local base, count = u32(GIMMICK_PTR), u32(GIMMICK_COUNT)
+	if count <= 200 and g >= base and g < base + count * 0x74 and (g - base) % 0x74 == 0
+		and inram(g, 0x74) and u32(g + 4) == 2 and u16(g + 0x30) == d.id
+		and s32(g + 8) / 4096 == d.x and s32(g + 0xC) / 4096 == d.fy and s32(g + 0x10) / 4096 == d.z then
+		return u16(g + 0x2E)
+	end
+end
+function door_gimmick_near(x, z, id, y0, y1, reach)
+	reach = reach or 2
 	local base, n = u32(0x020FB480), u32(0x020FB484)
-	if n == 0 or n > 200 or not inram(base, n * 0x74) then return id == nil end
+	if n == 0 or n > 200 or not inram(base, n * 0x74) then return false end
+	local best, best_d
 	for k = 0, n - 1 do
 		local g = base + k * 0x74
-		-- (asked with the exit's heights: only a door at that height; the Gortress' tower has
-		-- the cells' door at the bottom right under the way in at the top)
-		local gy = s32(g + 0x0C) / 4096
-		if u32(g + 4) == 2 and math.abs(s32(g + 8) / 4096 - x) < 2 and math.abs(s32(g + 0x10) / 4096 - z) < 2
-			and (not y0 or (gy > y0 - 1 and gy < y1 + 0.5)) then
-			-- (asked with a map: only a door that leads there)
-			-- (also says where the door itself stands)
-			if id == nil or u16(g + 0x30) == id then return true, s32(g + 8) / 4096, s32(g + 0x10) / 4096 end
+		if u32(g + 4) == 2 and (id == nil or u16(g + 0x30) == id) then
+			local gx, gy, gz = s32(g + 8) / 4096, s32(g + 0x0C) / 4096, s32(g + 0x10) / 4096
+			if (not y0 or (gy >= y0 - 0.65 and gy <= y1 + 0.65))
+				and math.abs(gx - x) < reach and math.abs(gz - z) < reach then
+				local d = (gx - x)^2 + (gz - z)^2
+				if not best or d < best_d then best, best_d = g, d end
+			end
 		end
 	end
+	if best then return true, s32(best + 8) / 4096, s32(best + 0x10) / 4096, door_interaction_volume(best) end
 	return false
 end
 doors_cache = { frame = -1000, id = -1, list = nil, town = nil, town_frame = -1000 }
@@ -3278,11 +3301,282 @@ local function doors()
 	if #list == 0 and doors_cache.list and #doors_cache.list > 0 and doors_cache.id == id
 		and (in_battle() or frame - (battle_seen_frame or -1000) < 300) then return doors_cache.list end
 	if stairs_mark then pcall(stairs_mark, list) end
+	local generated = DQ9_GROTTO.current
+	if generated and generated.id == id and generated.stairs then
+		for _, door in ipairs(list) do
+			local label = DQ9_GROTTO.stair_label(generated.stairs, door.x, door.z)
+			if label then door.label, door.grotto_stair = label, door.kind == 0 end
+		end
+	end
 	doors_cache.list, doors_cache.id, doors_cache.frame = list, id, frame
 	return list
 end
+do
+local motion_links, verified_walks, motion_sections
+local function chest_walk_key(x, y, z)
+	return "chest:" .. x .. ":" .. y .. ":" .. z
+end
+local function decode_motion_revisions(revisions)
+	local layouts, consumed = {}, 0
+	for revision in revisions:gmatch("%x+") do
+		if #revision > 128 * 28 or #revision % 28 ~= 0 then return end
+		local signature = revision:gsub("%x%x", function(pair) return string.char(tonumber(pair, 16)) end)
+		layouts[signature], consumed = true, consumed + #revision + 1
+	end
+	if consumed == #revisions + 1 then return layouts end
+end
+local function read_verified_walk(line, revision_ids)
+	local hold_tag, room, key, revisions, points = line:match("^([WH]) (%d+) (%S+ %S+ %S+ %S+ %S+ %S+ %S+ %S+) ([%x,@]+) (.+)$")
+	local pose
+	if line:sub(1, 2) == "C " then
+		local x, y, z
+		room, x, y, z, revisions, points = line:match("^C (%d+) (%-?%d+) (%-?%d+) (%-?%d+) ([%x,@]+) (.+)$")
+		if not room or math.max(math.abs(x), math.abs(y), math.abs(z)) >= 4096000 then return end
+		key = chest_walk_key(x, y, z)
+	elseif line:sub(1, 2) == "D " then
+		room, revisions, points = line:match("^D (%d+) ([%x,@]+) (.+)$")
+		key = "suite_departure"
+	elseif line:sub(1, 2) == "E " then
+		local event
+		room, event, revisions, points = line:match("^E (%d+) (%d+) ([%x,@]+) (.+)$")
+		if not event or tonumber(event) >= 65536 then return end
+		key = "event:" .. event
+	elseif not room then
+		local id, x, y, z
+		room, id, x, y, z, revisions, points = line:match("^A (%d+) (%d+) (%-?%d+) (%-?%d+) (%-?%d+) ([%x,@]+) (.+)$")
+		if not id or tonumber(id) > 255 or math.max(math.abs(x), math.abs(y), math.abs(z)) >= 4096000 then return end
+		key, pose = "actor:" .. id, {x / 4096, y / 4096, z / 4096}
+	end
+	room = tonumber(room)
+	if not room or room >= 65536 then return end
+	local origin_radius
+	if points:sub(1, 1) == "@" then
+		local fixed_radius
+		fixed_radius, points = points:match("^@(%d+) (.+)$")
+		fixed_radius = math.tointeger(fixed_radius)
+		if not fixed_radius or fixed_radius < 1 or fixed_radius > math.floor(0.24 * 4096) then return end
+		origin_radius = fixed_radius / 4096
+	end
+	-- A path can qualify in several native layouts, such as when an
+	-- unrelated panel opens outside the route. Keep each exact identity.
+	local layouts
+	if revisions:sub(1, 1) == "@" then
+		local known = revision_ids[room]
+		layouts = known and known[revisions:match("^@(%d+)$")]
+	else
+		layouts = decode_motion_revisions(revisions)
+	end
+	if not layouts then return end
+	local values = {}
+	for token in points:gmatch("%S+") do
+		local value = math.tointeger(token)
+		if not value or math.abs(value) >= 4096000 or #values >= 1536 then return end
+		values[#values + 1] = value
+	end
+	if #values < 6 or #values % 3 ~= 0 then return end
+	local path = {}
+	for i = 1, #values, 3 do
+		path[#path + 1] = {values[i] / 4096, values[i + 2] / 4096, (values[i + 1] - 409) / 4096}
+	end
+	if hold_tag == "H" then key = "hold:" .. key end
+	local rooms = verified_walks[room] or {}
+	verified_walks[room] = rooms
+	local paths = rooms[key] or {}
+	rooms[key] = paths
+	if #paths < 16 then
+		paths[#paths + 1] = {layouts = layouts, points = path, pose = pose, origin_radius = origin_radius}
+	end
+end
+local function read_verified_ladder(line)
+	local parts = {}
+	for value in line:sub(3):gmatch("%S+") do
+		parts[#parts + 1] = #parts == 1 and value or math.tointeger(value) or math.huge
+	end
+	if #parts ~= 13 then return end
+	local room, signature, kind, id, x, y, z, sx, sy, sz, bottom, top, entry = table.unpack(parts)
+	local layouts = decode_motion_revisions(signature)
+	if not layouts or room < 1 or room > 65535 or bottom < 1 or bottom > 65535 or top < 1 or top > 65535
+		or bottom == top or (entry ~= bottom and entry ~= top)
+		or math.max(math.abs(x), math.abs(y), math.abs(z), math.abs(sx), math.abs(sy), math.abs(sz)) >= 4096000
+		or not (kind == 1 and id == 0 or (kind == 0 or kind == 2) and id >= 1 and id <= 65535) then return end
+	local records = verified_walks[room] or {}
+	verified_walks[room] = records
+	local choices = records.ladder_choices or {}
+	if #choices < 64 then
+		choices[#choices + 1] = {layouts = layouts, kind = kind, id = id, x = x / 4096, y = y / 4096,
+			z = z / 4096, sx = sx / 4096, sy = sy / 4096, sz = sz / 4096, bottom = bottom, top = top, entry = entry}
+		records.ladder_choices = choices
+	end
+end
+
+local function load_motion_records(data, room)
+	local revision_ids = {}
+	for line in data:gmatch("[^\r\n]+") do
+		local tag = line:sub(1, 2)
+		if room and tonumber(line:match("^%a (%d+) ") or line:match("^(%d+) ")) ~= room then goto next_motion_line end
+		-- Share a repeated exact scene revision within this room's section.
+		if tag == "R " then
+			local encoded_room, id, revision = line:match("^R (%d+) (%d+) ([%x,]+)$")
+			local interval = math.tointeger(encoded_room)
+			if interval and interval >= 0 and interval < 65536 and #id <= 3 and tonumber(id) <= 128
+				and #revision <= 128 * 28 then
+				local known = revision_ids[interval] or {}
+				if known[id] == nil then known[id] = decode_motion_revisions(revision) end
+				revision_ids[interval] = known
+			end
+			goto next_motion_line
+		end
+		if tag == "W " or tag == "A " or tag == "C " or tag == "H " or tag == "E " or tag == "D " then
+			read_verified_walk(line, revision_ids)
+			goto next_motion_line
+		end
+		if tag == "V " then read_verified_ladder(line) goto next_motion_line end
+		local values = {}
+		for token in line:gmatch("%S+") do values[#values + 1] = math.tointeger(token) or math.huge end
+		local lift = #values == 22 and values[15] == 2 and values[19] > 0 and values[20] > 0 and values[21] > 0
+			and math.max(math.abs(values[16]), math.abs(values[17]), math.abs(values[18]), values[19], values[20], values[21]) < 4096000
+			and math.abs(values[22]) <= 0x7fff
+		if (#values == 14 or #values == 15 and values[15] == 1 or lift)
+			and values[1] >= 0 and values[1] < 65536 and values[2] >= 0 and values[2] < 65536
+			and math.max(math.abs(values[10]), math.abs(values[11]), math.abs(values[12])) < 4096000
+			and math.max(math.abs(values[13]), math.abs(values[14])) <= 4096
+			and values[13]^2 + values[14]^2 > 3000^2 then
+			local rooms = motion_links[values[1]] or {}
+			motion_links[values[1]] = rooms
+			local key = table.concat(values, " ", 2, 9)
+			local candidates = rooms[key] or {}
+			rooms[key] = candidates
+			candidates[#candidates + 1] = { x = values[10] / 4096, y = values[11] / 4096, z = values[12] / 4096,
+				nx = values[13] / 4096, nz = values[14] / 4096, level_walk = values[15] == 1,
+				lift = lift and {table.unpack(values, 16, 22)} or nil }
+		end
+		::next_motion_line::
+	end
+end
+local function read_motion_sections(file, prefix)
+	local first = prefix:find("\n", 1, true)
+	local limit = first and prefix:find("\n\n", first, true)
+	local size = limit and file:seek("end")
+	if not size then return end
+	local sections, at, count = {}, limit + 1, 0
+	for line in prefix:sub(first + 1, limit - 1):gmatch("[^\n]+") do
+		local room, length = line:match("^(%d+) (%d+)$")
+		room, length = math.tointeger(room), math.tointeger(length)
+		if not room or room >= 65536 or not length or length < 1 or length > 65536
+			or sections[room] or at + length > size then return end
+		sections[room] = {at, length}
+		at, count = at + length, count + 1
+	end
+	if count > 0 and at == size then return sections end
+end
+function motion_links_for(room, destination, record, same_room_door, hold)
+	local filename = DIR .. "dq9-access-motion-links.txt"
+	if not motion_links then
+		motion_links, verified_walks = {}, {}
+		local file = io.open(filename, "rb")
+		if not file then return end
+		local prefix = file:read(8192)
+		if prefix and prefix:match("^DQ9%-MOTION%-LINKS 2\n") then
+			-- Read only the selected room's verified approaches. Keep the
+			-- existing per-read budget as rooms are added to the catalog.
+			motion_sections = read_motion_sections(file, prefix)
+		elseif prefix and prefix:match("^DQ9%-MOTION%-LINKS 1[\r\n]") then
+			local rest = #prefix == 8192 and file:read(65537 - #prefix) or nil
+			local data = rest and (prefix .. rest) or prefix
+			if #data <= 65536 then load_motion_records(data) end
+		end
+		file:close()
+	end
+	local section = motion_sections and motion_sections[room]
+	if section then
+		motion_sections[room] = nil
+		local file = io.open(filename, "rb")
+		if file then
+			local data = file:seek("set", section[1]) and file:read(section[2])
+			file:close()
+			if data and #data == section[2] then load_motion_records(data, room) end
+		end
+	end
+	local rooms, walks = motion_links[room], verified_walks[room]
+	if not record then
+		local key
+		if destination == "suite_departure" or destination == "ladder_choices" then
+			key = destination
+		elseif type(destination) ~= "table" then
+			key = "actor:" .. destination
+		elseif destination.event_id then
+			key = "event:" .. destination.event_id
+		else
+			key = chest_walk_key(math.floor(destination.x * 4096 + 0.5),
+				math.floor(destination.fy * 4096 + 0.5), math.floor(destination.z * 4096 + 0.5))
+		end
+		return nil, walks and walks[key]
+	end
+	if rooms or walks then
+		local yaw = u16(record + (same_room_door and 0x22 or 0x52))
+		if yaw >= 0x8000 then yaw = yaw - 0x10000 end
+		local key
+		if same_room_door then
+			key = table.concat({destination, s32(record + 8), s32(record + 0xC), s32(record + 0x10),
+				s32(record + 0x14), s32(record + 0x18), s32(record + 0x1C), yaw}, " ")
+		else
+			key = table.concat({destination, s32(record + 0x58), s32(record + 0x5C), s32(record + 0x60),
+				s32(record + 4) - s32(record + 0x10), s32(record + 8) - s32(record + 0x14),
+				s32(record + 12) - s32(record + 0x18), yaw}, " ")
+		end
+		return rooms and rooms[key], walks and walks[hold and "hold:" .. key or key]
+	end
+end
+end
+
+function verified_ladder_entry(n, item, x, y, z)
+	if not n or not n.scene_revision then return end
+	local _, choices = motion_links_for(u16(MAPID), "ladder_choices")
+	local field_exit = item.kind == 0 and item.id
+	for _, choice in ipairs(choices or {}) do
+		if choice.layouts[n.scene_revision] and math.abs(y - choice.sy) < 0.18
+			and (x - choice.sx)^2 + (z - choice.sz)^2 < 0.12^2 then
+			if choice.kind == 0 then
+				if field_exit and room_exit_matches(item, choice) then return choice end
+			elseif (choice.kind == 1 and item.chest or choice.kind == 2 and item.ladder_destination == choice.id)
+				and item.fy and math.abs(item.fy - choice.y) < 0.02
+				and math.abs(item.x - choice.x) < 0.02 and math.abs(item.z - choice.z) < 0.02 then
+				return choice
+			end
+		end
+	end
+end
+
+function palace_central_door(room, id, x, z)
+	return room == 400 and id == 407 and math.abs(x) < 0.04 and math.abs(z - 8.476) < 0.12
+end
+
+function palace_exit_label(room, id, x, z)
+	if room == 400 then
+		if id == 406 then return x < 0 and "West lower passage" or "East lower passage" end
+		if id == 407 then return x < 0 and "West passage to Level 2" or "East passage to Level 2" end
+	elseif room == 404 and id == 405 and math.abs(z - 4.291) < 0.02 then
+		if math.abs(x - 10.610) < 0.02 then return "East stairs to the Sage bookshelf" end
+		if math.abs(x + 10.613) < 0.02 then return "West stairs up to the Sage bookshelf drop" end
+	elseif room == 406 and id == 407 then
+		if x > 10 then return "East stairs up to Level 2" end
+		return "North stairs up from the prison gallery"
+	elseif room == 407 then
+		if id == 400 then
+			if math.abs(x) < 1 then return "Central exit to the middle terrace" end
+			return x < 0 and "West exit to the middle terrace" or "East exit to the middle terrace"
+		end
+		if id == 408 then return x < 1 and "Central stairs up to Level 3" or "Stairs up to the Level 3 side room" end
+		if id == 406 then return x < 1 and "North stairs down to the prison gallery" or "East stairs down to the lower gallery" end
+	elseif room == 408 then
+		if id == 400 then return x < 0 and "West exit to the roof" or "East exit to the roof" end
+		if id == 407 and x > 4 then return "Stairs down from the Level 3 side room" end
+	end
+end
+
 function doors_raw()
 	local list = {}
+	local room = u16(MAPID)
 	local base, n = u32(WARP_PTR), u32(WARP_COUNT)
 	if n > 64 or not inram(base, n * 0x70) then return list end
 	for k = 0, n - 1 do
@@ -3291,23 +3585,58 @@ function doors_raw()
 		local x1, z1 = s32(S + 4) / 4096, s32(S + 12) / 4096
 		local x0, z0 = s32(S + 16) / 4096, s32(S + 24) / 4096
 		if kind <= 1 and x1 >= x0 and z1 >= z0 then
-			-- an exit with a real door in front of it that leads to the same place is a door
-			-- (otherwise it would be listed twice, once in each list)
-			local ey0, ey1 = s32(S + 0x14) / 4096, s32(S + 8) / 4096
-			if kind == 0 and door_gimmick_near((x0 + x1) / 2, (z0 + z1) / 2, u16(S + 0x1C), ey0, ey1) then kind = 1 end
+			local id = u16(S + 0x1C)
+			local y0, y1 = s32(S + 0x14) / 4096, s32(S + 8) / 4096
+			local cx, cz = (x0 + x1) / 2, (z0 + z1) / 2
+			-- Porth Llaffan's two regional gate actions sit just over two units
+			-- inboard of their walk volumes and lead to the same authored landings.
+			local porth_gate = kind == 0 and u16(MAPID) == 1500 and (id == 20007 or id == 20062)
+			local has, gx, gz, volume = door_gimmick_near(cx, cz, id, y0, y1, porth_gate and 2.25 or nil)
+			-- Only a matching door on this level can own the approach to a warp.
+			if kind == 0 and has and not EXIT_NAMES[id] then kind = 1 end
 			-- the thin side of the box is the way through it
 			local nx, nz = 0, 1
 			if (x1 - x0) < (z1 - z0) then nx, nz = 1, 0 end
-			local label = door_name(u16(S + 0x1C), kind)
-			local cx, cz = (x0 + x1) / 2, (z0 + z1) / 2
-			if kind == 0 then label = exit_name_xy(cx, cz) or label
-			else label = door_name_xy(cx, cz) or label end
-			local has, gx, gz = door_gimmick_near(cx, cz, nil, ey0, ey1)
+			local label = door_name(id, porth_gate and 0 or kind)
+			if kind == 0 or porth_gate then label = exit_name_xy(cx, cz) or label end
+			if kind == 0 then
+				label = palace_exit_label(room, id, cx, cz) or label
+			elseif palace_central_door(room, id, cx, cz) then
+				label = "Central door to the Level 2 stairs"
+			end
 			if label == "door" and not has then
 				label = "entrance"      -- a way in with no door, such as a well or a trapdoor
 			end
-			local e = { label = label, x = cx, z = cz, kind = kind, id = u16(S + 0x1C), nx = nx, nz = nz,
-			            x0 = x0, x1 = x1, z0 = z0, z1 = z1, y0 = s32(S + 0x14) / 4096, y1 = s32(S + 8) / 4096 }
+			local e = { label = label, x = cx, z = cz, kind = kind, id = id, nx = nx, nz = nz,
+			            region_exit = porth_gate or nil, warp_slot = kind == 0 and k or nil,
+			            x0 = x0, x1 = x1, z0 = z0, z1 = z1, y0 = y0, y1 = y1 }
+			if kind == 1 and id ~= 0 and id ~= u16(MAPID) then e.door_volume = volume end
+			if id == 1914 and u16(MAPID) == 1900 and u32(S) == 1 then e.well_action = S end
+			if kind == 0 then
+				e.motion, e.verified_walks = motion_links_for(u16(MAPID), id, S)
+				if e.motion then
+					e.motion_record = S
+					if u16(MAPID) == 405 and id == 404 and math.abs(cx - 0.803) < 0.02
+						and math.abs(cz - 5.188) < 0.02 then
+						-- The east staircase below returns to the bookshelf side of this floor.
+						e.label = "Drop through the hole to the treasure room and Sage bookshelf"
+						e.palace_treasure_drop = true
+					end
+				end
+			elseif not has and id ~= 0 and id ~= u16(MAPID) then
+				-- Some walk-through returns are published as kind 1 without a door actor.
+				-- Only a matching native movement proof may turn one into a walk exit.
+				local _, walks = motion_links_for(u16(MAPID), id, S)
+				e.verified_walks = walks
+			end
+			-- The native warp test inverse-rotates the player around the
+			-- authored center before it checks these local bounds.
+			local angle = u16(S + 0x52)
+			if angle ~= 0 then
+				if angle >= 0x8000 then angle = angle - 0x10000 end
+				e.sine, e.cosine = math.sin(angle / 4096), math.cos(angle / 4096)
+				e.nx, e.nz = e.cosine * nx + e.sine * nz, e.cosine * nz - e.sine * nx
+			end
 			-- an exit that is about as wide as it is deep (the top of a stairway) has no front:
 			-- walk straight into it
 			if kind == 0 then
@@ -3319,108 +3648,102 @@ function doors_raw()
 			if kind == 1 and gx then
 				local ddx, ddz = gx - cx, gz - cz
 				local dl = math.sqrt(ddx * ddx + ddz * ddz)
-				if dl > 0.3 and dl < 2.5 then
+				if dl > 0.3 and (dl < 2.5 or porth_gate) then
 					e.x, e.z, e.nx, e.nz, e.facing = gx, gz, ddx / dl, ddz / dl, true
 					e.wx, e.wz = cx, cz
 				end
 			end
-			list[#list + 1] = e
+			-- Both of these cabin-region walk records lie outside every
+			-- original ground component. The cabin doors remain selectable.
+			local offshore_record = kind == 0 and u16(MAPID) == 20044 and (
+				id == 20002 and math.abs(cx + 105.764) < 0.03 and math.abs(cz - 9.663) < 0.03
+				or id == 10000 and math.abs(cx + 38) < 0.03 and math.abs(cz + 22) < 0.03)
+			if not offshore_record then list[#list + 1] = e end
 		end
 	end
-	-- ways in that a story scene opens and the game keeps out of its list of exits
-	local ok, now = pcall(story_now)
-	for _, se in ipairs(STORY_EXITS[u16(MAPID)] or {}) do
-		if ok and now and now >= se.from and (not se["until"] or now < se["until"]) then
-			list[#list + 1] = { label = se.label, x = se.x, z = se.z, kind = 0, id = se.id,
-			                    x0 = se.x - 0.8, x1 = se.x + 0.8, z0 = se.z - 0.8, z1 = se.z + 0.8, y0 = se.y, y1 = se.y + 2, story_exit = true }
+	if u16(MAPID) == 7104 then
+		-- The B1-A door and the walk-through box behind it have the same
+		-- B1-B landing. The door is the usable approach while both are live.
+		local door, beyond
+		for i, item in ipairs(list) do
+			if item.id == 7105 and math.abs((item.wx or item.x)) < 0.1 then
+				local z = item.wz or item.z
+				if math.abs(z + 22.418) < 0.08 then door = item
+				elseif math.abs(z + 24) < 0.08 then beyond = i end
+			end
 		end
+		if door and beyond then table.remove(list, beyond) end
 	end
 	return list
 end
-OBS_HALL = { [4105] = true, [4505] = true }
-OBS_ROOMS = { [4106] = true, [4506] = true }
-function observatory_doors(list)
-	local id = u16(MAPID)
-	if OBS_ROOMS[id] then
-		for _, e in ipairs(list) do
-			if e.kind == 1 then
-				if e.label:find("second door out", 1, true) then e.label = "door to the next room"
-				else e.label = "door back to the main hall" end
-				-- (the other rooms' doors: no way to them from in here)
-				e.hide_away = true
-			elseif e.kind == 0 then e.hide_away = true end
-		end
-		return
-	end
-	if not OBS_HALL[id] then return end
-	-- the ways in on the hall's upper floor, up its stairs: the one straight ahead is the big
-	-- room behind the hall (Apus Major's, with the stairs down and two chests)
-	for _, e in ipairs(list) do
-		if e.kind == 0 and (e.id == 4107 or e.id == 4507) then
-			e.label = "way into the big room behind the hall, up the hall's stairs, where Apus Major is"
-		elseif e.kind == 0 and OBS_ROOMS[e.id] then
-			e.label = "way into a room on the " .. (e.x < 0 and "left" or "right") .. ", up the hall's stairs"
-		end
-	end
-	local sides = { left = {}, right = {}, ahead = {} }
-	for _, e in ipairs(list) do
-		if e.kind == 1 and e.z < 20 then
-			local side = e.x < -1.5 and "left" or e.x > 1.5 and "right" or "ahead"
-			table.insert(sides[side], e)
-		end
-	end
-	local ords = { "1st", "2nd", "3rd", "4th", "5th", "6th" }
-	for side, t in pairs(sides) do
-		-- nearest the way in (the south, high z) first
-		table.sort(t, function(a, b) return a.z > b.z end)
-		for k, e in ipairs(t) do
-			local what = (e.label or ""):gsub("^door to ", "")
-			if what == "door" or what == "" then what = nil end
-			local name
-			if side == "ahead" then name = (#t > 1 and (ords[k] .. " door straight ahead") or "door straight ahead")
-			else name = (ords[k] or (k .. "th")) .. " door on the " .. side end
-			e.label = name .. (what and (", " .. what) or "")
-			e.obs_named = true
-		end
-	end
-end
--- map id -> { from story step (chapter * 100 + step), x, z, height, map it leads to, name }
-STORY_EXITS = {
-	-- Swinedimples Academy: after Fred runs off at midnight, stairs open at Sir Sternivus
-	-- Swinedimple's grave, east of the main building, down into the Old School (you come back
-	-- up at 20.86, -9.43, just south of them)
-	[2100] = { { from = 1205, x = 20.86, z = -11.4, y = 0.5, id = 8301, label = "stairs down into the Old School, at the founder's grave" } },
-}
 
--- Your own marks, saved per map in dq9-access-places.txt, one per line:  mapcode|mark|x|z|label
+-- Your own marks share a journal with learned names and interactions. Record each
+-- deletion alongside the matching mark to preserve the rest of the journal.
 local places = {}
 local function load_places()
 	local f = io.open(PLACES_FILE, "r")
 	if not f then return end
+	local marks = {}
 	for line in f:lines() do
 		local code, kind, x, z, label = line:match("^([^|]+)|([^|]+)|([^|]+)|([^|]+)|(.*)$")
 		if code and kind == "name" and tonumber(code) then learned[tonumber(code)] = label end
-		if code and kind == "npc" then
-			-- (learned before the mod named these: the Quarantomb's statues)
-			local bx, by = label:match('^something that says "There appears to be an? ([%a%s]-) on the ([%a%s]-)"$')
-			if bx then label = (by == "wand" and "statue's wand" or by) .. " with a " .. bx end
-			people[code] = label
-		end
+		if code and kind == "npc" then people[code] = label end
 		if code and kind == "searched" then searched_load[code] = true end
 		if code and kind == "eventdone" then events_done_load[code] = true end
-		if code and kind == "mark" and tonumber(x) and tonumber(z) then
-			places[#places + 1] = { code = code, kind = kind, x = tonumber(x), z = tonumber(z), label = label }
+		if kind == "mark" or kind == "unmark" then
+			x, z = tonumber(x), tonumber(z)
+			if x and z then
+				local key = ("%s|%.2f|%.2f|%s"):format(code, x, z, label)
+				if kind == "mark" then
+					local mark = { code = code, x = x, z = z, label = label, previous = marks[key] }
+					places[#places + 1], marks[key] = mark, mark
+				elseif marks[key] then
+					local mark = marks[key]
+					marks[key], mark.deleted = mark.previous, true
+				end
+			end
 		end
 	end
 	f:close()
-end
-local function add_place(code, kind, x, z, label)
-	places[#places + 1] = { code = code, kind = kind, x = x, z = z, label = label }
-	local f = io.open(PLACES_FILE, "a")
-	if f then
-		f:write(string.format("%s|%s|%.2f|%.2f|%s\n", code, kind, x, z, label))
-		f:close()
+	local count = 0
+	for _, mark in ipairs(places) do
+		mark.previous = nil
+		if not mark.deleted then
+			count = count + 1
+			places[count] = mark
+		end
 	end
+	for i = #places, count + 1, -1 do places[i] = nil end
+end
+do
+local function append_mark(mark, kind)
+	local f = io.open(PLACES_FILE, "a")
+	if not f then return false end
+	local ok = f:write(("%s|%s|%.2f|%.2f|%s\n"):format(mark.code, kind, mark.x, mark.z, mark.label))
+	local closed = f:close()
+	return ok and closed
+end
+function add_player_mark(code, x, z)
+	local n = 0
+	for _, mark in ipairs(places) do
+		if mark.code == code then n = math.max(n, tonumber(mark.label:match("^mark (%d+)$")) or 0) end
+	end
+	local mark = { code = code, x = x, z = z, label = "mark " .. (n + 1) }
+	if not append_mark(mark, "mark") then return nil end
+	places[#places + 1] = mark
+	return mark.label
+end
+function delete_player_mark(mark, code)
+	if not mark or mark.code ~= code then return nil end
+	for i, saved in ipairs(places) do
+		if saved == mark then
+			if not append_mark(mark, "unmark") then return false end
+			table.remove(places, i)
+			return true
+		end
+	end
+end
+
 end
 
 local function map_key(code) return code and code:sub(1, 6) or "" end
@@ -3428,7 +3751,12 @@ local function place_key() return map_key(map_code()) .. "#" .. u16(MAPID) end
 -- which map you are on, for things picked or walked to: the code in memory is the map file's,
 -- which some places share between floors (every floor of the Tower of Trades says T01M01), so
 -- with the map's own number
-function here_code() local c = map_code() return c and (c .. "#" .. u16(MAPID)) or nil end
+function here_code()
+	local c, id = map_code(), u16(MAPID)
+	local record = MAPIDS[id]
+	if c and record and record[1]:match("^F%d%d$") then c = record[1] .. "M0000" end
+	return c and (c .. "#" .. id) or nil
+end
 -- the map's own code where the map list knows it (the floor, not the shared file)
 function here_map_code() local m = MAPIDS[u16(MAPID)] return (m and #m[1] >= 6 and m[1]) or map_code() end
 
@@ -3462,11 +3790,23 @@ local function room_name()
 	end
 	return nil
 end
+function remember_room_warp(from, to, door, x, y, z)
+	if not from or not to or not y or not door or not door.x0 or from:sub(1, 3) ~= to:sub(1, 3)
+		or tonumber(to:match("#(%d+)$")) ~= door.id or DQ9_GROTTO.is_generated(door.id) then return end
+	local links = ROOM_WARPS or {}
+	ROOM_WARPS = links
+	for i = #links, 1, -1 do
+		local link = links[i]
+		if link.from == from and link.to == to and link.x == door.x and link.z == door.z then table.remove(links, i) end
+	end
+	links[#links + 1] = { from = from, to = to, x = door.x, z = door.z, id = door.id,
+		ax = x, ay = y, az = z, asset = nav_asset_name() }
+	if #links > 64 then table.remove(links, 1) end
+end
 local function track_map()
-	local code = map_code()
+	local code = here_code()
 	if not code then return end
-	code = code .. "#" .. u16(MAPID)
-	local x, _, z = player_pos()
+	local x, y, z = player_pos()
 	if not x then return end
 	if code ~= cur_code then
 		cur_code, code_changed_frame = code, frame
@@ -3478,27 +3818,36 @@ local function track_map()
 		-- The player is moved to the new map a little after the map code changes; wait for the jump.
 		local jumped = math.abs(x - pending.sx) > 1 or math.abs(z - pending.sz) > 1
 		local waited = frame - code_changed_frame
-		if ((jumped or not settled) and not fading() and waited > 30 and map_name()) or waited > 150 then
-			local label = map_name() or "somewhere new"
+		-- The ship can be completely stationary after returning to the
+		-- helm. Its registered ocean identity does not need a position jump.
+		local ocean = u16(MAPID) == 10000
+		if ocean and (fading() or in_battle() or not navigation_controls_ready()) then return end
+		local name = (waited > 150 or ((jumped or not settled or ocean) and not fading() and waited > 30)) and map_name()
+		if name or waited > 150 then
+			local label = name or "somewhere new"
 			-- going in through a door: say which building, if the game's map list names it
 			local d = pending.door
+			local id = u16(MAPID)
+			-- A nearby door is only a hint from the source room. Fast travel can
+			-- leave that room without taking the door or loading its destination.
+			if d and d.id ~= id then d = nil end
 			local room = room_name()
 			-- (the same name twice, as the game writes it and as its map list does: "Tower of
 			-- Trades - L1" and "Tower of Trades - Lv 1": once, "Tower of Trades, floor 1")
 			local function norm(x) return (x:lower():gsub("lv%s*", "l"):gsub("[%s%-]", "")) end
-			if room and map_name() and norm(room) == norm(map_name()) then
-				label = map_name():gsub(" %- Lv? ?(%d+)$", ", floor %1")
-			elseif room and map_name() and room:sub(1, #(map_name():gsub(" %- .*$", ""))) == map_name():gsub(" %- .*$", "") then
+			if room and name and norm(room) == norm(name) then
+				label = name:gsub(" %- Lv? ?(%d+)$", ", floor %1")
+			elseif room and name and room:sub(1, #(name:gsub(" %- .*$", ""))) == name:gsub(" %- .*$", "") then
 				-- (the map list's name already says the place: "Heights of Loneliness, outside",
 				-- not "Heights of Loneliness - L7, Heights of Loneliness, outside")
 				label = room
-			elseif room and map_name() then
-				label = room == map_name() and room or (map_name() .. ", " .. room)
-			elseif d and d.kind == 1 then
+			elseif room and name then
+				label = name .. ", " .. room
+			elseif d and d.kind == 1 and not code:match("^F%d%dM") then
 				-- (out through a door to a place the map list names apart from the game's area name:
 				-- out of the Tower of Trades onto Newid Isle is "Tower of Trades, outside")
-				local mm = MAPIDS[u16(MAPID)]
-				if mm and #mm[1] == 3 and mm[2] and map_name() and mm[2] ~= map_name() then
+				local mm = MAPIDS[id]
+				if mm and #mm[1] == 3 and mm[2] and name and mm[2] ~= name then
 					label = mm[2] .. ", outside"
 				else
 					local dn = d.label ~= "door" and d.label:gsub(",.*$", ""):gsub(" door$", "") or "inside"
@@ -3506,10 +3855,15 @@ local function track_map()
 					-- "Bloomingdale", not "Bloomingdale, Bloomingdale")
 					if dn ~= label then label = label .. ", " .. dn end
 				end
-			elseif d and d.kind == 0 and map_name() and (d.label == "exit" or d.label == "exit to the open field") then
-				learn_name(d.id, map_name())       -- the exit had no name: now we know where it goes
+			elseif d and d.kind == 0 and name and (d.label == "exit" or d.label == "exit to the open field") then
+				learn_name(d.id, name)       -- the exit had no name: now we know where it goes
 			end
-			if (not settled or label ~= settled.label) and not (label:find("^somewhere new") and not map_name()) then queue(label) end
+			-- F07M02 is the Starflight movie backdrop. Keep tracking the transition,
+			-- and announce the real field when it settles.
+			if id ~= 20207 and (not settled or label ~= settled.label) then queue(label) end
+			if not fading() and settled and d then
+				remember_room_warp(settled.code, code, d, x, y, z)
+			end
 			settled = { code = code, label = label }
 			pending, near_door = nil, nil
 		end
@@ -3686,10 +4040,7 @@ NPC_NAMES = {
 -- the person's name from the table above: the map's area and the number in their placement record
 -- someone who is something else for part of the story (Marion, after the Bad Cave: only her
 -- doll, by the grave in her garden)
--- (and someone only named here: the prisoner in Coffinwell's well, behind the door the Ultimate
--- Key opens, who gives quest 11, The Not-So-Great Escape)
-NPC_STORY_NAMES = { M09 = { [35] = { map = 1906, from = 904, to = 904, name = "Marion's doll, by the grave" } },
-	M03 = { [205] = { map = 1313, from = 0, to = 99999, name = "prisoner locked in the cell, who has a side quest; the door opens with the Ultimate Key" } } }
+NPC_STORY_NAMES = { M09 = { [35] = { map = 1906, from = 904, to = 904, name = "Marion's doll, by the grave" } } }
 function npc_game_name(o)
 	local r = u32(o + 0x0C)
 	if not inram(r, 0x20) then return nil end
@@ -3709,47 +4060,128 @@ STORY_THINGS = { s097 = "shiny object" }
 -- in its placement record, sometimes by story chapter (the talk files are lettered A, B ... by
 -- chapter). "-" is a spot that only says a door is locked.
 pcall(dofile, DIR .. "dq9-access-objects.lua")
+-- Existing place files can contain text remembered from examining objects.
+function object_list_label(label)
+	if not label then return nil end
+	if label:find("reads the sign", 1, true) then return "sign" end
+	if label:match("^something that says") or label:match("^someone who says") then return nil end
+	return label:match("^(%a+):") or label
+end
 function obj_label(o)
-	if not OBJ_LABELS then return nil end
 	local r = u32(o + 0x0C)
 	if not inram(r, 0x20) then return nil end
 	local c = map_code()
 	if not c then return nil end
+	local actor = u8(r)
+	-- The tent's backstage placement has no model, dialogue, or action
+	-- volume. Keep a later action or model eligible if the game adds one.
+	if u16(MAPID) == 1807 and actor == 36 and inram(r, 0x60) and u8(r + 2) == 1
+		and u32(r + 0x40) == 0 and u32(r + 0x5C) == 0 and math.abs(s32(r + 0x18) / 4096 + 12.95) < 0.02 then
+		local model = u32(o + 0x08)
+		if not inram(model, 12) or cstring(model + 4, 8) == "" then return "-" end
+	end
+	-- S09's only deck action is the wheel that takes the party back to sea.
+	if u16(MAPID) == 5900 and actor == 1 then return "steering wheel" end
+	-- The scripted front-door action remains a distinct marker in Coffinwell.
+	if u16(MAPID) == 1300 and actor == 98 then return "Mayor's house door" end
+	-- The throne room publishes these two statues as model-less actors.
+	if c:sub(1, 3) == "C01" and u16(MAPID) == 118 and (actor == 123 or actor == 125) then return "statue" end
+	if u16(MAPID) == 7402 then
+		if actor == 107 then return "western sage statue" end
+		if actor == 108 then return "eastern sage statue" end
+	end
+	if not OBJ_LABELS then return nil end
 	local t = OBJ_LABELS[c:sub(1, 3)] or (c:sub(1, 1) == "F" and OBJ_LABELS.F)
-	local e = t and t[u8(r)]
-	if type(e) ~= "table" then return e end
+	local e = t and t[actor]
+	if type(e) ~= "table" then return object_list_label(e) end
 	local now = string.char(64 + math.max(1, math.min(26, story_now() // 100)))
 	local best, bl, first, fl = nil, nil, nil, nil
 	for L, v in pairs(e) do
 		if L <= now and (not bl or L > bl) then best, bl = v, L end
 		if not fl or L < fl then first, fl = v, L end
 	end
-	return best or first
+	return object_list_label(best or first)
 end
 -- the boss of where you are, from the story guide
-function boss_name()
-	local c = map_code()
-	if not c or not GUIDE then return nil end
-	local area = c:sub(1, 3)
-	for _, g in ipairs(GUIDE) do
-		if g.boss and g.areas then
-			for _, a in ipairs(g.areas) do if a == area then return g.boss end end
+SPECIAL_MODELS = { ["M07:z000a"] = "slime" }
+function summit_encounter_active()
+	return u16(MAPID) == 8612 and story_now() == 1404 and u32(0x020F9090) == 1
+end
+function summit_attacker_pose(object)
+	if not inram(object, 0x20) or u32(object) & 0x8000 ~= 0 then return end
+	local descriptor = u32(object + 0x0C)
+	if not inram(descriptor, 0x60) or u8(descriptor) ~= 102 then return end
+	-- This actor has no ordinary model. The native action selector uses
+	-- the first populated drawable, including the model-less attachment.
+	local draw = u32(object + 0x14)
+	local pose = inram(draw, 0x10) and draw + 4
+	if not pose then
+		draw = u32(object + 0x18)
+		if not inram(draw, 0x50) then draw = u32(object + 0x1C) end
+		if inram(draw, 0x50) then pose = draw + 0x44 end
+	end
+	if not pose then return end
+	local x, y, z = s32(pose) / 4096, s32(pose + 4) / 4096, s32(pose + 8) / 4096
+	if math.abs(x + 0.04) > 0.60 or math.abs(y - 0.14) > 0.40 or math.abs(z - 6.43) > 0.60 then return end
+	return pose
+end
+function realm_final_sphere(object)
+	if u16(MAPID) ~= 4403 or story_now() ~= 1702 or not inram(object, 0x10)
+		or u32(object) & 0x8000 ~= 0 then return false end
+	local descriptor = u32(object + 0x0C)
+	return inram(descriptor, 0x1C) and u8(descriptor) == 204
+end
+local characters
+do
+local INN_ACTION_ACTORS = { [208] = 98, [210] = 203, [211] = 202, [212] = 90 }
+local function pair_inn_counter_actors(list, room)
+	local paired = {}
+	local actors = {}
+	for _, entry in ipairs(list) do
+		local descriptor = u32(entry.obj + 0x0C)
+		if inram(descriptor, 0x44) then actors[u8(descriptor)] = {entry, descriptor} end
+	end
+	local pairs_by_actor = room == 1501 and { [13] = 11 } or INN_ACTION_ACTORS
+	for action_id, person_id in pairs(pairs_by_actor) do
+		local action, person = actors[action_id], actors[person_id]
+		if action and person and not person[1].thing and (action[1].thing or room == 1501) then
+			local a, p = action[2], person[2]
+			local box = u32(a + 0x40)
+			if inram(box, 0x18) and u32(box) == 80 and s32(a + 0x10) == s32(p + 0x10)
+				and s32(a + 0x14) == s32(p + 0x14) and s32(a + 0x18) == s32(p + 0x18) then
+				person[1].action_obj = action[1].obj
+				paired[action[1].obj] = true
+			end
 		end
 	end
-	return nil
+	return paired
 end
-SPECIAL_MODELS = { ["M07:z000a"] = "slime" }
--- story models that are scenery, not people: left out of the lists (s132, the fire bowls each
--- side of the Gortress' throne)
-STORY_SCENERY = { ["S07:s132"] = true }
-local function characters()
-	local list = {}
+local function oubliette_celestrian(room, object)
+	if room ~= 8703 then return end
+	local descriptor = u32(object + 0x0C)
+	if not inram(descriptor, 0x1C) then return end
+	local id = u8(descriptor)
+	if id >= 103 and id <= 106 then return id - 102, true, "freed Celestrian" end
+	if id >= 113 and id <= 116 then
+		return id - 112, false, door_cond(id - 29) and "freed Celestrian" or "captive Celestrian"
+	end
+end
+
+characters = function()
+	local list, celestrians = {}, {}
+	local room = u16(MAPID)
+	local lift_actor = inn_lift_role(room)
 	local n = u32(OBJ_COUNT)
 	if n > 64 then return list end
 	local px, _, pz = player_pos()
-	for i = 0, n - 1 do
+	local summit = room == 8612 and summit_encounter_active()
+	for i = 0, (summit and math.max(n, 32) or n) - 1 do
 		local o = u32(OBJ_TABLE + 4 * i)
-		if inram(o, 0x70) then
+		local encounter = summit and summit_attacker_pose(o)
+		if encounter then
+			list[#list + 1] = {label = "Imperial attacker", obj = o, summit_attacker = true,
+				x = s32(encounter) / 4096, fy = s32(encounter + 4) / 4096, z = s32(encounter + 8) / 4096}
+		elseif i < n and inram(o, 0x70) then
 			local m = u32(o + 0x08)
 			local model = inram(m, 12) and cstring(m + 4, 8) or ""
 			-- story characters (models s001, s025 ...) are built differently: their position
@@ -3770,7 +4202,9 @@ local function characters()
 			-- (or parked at exactly -100, -100: the Krak Pot at the Quester's Rest before Erinn
 			-- hands it over)
 			if math.abs(x + 100) < 0.01 and math.abs(z + 100) < 0.01 then far = true end
-			if not far and not (px and math.abs(x - px) < 0.05 and math.abs(z - pz) < 0.05) then
+			local descriptor = lift_actor and u32(o + 0x0C)
+			local lift_proxy = descriptor and inram(descriptor, 0x1C) and u8(descriptor) == lift_actor
+			if not far and not lift_proxy and not (px and math.abs(x - px) < 0.05 and math.abs(z - pz) < 0.05) then
 				-- people are drawn from a character sprite (n001a ...); signs, statues and the
 				-- like have none
 				local person = model:match("^%l%d%d%d") ~= nil and not boss
@@ -3778,14 +4212,9 @@ local function characters()
 				local label = key and people[key]
 				-- a person the game has a name for: that name, even before you talk to them
 				local gname = (person or story) and npc_game_name(o)
-				-- (a story character always: a name learned from what was said there before is
-				-- someone else's, "Stella" said on the train for Sterling standing there now)
-				if gname and (not label or label:find("^someone who says") or story) then label = gname end
+				if gname and (not label or label:find("^someone who says")) then label = gname end
 				local look = person and not story and npc_look(model)
-				if not person and label then
-					if label:find("reads the sign", 1, true) then label = "sign"
-					else label = label:gsub("^someone who says", "something that says") end
-				end
+				if not person then label = object_list_label(label) end
 				-- a thing: what the game's own words say it is (unless you have read it already)
 				local skip = false
 				if not person and not story then
@@ -3805,33 +4234,60 @@ local function characters()
 				if special then
 					label = special
 				elseif boss then
-					label = (gname or boss_name() or "the boss") .. ", the boss"
-				elseif story and label and label ~= gname then label = label .. ", story character" end
+					label = label or gname or "monster"
+				end
 				label = label or look
-				if key and object_name(key) then label = object_name(key) end
+				-- The carriage crew change positions across story boards. Use
+				-- the active actor name before any position-based place label.
+				if room == 6401 and gname then label = gname
+				elseif key then label = object_name(key) or label end
+				-- Examining the statue starts the story search at its foot.
+				if room == 2200 and not person and wormwood_guardian_statue(o) then label = "Guardian statue" end
+				local final_sphere = room == 4403 and realm_final_sphere(o)
+				if final_sphere then
+					label = door_cond(0x40000) and "red sphere, final battle with Corvus"
+						or "red sphere, Barbarus"
+				end
+				local cell, released_actor, celestrian_label = oubliette_celestrian(room, o)
+				if cell then label = celestrian_label end
 				-- some story models are things to pick up, not people (the lost ring in the grass)
 				local sthing = story and STORY_THINGS[model:sub(1, 4)]
-				if skip or STORY_SCENERY[(map_code() or ""):sub(1, 3) .. ":" .. model:sub(1, 4)] then
+				if skip then
 					-- (left out)
 				elseif sthing then
 					list[#list + 1] = { label = sthing, x = x, z = z, obj = o, key = key, thing = true, item = true, posoff = 0x64 }
 				else
 				-- signs and statues face one way (+0x34, 0x10000 to a turn; 0 faces +z): the side
 				-- they can be read from
-				list[#list + 1] = { label = label or (story and "story character" or person and "someone" or "something"),
-				                    x = x, z = z, obj = o, key = key, thing = not person and not boss, boss = boss or nil, story = story, posoff = story and 0x64 or nil,
-				                    fy = s32(o + (story and 0x68 or 0x28)) / 4096,
-				                    rot = (not person and not story) and u16(o + 0x34) or nil }
+				local actor = {label = label or (story and "story character" or person and "someone" or "something"),
+					x = x, z = z, obj = o, key = key, final_sphere = final_sphere or nil,
+					thing = final_sphere or not person and not boss, boss = not final_sphere and boss or nil,
+					story = story, posoff = story and 0x64 or nil, fy = s32(o + (story and 0x68 or 0x28)) / 4096,
+					rot = (not person and not story) and u16(o + 0x34) or nil, celestrian_cell = cell}
+				local previous = cell and celestrians[cell]
+				if not previous then
+					list[#list + 1] = actor
+					if cell then celestrians[cell] = #list end
+				elseif released_actor then
+					-- The release publishes a character on top of the old action marker.
+					list[previous] = actor
+				end
 				end
 			end
 		end
+	end
+	-- These inn counters register the person and the boxed service action
+	-- at one pose. Porth Llaffan can publish the service actor by itself.
+	local paired = {}
+	if room == 1501 or room == 50101 or room == 50201 or room == 50301 or room == 50401 then
+		paired = pair_inn_counter_actors(list, room)
 	end
 	-- an unnamed spot right where a person stands (the talk spot behind a counter): the person
 	-- is already on the list
 	local out = {}
 	for _, c in ipairs(list) do
-		local dup = false
-		if c.thing and c.label == "something" then
+		local dup = paired[c.obj]
+		if not dup and c.thing and c.label == "something" then
 			for _, d in ipairs(list) do
 				if not d.thing and math.abs(d.x - c.x) < 0.5 and math.abs(d.z - c.z) < 0.5 then dup = true break end
 			end
@@ -3840,39 +4296,45 @@ local function characters()
 	end
 	return out
 end
+end
 
 -- Things you can search (cupboards, pots, barrels, chests ...): the map's list of "gimmicks".
 -- Each is a small box with a kind number; doors are kind 2 and are already in the door list.
 GIMMICK_PTR, GIMMICK_COUNT = 0x020FB480, 0x020FB484
-local searched = searched_load  -- things you have already opened or looked in, kept in the places file
--- A chest the map lists but the game has not put out (Gerzuun's, against the slanting rock on
--- the first floor): you can walk right through its spot, so once you have stood on it, it is
--- left out of the list for the rest of the session.
-NOT_THERE = {}
-GIMMICK_NAMES = { [0] = "pot or barrel", [1] = "treasure chest", [5] = "cupboard", [6] = "barrel", [8] = "bookshelf", [9] = "ladder" }
--- Ladders (kind 9): one marker at each end, the same spot at two heights (Dourbridge's from the
--- walkway by the river up to the street). On one, up on the D-pad climbs and down goes down.
+GIMMICK_NAMES = { [0] = "pot", [1] = "treasure chest", [5] = "cupboard", [6] = "barrel", [8] = "bookshelf", [9] = "ladder" }
+-- The native chooser resolves the opposite endpoint by authored ID.
+-- Markers can be vertically separated and offset from their peers.
 function ladder_list()
-	local ends, out = {}, {}
+	local ends, by_id, out = {}, {}, {}
 	local base, n = u32(GIMMICK_PTR), u32(GIMMICK_COUNT)
 	if n == 0 or n > 200 or not inram(base, n * 0x74) then return out end
 	for k = 0, n - 1 do
 		local g = base + k * 0x74
-		if u32(g + 4) == 9 then ends[#ends + 1] = { x = s32(g + 8) / 4096, y = s32(g + 0x0C) / 4096, z = s32(g + 0x10) / 4096 } end
+		if u32(g + 4) == 9 and (u32(g + 0x28) & 8) == 0 then
+			local id, flags = u16(g + 0x2C), u8(g + 0x31)
+			local endpoint = {
+				pointer = g, id = id, peer = u16(g + 0x2E), down = flags & 1 ~= 0,
+				destination = flags & 2 ~= 0 and u16(g + 0x32) or nil,
+				x = s32(g + 8) / 4096, y = s32(g + 0x0C) / 4096, z = s32(g + 0x10) / 4096
+			}
+			ends[#ends + 1] = endpoint
+			if by_id[id] == nil then by_id[id] = endpoint else by_id[id] = false end
+		end
 	end
-	for i, a in ipairs(ends) do
-		for j = i + 1, #ends do
-			local b = ends[j]
-			-- (the two ends of one ladder; a ladder down into a hole leans, and its ends are a step
-			-- apart: the Plumbed Depths' on B2. The ladder is between them; each end is kept too)
-			if math.abs(a.x - b.x) < 1.6 and math.abs(a.z - b.z) < 1.6 and math.abs(a.y - b.y) > 1.0 then
-				local t, o = a, b
-				if b.y > a.y then t, o = b, a end
-				out[#out + 1] = { x = (a.x + b.x) / 2, z = (a.z + b.z) / 2, bot = o.y, top = t.y, tx = t.x, tz = t.z, bx = o.x, bz = o.z }
-			end
+	for _, bottom in ipairs(ends) do
+		local top = by_id[bottom.peer]
+		if by_id[bottom.id] == bottom and not bottom.down and top and top.down
+			and top.peer == bottom.id and top.y > bottom.y then
+			out[#out + 1] = { x = bottom.x, z = bottom.z, bot = bottom.y, top = top.y,
+				bottom_end = bottom, top_end = top }
 		end
 	end
 	return out
+end
+
+function ladder_marker(ladder, pointer)
+	if ladder.bottom_end.pointer == pointer then return ladder.bottom_end end
+	if ladder.top_end.pointer == pointer then return ladder.top_end end
 end
 -- the height of a door's marker at a spot (doors carry none of their own)
 function gimmick_y_at(x, z)
@@ -3891,247 +4353,329 @@ function on_ladder(px, py, pz)
 	end
 	return nil
 end
--- The game's chain of things you can check with A (pots, chests ...), from 0x02108E94: nodes of
--- 0x18 bytes, { id, kind, x, y, z, next }, how many at 0x02108E98. Kind 8 is a treasure chest.
--- A chest a story scene puts there (the Mirage Mahal's red chest with the Magic Key) is only
--- in this chain, not in the map's list of things.
-CHECK_HEAD, CHECK_COUNT = 0x02108E94, 0x02108E98
-function check_chests()
-	local out = {}
-	local p, n = u32(CHECK_HEAD), u16(CHECK_COUNT)
-	if n > 100 then return out end
-	for _ = 1, n do
-		if not inram(p, 0x18) then break end
-		-- (bit 8: a chest not yet opened; 0x10 and 0x20 mark other things, beds and the Mahal's
-		-- floor tiles. With 0x40 the record is the spot to stand on to open the chest, and its
-		-- top half the way to face, with the chest a step that way: the chests up on Gerzuun's
-		-- walkways, and the check spot in front of a chest in the map's list.)
-		-- Opened chests stay in the chain with bit 8 cleared, and a chest in the map's list has
-		-- its record here too, often not on the chest but where you stand to open it, up to two
-		-- steps off (the Wormwood Creek armour shop's chest by the wall).
-		local w = u32(p + 4)
-		local f = w & 0xFF
-		if (f & 0x30) == 0 then
-			local x, y, z = s32(p + 8) / 4096, s32(p + 0x0C) / 4096, s32(p + 0x10) / 4096
-			local open = (f & 0x08) == 0
-			if (f & 0x40) ~= 0 then
-				local a = (w >> 16) / 65536 * 2 * math.pi
-				out[#out + 1] = { x = x + 1.3 * math.sin(a), y = y, z = z + 1.3 * math.cos(a), stand = { x, z }, sx = x, sz = z, open = open }
-			else
-				out[#out + 1] = { x = x, y = y, z = z, sx = x, sz = z, open = open }
+-- The US field's live 0x24-byte chest records are the objects the A-button
+-- chooser uses. State 1 is closed and usable. The map also keeps placement
+-- records, which can remain after opening or when the chest was never spawned.
+function field_chests()
+	local base, count = u32(MAPID + 0x47C), u8(MAPID + 0x477)
+	if count > 0 and inram(base, count * 0x24) then return base, count end
+end
+function live_chest(a, base, count)
+	if not a or not base or a < base or a >= base + count * 0x24 or (a - base) % 0x24 ~= 0 then return false end
+	return u8(a + 0x16) == 1
+end
+function selected_chest(a)
+	local base, count = field_chests()
+	local field = u32(0x021D82E4)
+	return live_chest(a, base, count) and inram(field, 0x36C0)
+		and u8(field + 0x36B4) == 2 and u16(field + 0x36B6) == (a - base) // 0x24
+		and u32(field + 0x36BC) == a
+end
+-- Breakables have live 0x368-byte actors separate from the map placements. The
+-- native field chooser tests state zero at +2 and aims at position +0x24.
+function field_containers()
+	local base, count = u32(MAPID + 0x478), u8(MAPID + 0x476)
+	if count > 0 and inram(base, count * 0x368) then return base, count end
+end
+function live_container(a, base, count)
+	return base and a and a >= base and a < base + count * 0x368
+		and (a - base) % 0x368 == 0 and u16(a + 2) == 0
+end
+function selected_container(a)
+	local base, count = field_containers()
+	local field = u32(0x021D82E4)
+	return live_container(a, base, count) and inram(field, 0x36C0)
+		and u8(field + 0x36B4) == 5 and u16(field + 0x36B6) == (a - base) // 0x368
+		and u32(field + 0x36BC) == a
+end
+-- The bookshelf chooser publishes action kind 6 and the exact marker
+-- through the same field action slot as chests and breakables.
+function selected_bookshelf(marker)
+	local field = u32(0x021D82E4)
+	return inram(field, 0x36C0) and u8(field + 0x36B4) == 6
+		and u32(field + 0x36BC) == marker
+end
+
+-- The field's action 8 retains the exact kind-one warp pointer.
+-- Its offer can become valid before the hero reaches the planned rim point.
+function current_well_action(it, x, y, z)
+	local record = it and it.well_action
+	if not record or u16(MAPID) ~= 1900 or not inside_route_trigger(it, x, y, z) then return end
+	local field = u32(0x021D82E4)
+	if not inram(field, 0x36C0) or u8(field + 0x36B4) ~= 8 or u32(field + 0x36BC) ~= record then return end
+	local base, count = u32(WARP_PTR), u32(WARP_COUNT)
+	if count < 1 or count > 64 or not inram(base, count * 0x70) or record < base
+		or record >= base + count * 0x70 or (record - base) % 0x70 ~= 0
+		or u32(record) ~= 1 or u16(record + 0x1C) ~= it.id then return end
+	return "At the well. Press A when the game offers to climb down."
+end
+
+-- A rising wind owns horizontal input once the native actor bit is set.
+-- Resolve its marker only for a selected, already verified transition.
+function motion_lift_marker(shape, previous)
+	local base, count = u32(GIMMICK_PTR), u32(GIMMICK_COUNT)
+	if count < 1 or count > 200 or not inram(base, count * 0x74) then return end
+	if previous then
+		local offset = previous - base
+		if offset < 0 or offset >= count * 0x74 or offset % 0x74 ~= 0 then return end
+		base, count = previous, 1
+	end
+	for offset = 0, (count - 1) * 0x74, 0x74 do
+		local record = base + offset
+		if u32(record + 4) == 12 and u8(record + 0x2C) == 2
+			and s32(record + 8) == shape[1] and s32(record + 12) == shape[2] and s32(record + 16) == shape[3]
+			and s32(record + 20) == shape[4] and s32(record + 24) == shape[5] and s32(record + 28) == shape[6]
+			and u16(record + 0x20) == (shape[7] & 0xFFFF) then return record end
+	end
+end
+function motion_lift_engaged(record)
+	local actor = u32(PLAYER_PTR)
+	if not inram(actor, 6) then return false end
+	local slot = u16(actor + 4)
+	return slot < 8 and u8(record + 0x30) & (1 << slot) ~= 0
+end
+-- The grotto encounter publisher marks regular and legacy boss actors in
+-- the field registry. Slot identity alone is insufficient after a battle.
+MONSTER_SLOTS = 0x020F35A0
+function grotto_boss_active(o)
+	return inram(o, 0x198) and u16(o) & 0x20 ~= 0 and u16(o + 2) < 0x8000
+		and u8(o + 0xBE) ~= 2 and u8(o + 0x17D) & 0x06 ~= 0
+end
+local function courtyard_container_unavailable(it, height)
+	if (it.container_id ~= 497 and it.container_id ~= 498) or u16(MAPID) ~= 5700 then return false end
+	local story = story_now()
+	if story ~= 1406 and story ~= 1501 and story ~= 1901 and story ~= 1902 then return false end
+	if not height then
+		local _, y = player_pos()
+		height = y
+	end
+	-- The western prison door loads the separate lower passage on these
+	-- boards. The courtyard models can only be used from their own floor.
+	return height and height > -2.3 and door_cond(305)
+end
+
+function gleeba_lizard_pending()
+	-- Gleeba's class-19 action opens scene 11200 in chapter 11, step 2.
+	-- The appearance sets global flag 322 and the catch sets local bit 1.
+	return u16(MAPID) == 200 and story_now() == 1102 and door_cond(0x10142)
+		and door_cond(0x50001)
+end
+
+function navigation_item_available(it)
+	if it.final_sphere then return realm_final_sphere(it.obj) end
+	if it.summit_attacker then return summit_encounter_active() and summit_attacker_pose(it.obj) ~= nil end
+	if it.clap_tree then return gleeba_lizard_pending() end
+	if it.event_id then
+		local now = story_now()
+		return u16(MAPID) == it.event_room and now >= it.event_first and now <= it.event_last
+			and (not it.story_variant or u32(0x020F9090) == it.story_variant)
+			and (not it.event_daylight or u32(FIELD_CLOCK) ~= 0)
+			and (not it.pluvi_quest_event or pluvi_quest_event_ready())
+			and (not it.event_complete or not door_cond(it.event_complete))
+			and (it.leads_off or not it.event_requires or door_cond(it.event_requires))
+	end
+	if it.grotto_boss then
+		return u16(MAPID) == it.boss_room and u32(it.boss_slot) == it.obj
+			and grotto_boss_active(it.obj) and u16(it.obj + 4) == it.boss_id
+	end
+	if it.monster_slot then
+		local actor = it.obj
+		return u32(it.monster_slot) == actor and inram(actor, 0x198) and u16(actor) & 0x20 ~= 0
+			and u16(actor + 2) == it.monster_species and u16(actor + 0x16A) == it.monster_generation
+			and u32(actor + 0x6C) & 1 == 0
+	end
+	if it.boarding then return ship_boarding_marker() == it.boarding end
+	if it.same_room_door and it.door_volume and it.door_volume.marker then
+		local flags = same_room_door_flags(it)
+		return flags ~= nil and flags & 0x10 == 0
+	end
+	if it.motion_record then
+		local record, base, count = it.motion_record, u32(WARP_PTR), u32(WARP_COUNT)
+		return count <= 64 and inram(base, count * 0x70) and record >= base and record < base + count * 0x70
+			and (record - base) % 0x70 == 0 and u32(record) == 0 and u16(record + 0x1C) == it.id
+			and motion_links_for(u16(MAPID), it.id, record) == it.motion
+			and (not it.motion[1].lift or motion_lift_marker(it.motion[1].lift) ~= nil)
+	end
+	if it.sparkle then
+		local node = u32(SPARKLE_HEAD)
+		for _ = 1, 40 do
+			if not inram(node, 0x18) then break end
+			if node == it.sparkle then
+				return u32(node) == it.slot and s32(node + 4) / 4096 == it.x and s32(node + 0x0C) / 4096 == it.z
+			end
+			node = u32(node + 0x14)
+		end
+		return false
+	end
+	if it.container then
+		local base, count = field_containers()
+		return not courtyard_container_unavailable(it) and live_container(it.container, base, count)
+			and u16(it.container) == it.container_id
+			and s32(it.container + 0x24) / 4096 == it.x and s32(it.container + 0x2C) / 4096 == it.z
+			and s32(it.container + 0x28) / 4096 == it.fy
+	end
+	if it.treasure_map then
+		local map = DQ9_PANELS and DQ9_PANELS:field_map()
+		return map and map.region == u16(MAPID) and map.x == it.x and map.y == it.fy and map.z == it.z
+	end
+	if it.chest then
+		local base, count = field_chests()
+		return live_chest(it.chest, base, count)
+			and s32(it.chest) / 4096 == it.x and s32(it.chest + 8) / 4096 == it.z
+			and s32(it.chest + 4) / 4096 == it.fy
+	end
+	if it.use_volume then
+		local base, count = u32(GIMMICK_PTR), u32(GIMMICK_COUNT)
+		local g = it.gimmick
+		if count > 200 or not inram(base, count * 0x74) or g < base or g >= base + count * 0x74
+			or (g - base) % 0x74 ~= 0 or u32(g + 4) ~= it.gkind or (u32(g + 0x28) & 8) ~= 0 then return false end
+		if s32(g + 8) / 4096 ~= it.x or s32(g + 0x0C) / 4096 ~= it.fy
+			or s32(g + 0x10) / 4096 ~= it.z then return false end
+	end
+	return not it.gimmick or SEARCH_SCENE ~= code_changed_frame or not USED_CONTAINERS[it.gimmick]
+end
+function current_loot_action(it, x, y, z)
+	if not it or not (it.chest or it.container) or not it.fy or not y then return end
+	-- A geometric waypoint can lie beyond a valid interaction position.
+	-- Read the game's actual A-button selection near the object and on its
+	-- level. A neighboring object or a stale field selection cannot finish it.
+	if math.abs(y - 409 / 4096 - it.fy) > 0.55 or (x - it.x)^2 + (z - it.z)^2 > 1.5 then return end
+	local selected = it.chest and selected_chest(it.chest) or it.container and selected_container(it.container)
+	if not selected or not navigation_item_available(it) then return end
+	if it.chest then return "Press A to open the treasure chest." end
+	return "Press A to search the " .. it.label .. "."
+end
+
+local map_items
+do
+local CHEST_LABELS = { [0] = "red treasure chest", [1] = "blue treasure chest", [2] = "blue treasure chest" }
+map_items = function()
+	local list = {}
+	if pending or fading() then return list end
+	local chest_base, chest_count = field_chests()
+	if chest_base then
+		for i = 0, chest_count - 1 do
+			local a = chest_base + i * 0x24
+			if live_chest(a, chest_base, chest_count) then
+				list[#list + 1] = { label = CHEST_LABELS[u8(a + 0x17)] or "treasure chest", x = s32(a) / 4096, fy = s32(a + 4) / 4096,
+					z = s32(a + 8) / 4096, item = true, gkind = 1, chest = a }
 			end
 		end
-		p = u32(p + 0x14)
 	end
-	return out
-end
-local function map_items()
-	local list = {}
-	local cok, checks = pcall(check_chests)
-	checks = cok and checks or {}
-	local base, n = u32(GIMMICK_PTR), u32(GIMMICK_COUNT)
-	if n > 200 or not inram(base, n * 0x74) then n = 0 end
-	-- each chest's record in the chain of things to check, the nearest pairs first, each record
-	-- for one chest only (Gittingham Palace's six chests stand two steps apart, and a record can
-	-- sit a step off its chest: one chest took its opened neighbour's record)
-	local rec_of = {}
-	do
-		local pairs_ = {}
-		for k = 0, n - 1 do
-			local g = base + k * 0x74
-			if u32(g + 4) == 1 then
-				local x, z = s32(g + 8) / 4096, s32(g + 0x10) / 4096
-				for ci, c in ipairs(checks) do
-					local d = math.min((c.x - x) ^ 2 + (c.z - z) ^ 2, (c.sx - x) ^ 2 + (c.sz - z) ^ 2)
-					if d < 4.0 then pairs_[#pairs_ + 1] = { k = k, ci = ci, d = d } end
+	local container_base, container_count = field_containers()
+	if container_base then
+		-- The loader resolves each actor ID in this linked list and uses type 1
+		-- for the pot models and type 2 for the barrel models.
+		local types, node = {}, u32(0x02108E94)
+		for _ = 1, 256 do
+			if not inram(node, 0x18) then break end
+			local kind = (u16(node + 4) >> 4) & 7
+			if kind == 1 or kind == 2 then types[u16(node)] = kind end
+			node = u32(node + 0x14)
+		end
+		for i = 0, container_count - 1 do
+			local a = container_base + i * 0x368
+			if live_container(a, container_base, container_count) then
+				local id = u16(a)
+				local kind = types[id]
+				if kind then
+					list[#list + 1] = { label = kind == 1 and "pot" or "barrel", container = a,
+						container_id = id, x = s32(a + 0x24) / 4096, fy = s32(a + 0x28) / 4096,
+						z = s32(a + 0x2C) / 4096, item = true, gkind = kind == 1 and 0 or 6 }
 				end
 			end
 		end
-		table.sort(pairs_, function(a, b) return a.d < b.d end)
-		local taken = {}
-		for _, pr in ipairs(pairs_) do
-			if not rec_of[pr.k] and not taken[pr.ci] then rec_of[pr.k], taken[pr.ci] = checks[pr.ci], true end
-		end
 	end
+	if SEARCH_SCENE ~= code_changed_frame then SEARCH_SCENE, USED_CONTAINERS = code_changed_frame, {} end
+	USED_CONTAINERS = USED_CONTAINERS or {}
+	local ladders
+	local base, n = u32(GIMMICK_PTR), u32(GIMMICK_COUNT)
+	if n == 0 or n > 200 or not inram(base, n * 0x74) then return list end
 	for k = 0, n - 1 do
 		local g = base + k * 0x74
 		local kind = u32(g + 4)
 		local sx, sz = s32(g + 0x14) / 4096, s32(g + 0x1C) / 4096
-		if kind ~= 2 and kind < 64 and math.abs(sx) <= 3 and math.abs(sz) <= 3 then
+		-- Kind 3 fires scene scripts when the player enters or leaves its
+		-- volume. It has no search action or object to select.
+		if kind ~= 0 and kind ~= 1 and kind ~= 2 and kind ~= 3 and kind ~= 6 and kind < 64 and not USED_CONTAINERS[g] and math.abs(sx) <= 3 and math.abs(sz) <= 3 then
 			local x, z = s32(g + 8) / 4096, s32(g + 0x10) / 4096
 			local key = place_key() .. ":" .. math.floor(x + 0.5) .. ":" .. math.floor(z + 0.5)
 			local label = GIMMICK_NAMES[kind] or "something to search"
-			local opened = searched[key]
-			if kind == 1 then
-				-- its record in the chain of things to check says whether it has been opened (and
-				-- the game's word goes before the mod's own note of where you pressed A: by two
-				-- chests a step apart that note can be on the wrong one)
-				local best = rec_of[k]
-				if best then best.used = true opened = best.open or nil end
-			end
-			if opened and kind ~= 9 then label = label .. (kind == 1 and ", opened" or ", searched") end
-			local leads_off = nil
+			local y = s32(g + 0x0C) / 4096
+			local leads_off, include, ladder_destination = nil, true, nil
 			if kind == 9 then
-				-- which end: the other marker of the pair is above or below this one
-				local y = s32(g + 0x0C) / 4096
-				for _, L in ipairs(ladder_list()) do
-					if math.abs(L.x - x) < 1.0 and math.abs(L.z - z) < 1.0 then
-						label = (math.abs(y - L.top) < 0.3) and "ladder, top end, it goes down" or "ladder, bottom end, it goes up"
-						-- no floor at this end on this map: the ladder leads on to the next floor
-						local nv = nav_ready()
-						if nv and (nv.nfloors or 0) > 0 then
-							local found = false
-							for _, o in ipairs({ { 0, 0 }, { 1, 0 }, { -1, 0 }, { 0, 1 }, { 0, -1 }, { 2, 0 }, { -2, 0 }, { 0, 2 }, { 0, -2 } }) do
-								for _, h in ipairs(floor_heights(nv, x + o[1], z + o[2])) do
-									if math.abs(h - y) < 0.8 then found = true end
-								end
-							end
-							if not found then
-								label = (math.abs(y - L.top) < 0.3) and "ladder up to the next floor" or "ladder down to the floor below"
-								leads_off = true
-								-- (named where known: "vine up to floor 3")
-								local nm = exit_name_xy(x, z)
-								if nm then label = nm end
-							end
+				ladders = ladders or ladder_list()
+				include = false
+				for _, ladder in ipairs(ladders) do
+					local marker = ladder_marker(ladder, g)
+					if marker then
+						local peer = marker.down and ladder.bottom_end or ladder.top_end
+						ladder_destination = marker.destination
+						include = ladder_destination ~= nil or peer.destination == nil
+						if ladder_destination then
+							leads_off = true
+							x, y, z = peer.x, peer.y, peer.z
+							local name = door_name(ladder_destination, 0)
+							label = "ladder " .. (marker.down and "up" or "down")
+							if name and name ~= "passage" then label = label .. ", " .. name end
+						else
+							label = marker.down and "ladder, top end, it goes down" or "ladder, bottom end, it goes up"
 						end
+						key = place_key() .. ":ladder:" .. marker.id
+						break
 					end
 				end
 			end
-			local skip = false
-			if kind == 9 then
-				-- (a ladder known to lead to another floor: in the exits list, by its name, from
-				-- the end you start at; its other end is left out)
-				local code = ((here_map_code and here_map_code()) or map_code() or ""):sub(1, 6)
-				for _, e in ipairs(LADDER_EXITS[code] or {}) do
-					if math.abs(e[1] - x) < 1.2 and math.abs(e[2] - z) < 1.2 then
-						local y = s32(g + 0x0C) / 4096
-						if math.abs(y - e[3]) < 0.5 then label, leads_off = e[4], true else skip = true end
-					end
-				end
+			local use_volume
+			if kind == 5 or kind == 8 then
+				-- Both selectors use the placed object's action box.
+				-- The bookshelf also uses its authored facing at 021985A0.
+				use_volume = door_interaction_volume(g)
+				include = use_volume and (u32(g + 0x28) & 8) == 0
+				if include then use_volume.precise_clearance, use_volume.subgrid = true, true end
 			end
-			if kind == 1 and NOT_THERE[key] then skip = true end
-			if not skip then
-			list[#list + 1] = { label = label, x = x, z = z, item = true, gkind = kind, key = key, fy = s32(g + 0x0C) / 4096, leads_off = leads_off, gimmick = true }
+			if include then
+				list[#list + 1] = { label = label, x = x, z = z, item = true, gkind = kind, key = key,
+					fy = y, leads_off = leads_off, gimmick = g, ladder_destination = ladder_destination, use_volume = use_volume }
 			end
-		end
-	end
-	-- chests only in the game's chain of things to check (put there by a story scene)
-	for _, c in ipairs(checks) do
-		local dup = c.used or c.open
-		for _, it in ipairs(list) do
-			if dup then break end
-			if it.gkind == 1 and ((it.x - c.x) ^ 2 + (it.z - c.z) ^ 2 < 4.0
-				or (it.x - c.sx) ^ 2 + (it.z - c.sz) ^ 2 < 4.0) then dup = true end
-		end
-		if not dup then
-			local key = place_key() .. ":" .. math.floor(c.x + 0.5) .. ":" .. math.floor(c.z + 0.5)
-			local label = "treasure chest"
-			if searched[key] then label = label .. ", opened" end
-			list[#list + 1] = { label = label, x = c.x, z = c.z, item = true, gkind = 1, key = key, fy = c.y, stand = c.stand }
 		end
 	end
 	return list
 end
-
--- Pressing A right next to a pot, barrel, chest ... (and nearer to it than to anyone) searches it:
--- remember that, so the list can say "searched" or "opened".
-local function mark_searched()
-	local px, _, pz = player_pos()
-	if not px then return end
-	local nearest_person = 99
-	for _, c in ipairs(characters()) do
-		local d = math.sqrt((c.x - px) ^ 2 + (c.z - pz) ^ 2)
-		if d < nearest_person then nearest_person = d end
-	end
-	local best, bd = nil, 1.4
-	for _, it in ipairs(map_items()) do
-		local d = math.sqrt((it.x - px) ^ 2 + (it.z - pz) ^ 2)
-		if d < bd and it.gkind ~= 9 then best, bd = it, d end
-	end
-	-- (only once the game says something: pressing A in the wrong spot, or by a chest that is
-	-- not there, opened nothing)
-	if best and bd < nearest_person and not searched[best.key] then
-		SEARCH_PENDING = { it = best, serial = msg_serial or 0, frame = frame }
-	end
 end
--- Standing on a chest's spot (level with it, not up on its lid): it is not really there.
-function chest_not_there(px, py, pz)
-	local base, n = u32(GIMMICK_PTR), u32(GIMMICK_COUNT)
-	if n > 200 or not inram(base, n * 0x74) then return end
-	for k = 0, n - 1 do
-		local g = base + k * 0x74
-		if u32(g + 4) == 1 then
-			local x, y, z = s32(g + 8) / 4096, s32(g + 0x0C) / 4096, s32(g + 0x10) / 4096
-			-- (well inside it: by a real chest turned at a slant you can get half a step from its
-			-- middle; and a chest with a record in the chain of things to check is out)
-			local real = false
-			if (x - px) ^ 2 + (z - pz) ^ 2 < 0.25 * 0.25 and math.abs(py - y) < 0.35 then
-				local ok, cs = pcall(check_chests)
-				for _, c in ipairs(ok and cs or {}) do
-					if (c.sx - x) ^ 2 + (c.sz - z) ^ 2 < 4.0 then real = true break end
-				end
-			end
-			if not real and (x - px) ^ 2 + (z - pz) ^ 2 < 0.25 * 0.25 and math.abs(py - y) < 0.35 then
-				local key = place_key() .. ":" .. math.floor(x + 0.5) .. ":" .. math.floor(z + 0.5)
-				if not NOT_THERE[key] then
-					NOT_THERE[key] = true
-					-- (a chest the game knows of a couple of steps off: the real one, the Magmaroo's
-					-- seed of defence chest listed by the map two steps from where it stands)
-					local near = false
-					local ok, cs = pcall(check_chests)
-					for _, c in ipairs(ok and cs or {}) do
-						if (c.sx - x) ^ 2 + (c.sz - z) ^ 2 < 9.0 then near = true break end
-					end
-					return { key = key, near = near }
-				end
-			end
+
+-- The legacy cupboard placement has no live consumed state in this reader.
+-- Retain the room-local cupboard confirmation until a native source is mapped.
+local function mark_searched()
+	local px, py, pz = player_pos()
+	if not px then return end
+	local best, distance
+	for _, it in ipairs(map_items()) do
+		if it.gkind == 5 and it.use_volume and inside_route_trigger(it.use_volume, px, py, pz) then
+			local d = (it.x - px)^2 + (it.z - pz)^2
+			if d < 1.3^2 and (not distance or d < distance) then best, distance = it, d end
 		end
 	end
-end
-function watch_not_there()
-	if in_battle() then return end
-	local px, py, pz = player_pos()
-	if not px or not py then return end
-	local it = chest_not_there(px, py, pz)
-	if not it then return end
-	local m = it.near and "The treasure chest is not on this spot but a step or two off: the other treasure chest in the items list is it. This one is taken off the list."
-		or "There is no treasure chest here after all: you are standing on the spot the game lists it at. It is taken off the items list."
-	if WALK_ITEM_KEY and WALK_ITEM_KEY() == it.key then STOP_WALK(m) else say(m, true) end
+	if best then SEARCH_PENDING = { it = best, scene = SEARCH_SCENE, serial = msg_serial or 0, frame = frame } end
 end
 local function confirm_searched()
 	local sp = SEARCH_PENDING
 	if not sp then return end
-	if frame - sp.frame > 240 then SEARCH_PENDING = nil return end
+	if frame - sp.frame > 180 or sp.scene ~= code_changed_frame or pending then SEARCH_PENDING = nil return end
 	if (msg_serial or 0) == sp.serial then return end
-	SEARCH_PENDING = nil
-	local best = sp.it
-	if not searched[best.key] then
-		searched[best.key] = true
-		-- pots, barrels and shelves fill up again after a while; only opened chests are kept
-		if best.gkind ~= 1 then return end
-		local f = io.open(PLACES_FILE, "a")
-		if f then f:write(best.key .. "|searched|0|0|" .. (GIMMICK_NAMES[best.gkind] or "") .. "\n") f:close() end
+	sp.serial = msg_serial
+	local text = clean(dlg_last_raw or ""):lower()
+	local word = GIMMICK_NAMES[sp.it.gkind]
+	if text:find(word, 1, true) and (text:find("break", 1, true) or text:find("smash", 1, true)
+		or text:find("looks", 1, true) or text:find("search", 1, true) or text:find("open", 1, true)) then
+		USED_CONTAINERS[sp.it.gimmick] = true
+		SEARCH_PENDING = nil
 	end
 end
 
--- Sparkly spots in the open fields: the game keeps a chain of the spots that are showing right
--- now. The field's list of spots says which item each one gives.
-SPARKLE_GROUPS, SPARKLE_GROUP_COUNT, SPARKLE_HEAD = 0x02108FE8, 0x02108FEC, 0x0210902C
-local function sparkle_item(x, z)
-	local g0, n = u32(SPARKLE_GROUPS), u16(SPARKLE_GROUP_COUNT)
-	if n == 0 or n > 40 or not inram(g0, n * 0x70) then return nil end
-	for k = 0, n - 1 do
-		local g = g0 + k * 0x70
-		for j = 0, 7 do
-			local a = g + 0x0C + j * 12
-			if math.abs(s32(a) / 4096 - x) < 0.3 and math.abs(s32(a + 8) / 4096 - z) < 0.3 then
-				local nm = ITEM_NAMES[u16(g)]
-				return nm
-			end
-		end
-	end
-	return nil
-end
+-- The live node chain represents the visible sparkles. Their contents
+-- are presented by the game only when the player collects them.
+SPARKLE_HEAD = 0x0210902C
 -- Doors inside a town that open onto the same map (Stornway's houses, for example) are not warps,
 -- only "gimmicks" of kind 2. List the ones that are not already a warp door.
 function town_doors()
@@ -4146,20 +4690,43 @@ function town_doors_raw()
 	local base, n = u32(GIMMICK_PTR), u32(GIMMICK_COUNT)
 	if n == 0 or n > 200 or not inram(base, n * 0x74) then return list end
 	local ws = doors()
+	local room = u16(MAPID)
+	local _, lift_group, lift_destination = inn_lift_role(room)
 	for k = 0, n - 1 do
 		local g = base + k * 0x74
 		if u32(g + 4) == 2 then
 			local x, z = s32(g + 8) / 4096, s32(g + 0x10) / 4096
+			local id, y = u16(g + 0x30), s32(g + 0x0C) / 4096
+			-- The lower temple publishes two unlinked copies of the outdoor
+			-- entrance action. That position has no floor in the interior.
+			if room == 4303 and id == 0 and x == 0 and math.abs(y - 28.1) < 0.01
+				and math.abs(z + 87.49) < 0.01 then goto next_door end
+			local same_room = id == 0 or id == room
+			-- The original door selector retires an already-opened action.
+			if same_room and u16(g + 0x2E) & 0x10 ~= 0 then goto next_door end
 			local dup = false
-			for _, d in ipairs(ws) do if d.kind == 1 and math.abs(d.x - x) < 2 and math.abs(d.z - z) < 2 then dup = true end end
-			for _, d in ipairs(list) do if math.abs(d.x - x) < 1 and math.abs(d.z - z) < 1 then dup = true end end
-			-- the map the door leads to (a shop, a house ...) is kept at +0x30
-			local id = u16(g + 0x30)
-			local label = (MAPIDS[id] or learned[id]) and door_name(id, 1) or "door"
-			label = door_name_xy(x, z) or label
-			if not dup then list[#list + 1] = { label = label, x = x, z = z, kind = 1, gdoor = true, id = id, fy = s32(g + 0x0C) / 4096,
-				sx = s32(g + 0x14) / 4096, sz = s32(g + 0x1C) / 4096 } end
+			for _, d in ipairs(ws) do
+				if d.kind == 1 and d.id == id and math.abs(d.x - x) < 2 and math.abs(d.z - z) < 2
+					and y >= d.y0 - 0.65 and y <= d.y1 + 0.65 then dup = true break end
+			end
+			for _, d in ipairs(list) do
+				if d.id == id and math.abs(d.fy - y) < 0.65 and math.abs(d.x - x) < 1 and math.abs(d.z - z) < 1 then dup = true break end
+			end
+			local purity_gate = room == 4301 and id == 0 and x == 0 and math.abs(z + 17.287) < 0.01
+			local label = purity_gate and "Purity gate" or (MAPIDS[id] or learned[id]) and door_name(id, 1) or "door"
+			if palace_central_door(room, id, x, z) then label = "Central door to the Level 2 stairs" end
+			local lift = lift_destination and id == lift_destination
+				or not lift_destination and id >= 50101 and id <= 50401 and id % 100 == 1
+			if lift_group and lift and u8(g + 0x2D) == lift_group and u8(g + 0x2C) == 0 and u16(g + 0x20) == 0 then
+				label = lift_destination and "lift to the Royal Suites" or "lift to the lobby"
+			end
+			if not dup then
+				local action = door_interaction_volume(g)
+				list[#list + 1] = { label = label, x = x, z = z, kind = 1, gdoor = true, id = id, fy = y,
+					door_volume = action, same_room_door = same_room, purity_gate = purity_gate or nil }
+			end
 		end
+		::next_door::
 	end
 	return list
 end
@@ -4170,61 +4737,159 @@ local function sparkles()
 	while inram(node, 0x18) and guard < 40 do
 		local x, z = s32(node + 4) / 4096, s32(node + 0x0C) / 4096
 		if math.abs(x) < 1000 and math.abs(z) < 1000 then
-			local what = sparkle_item(x, z)
-			list[#list + 1] = { label = "sparkly spot" .. (what and (", " .. what) or ""), x = x, z = z, sparkle = true }
+			list[#list + 1] = { label = "sparkly spot", x = x, z = z, sparkle = node, slot = u32(node) }
 		end
 		node, guard = u32(node + 0x14), guard + 1
 	end
 	return list
 end
 
+function sparkle_pickup_volume(it, visible)
+	-- The native action chooses the first active slot within 2866 fixed-point
+	-- units on each horizontal axis. Approach from a side that belongs to
+	-- the selected slot when an earlier sparkle overlaps it.
+	local reach = 2866 / 4096
+	local b = {x0 = it.x - reach, x1 = it.x + reach, z0 = it.z - reach, z1 = it.z + reach,
+		y0 = -524288, y1 = 524288, precise_clearance = true}
+	for _, other in ipairs(visible) do
+		local dx, dz = other.x - it.x, other.z - it.z
+		if other.slot < it.slot and math.abs(dx) <= 2 * reach and math.abs(dz) <= 2 * reach then
+			local edge = 2867 / 4096
+			if math.abs(dx) >= math.abs(dz) then
+				if dx > 0 then b.x1 = math.min(b.x1, other.x - edge)
+				else b.x0 = math.max(b.x0, other.x + edge) end
+			elseif dz > 0 then b.z1 = math.min(b.z1, other.z - edge)
+			else b.z0 = math.max(b.z0, other.z + edge) end
+		end
+	end
+	if b.x0 < b.x1 and b.z0 < b.z1 then return b end
+end
+
 -- Story event spots: boxes on the map that start a story scene when you walk in, taken from the
 -- the story spots worth walking to (map:event): listed in the objects list until you have been
 EVENT_LABELS = {
+	["4304:1"] = "Fygg offering light",
+	["4507:0"] = "Celestria's call",
+	["4504:0"] = "Celestria at the world tree",
+	["1500:342"] = "Porth Llaffan departure scene",
+	["1505:0"] = "meeting with the Mayor",
+	["1800:0"] = "Dourbridge bridge scene",
+	["5500:0"] = "Lleviathan introduction",
+	["4201:0"] = "Abbey introduction",
 	-- the Bad Cave: the end of the kidnappers' ledge, where you overhear them; until then the
 	-- chair at their table will not let you sit
 	["7901:359"] = "end of the ledge, above the kidnappers' door: walk here to overhear the kidnappers",
-	-- Gleeba: the shady spot by the north western tree, behind the Mirage Mahal, where Drak, the
-	-- Queen's lost lizard, hides; a clap there scares him out (walking in does nothing)
-	["200:302"] = "shady spot by the north western tree, where Drak the lizard hides: stand here and use the Clap party trick",
-	-- put in by hand: the Temple of the Almighty's top floor
-	["4304:900"] = "the light, up on the raised platform: walk into it, then examine it and offer the fyggs",
-	-- Gittingham Palace, the rooms off the grounds: the healing light on its low platform, between
-	-- the door from the west room and the stairs up (the one spot here live all story long)
-	["406:314"] = "blue healing light, on a low platform: walk into it to get your HP and MP back",
+	["5700:14600"] = "Graveyard scene, north approach",
+	["5700:14601"] = "Graveyard scene, south approach",
+	["5700:14620"] = "East shield field, first approach",
+	["5700:14640"] = "Cross the east shield field",
+	["5700:14641"] = "Cross the west shield field",
+	["5700:14710"] = "gallows",
+	["5705:0"] = "healing point",
+	["2100:12230"] = "approach to the old underground school",
+	["2100:8301"] = "old underground school entrance",
+	["7804:10"] = "quest scene in the side room",
+	["7808:10"] = "hidden chamber entrance",
+	["7809:10"] = "quest scene in the hidden chamber",
+	["20017:0"] = "Quest 148 event",
 }
--- spots that walking into does not use up (something has to be done there, or it can be used
--- again and again)
-EVENT_NO_WALK = { ["200:302"] = true, ["406:314"] = true }
 -- spots the game itself records: seen once this holds (a door_cond code), not when walked into
 -- (the overhearing sets slot flag 2); and spots that do nothing until something else is done
 -- (slot flag 1: the ghost and the gravestone in Bloomingdale)
-EVENT_SEEN_IF = { ["7901:359"] = 0x40002 }
+EVENT_SEEN_IF = { ["7901:359"] = 0x40002, ["20034:29150"] = 110 }
 EVENT_NEEDS = { ["7901:359"] = { 0x40001, "not yet, finish Bloomingdale first: the ghost in Marion's mansion, then the gravestone in its garden" } }
 -- game's trigger files. Each is only live for part of the story (chapter and step), which the
 -- game keeps in two bytes. Once you have walked into one it is marked as done.
 STORY_PROGRESS = 0x02108844
+FIELD_CLOCK = 0x020F37B4
 local events_done = events_done_load
+function pluvi_quest_event_ready()
+	-- Quest 148 uses saved quest key 189. The original scene accepts the
+	-- host or a solo player and skips the field clock's value 1.
+	local state = (u8(STORY_BASE + 0x2CC + 189 // 2) >> 4) & 0xB
+	if state ~= 2 or u32(FIELD_CLOCK) == 1 then return false end
+	local session = 0x020FEFEC
+	if u32(session) == 0 then return true end
+	local slot = u16(0x021015A0)
+	return slot < 4 and u8(session + 0x1038 + slot) == 0
+end
+-- These native regions start separate actor or scene actions. Their volume
+-- records carry no event ID, so the room identifies each route.
+local local_story_regions = {
+	-- The original walk-in regions choose Celestria's two scenes through the
+	-- story variant, even though the map's event script field is zero.
+	[4507] = {{17,1,17,1,-2.47,-5.24,2.33,-3.94,0,-1.73,2.07,12,nil,true}},
+	[4504] = {{17,1,17,1,-3.27,-2.52,3.42,2.47,0,7.79,8.79,13,nil,true}},
+	[1505] = {{7,3,7,3,-2.14,-8.24,-0.24,-1.85,0,-2.7,3.4,nil,nil,true}},
+	[1800] = {{8,1,8,1,-1.22,15.78,1.38,18.58,0,1.21,7.31,nil,163,true}},
+	-- The same native region starts the encounter and the post-battle departure scene.
+	[8612] = {
+		{14,1,14,1,-6840/4096,23388/4096,6225/4096,31170/4096,0,-7004/4096,8151/4096,2,nil,true},
+		{14,2,14,2,-6840/4096,23388/4096,6225/4096,31170/4096,0,-7004/4096,8151/4096,nil,0x40000,true},
+	},
+	[5500] = {{7,4,7,4,-6.24,-15.85,2.95,-13.05,0,-1.07,1.43,nil,0x40001,true}},
+	[20017] = {{19,1,19,99,-4.89,-21.63,-2.69,-20.63,0,-0.50,2.60,nil,367,true,364}},
+}
+-- The 14.4 region rows contain marker indices, not cutscene IDs. Bind
+-- their original marker order to the native selector's matching actions.
+GORTRESS_TOUR_REGIONS = {
+	[2] = {14600, 0x4000C},
+	[3] = {14601, 0x4000C},
+	[4] = {14620, 0x4000E, 4},
+	[5] = {14621, 0x4000E, 4},
+	[6] = {14640, 0x4000F, 5, 0x4000E},
+	[7] = {14641, 0x4000F, 6, 0x4000E},
+}
 local function event_spots()
 	local list = {}
-	local spots = EVENT_SPOTS[u16(MAPID)]
+	local room = u16(MAPID)
+	local spots = local_story_regions[room] or EVENT_SPOTS[room]
 	if not spots then return list end
-	local now = story_now()      -- (the two bytes at the start can lag behind)
-	for _, e in ipairs(spots) do
-		if now >= e[1] * 100 + e[2] and now <= e[3] * 100 + e[4] then
-			local key = u16(MAPID) .. ":" .. e[9] .. ":" .. math.floor(e[5]) .. ":" .. math.floor(e[6]) .. (e[10] and (":y" .. math.floor(e[10])) or "")
-			local base = u16(MAPID) .. ":" .. e[9]
+	local now = u8(STORY_PROGRESS) * 100 + u8(STORY_PROGRESS + 1)
+	for index, e in ipairs(spots) do
+		local first, last = e[1] * 100 + e[2], e[3] * 100 + e[4]
+		local tour = room == 5700 and first == 1404 and GORTRESS_TOUR_REGIONS[index]
+		local event_id, story_variant = e[9], e[12]
+		local complete, requires = e[13], e[15]
+		if tour then event_id, complete, story_variant, requires = table.unpack(tour) end
+		local daylight = room == 1500 and e[9] == 342
+		local pluvi_quest_event = room == 20017
+		-- The original departure region is enabled after Jona speaks in daylight.
+		if daylight then requires = 0x40000 end
+		local prison_transfer = room == 5701 and e[9] == 314
+		local watchtower_region = room == 5702 and (e[9] == 28 or e[9] == 331)
+		if watchtower_region then
+			-- The native regions change a local flag after the generator
+			-- shuts down and before the return sequence finishes.
+			complete, requires = 0x40002, 305
+		end
+		-- Some regions activate after a specific scene and retire on a saved flag.
+		-- Field 14 keeps native entrances available for return trips.
+		if now >= first and now <= last and (not story_variant or u32(0x020F9090) == story_variant)
+			and (not daylight or u32(FIELD_CLOCK) ~= 0)
+			and (not pluvi_quest_event or pluvi_quest_event_ready())
+			and (not complete or not door_cond(complete))
+			and (e[16] or not requires or door_cond(requires)) then
+			local base = room .. ":" .. event_id
+			-- Preserve keys already written to the player's places file.
+			local key = base .. ":" .. math.floor(e[5]) .. ":" .. math.floor(e[6])
+			if base == "7901:359" then key = key .. ":y" .. math.floor(e[10]) end
 			local seen = events_done[key]
 			if EVENT_SEEN_IF[base] then seen = door_cond(EVENT_SEEN_IF[base]) end
 			local x0, x1 = math.min(e[5], e[7]), math.max(e[5], e[7])
 			local z0, z1 = math.min(e[6], e[8]), math.max(e[6], e[8])
 			local need = EVENT_NEEDS[base]
-			list[#list + 1] = { label = (EVENT_LABELS[base] or "story event") .. (seen and ", already seen" or ""),
+			local label = prison_transfer and "lower prison passage" or "story event" .. (seen and ", already seen" or "")
+			list[#list + 1] = { label = label, kind = prison_transfer and 0 or nil, id = prison_transfer and 5707 or nil,
 			                    x = (x0 + x1) / 2, z = (z0 + z1) / 2, event = true, key = key,
-			                    self_tracked = EVENT_SEEN_IF[base] and true or nil,
+			                    event_id = (tour or story_variant or e[14] or daylight or watchtower_region or prison_transfer) and event_id or nil,
+			                    story_variant = story_variant, pluvi_quest_event = pluvi_quest_event or nil,
+			                    event_room = room, event_first = first, event_last = last, event_complete = complete,
+			                    event_requires = requires, event_daylight = daylight or nil, leads_off = e[16] or prison_transfer, prison_transfer = prison_transfer or nil,
+			                    self_tracked = (tour or story_variant or e[14] or daylight or watchtower_region or prison_transfer or EVENT_SEEN_IF[base]) and true or nil,
 			                    not_yet = (not seen and need and not door_cond(need[1])) and need[2] or nil,
 			                    x0 = x0, x1 = x1, z0 = z0, z1 = z1, y0 = e[10], y1 = e[11],
-			                    fy = e[10] and (e[10] + 1.2) or nil }
+			                    fy = e[10] and (e[10] + e[11]) / 2 or nil }
 		end
 	end
 	return list
@@ -4233,7 +4898,7 @@ local function watch_events()
 	local px, py, pz = player_pos()
 	if not px then return end
 	for _, e in ipairs(event_spots()) do
-		if not events_done[e.key] and not e.self_tracked and not EVENT_NO_WALK[e.key:match("^(%d+:%d+)")] and px >= e.x0 - 0.5 and px <= e.x1 + 0.5 and pz >= e.z0 - 0.5 and pz <= e.z1 + 0.5
+		if not events_done[e.key] and not e.self_tracked and px >= e.x0 - 0.5 and px <= e.x1 + 0.5 and pz >= e.z0 - 0.5 and pz <= e.z1 + 0.5
 			and (not e.y0 or (py >= e.y0 - 0.3 and py <= e.y1 + 0.3)) then
 			events_done[e.key] = true
 			local f = io.open(PLACES_FILE, "a")
@@ -4242,29 +4907,39 @@ local function watch_events()
 	end
 end
 
--- Monsters walking about in the open: the game keeps twelve slots for them. Each points at an
--- entry of this area's monster list, which starts with the monster's name.
-MONSTER_SLOTS = 0x020F35A0
+-- The encounter allocator at 021A20C0 uses four banks of twelve slots.
+-- Empty actors have a negative ID; the native lookup at 0200FFE0 uses bit 5
+-- for this actor class. Camera visibility does not determine list membership.
 local function monsters()
 	local list = {}
-	local px, _, pz = player_pos()
-	for k = 0, 11 do
-		local o = u32(MONSTER_SLOTS + 4 * k)
-		if inram(o, 0x198) and u16(o + 2) ~= 0xFFFF and u16(o + 6) ~= 0xFFFF then
+	local room = u16(MAPID)
+	local boss_room = DQ9_GROTTO.is_boss_room(room)
+	for k = 0, 47 do
+		local slot = MONSTER_SLOTS + 4 * k
+		local o = u32(slot)
+		if (boss_room and grotto_boss_active(o))
+			or (not boss_room and inram(o, 0x198) and u16(o) & 0x20 ~= 0 and u16(o + 2) < 0x8000
+				and u32(o + 0x6C) & 1 == 0) then
 			local x, z = s32(o + 0x44) / 4096, s32(o + 0x4C) / 4096
 			local e = u32(o + 0x180)
-			local name = inram(e, 4) and clean(cstring(u32(e), 40)) or ""
-			if name == "" or not printable(name) then name = "monster" end
-			if math.abs(x) < 1000 and math.abs(z) < 1000 and not (px and math.abs(x - px) < 0.05 and math.abs(z - pz) < 0.05) then
-				list[#list + 1] = { label = name, x = x, z = z, my = s32(o + 0x48) / 4096, obj = o, posoff = 0x44, monster = true }
+			if inram(e, 4) then
+				local name = clean(cstring(u32(e), 40))
+				if name == "" or not printable(name) then name = "monster" end
+				local item = {label = name, x = x, z = z, fy = s32(o + 0x48) / 4096, obj = o, posoff = 0x44, monster = true}
+				if boss_room then
+					item.grotto_boss, item.boss_room, item.boss_slot, item.boss_id = true, room, slot, u16(o + 4)
+				else
+					-- A native slot can spawn a different actor at the same address.
+					item.monster_slot, item.monster_species, item.monster_generation = slot, u16(o + 2), u16(o + 0x16A)
+				end
+				list[#list + 1] = item
 			end
 		end
 	end
 	return list
 end
 
--- Who did you just talk to? The nearest person. Their name if the message gives one, otherwise
--- the start of what they said, for example: someone who says "Welcome to the inn".
+-- Learn names explicitly given by the game, or the type of object examined.
 on_new_message = function(text, full)
 	full = full or text
 	local px, _, pz = player_pos()
@@ -4274,9 +4949,7 @@ on_new_message = function(text, full)
 		local d = math.sqrt((c.x - px) ^ 2 + (c.z - pz) ^ 2)
 		if c.key and d < bd then best, bd = c, d end
 	end
-	local known = best and people[best.key]
-	-- a sign read from the wrong side is learned again once it has been read properly
-	if not best or (known and not (best.thing and (known == "sign" or known == "inscription" or known:find("something that says", 1, true) or known:find("reads the sign", 1, true)))) then return end
+	if not best or object_list_label(people[best.key]) then return end
 	local name = text:match("^([%u][%w%.' %-]-): ")
 	-- someone the game itself names (Apus Major, Aquila ...) is speaking: the name is theirs,
 	-- not that of whoever happens to stand nearest you
@@ -4290,40 +4963,16 @@ on_new_message = function(text, full)
 	local label
 	if best.thing then
 		if full:find("reads the sign", 1, true) then
-			-- a sign: remember what it says (the words are on the next page)
-			local said = full:match("reads the sign%.?%s*(.*)$") or ""
-			said = said:gsub("^[%(%s'\"]+", ""):gsub("[%)%s'\"]+$", "")
-			label = (said ~= "" and not said:find("wrong side", 1, true)) and ("sign: " .. said) or "sign"
+			label = "sign"
 		elseif full:lower():find("inscription", 1, true) then
-			local said = full:match("inscription[^%.]*%.%s*(.*)$") or ""
-			said = said:gsub("^[%(%s'\"]+", ""):gsub("[%)%s'\"]+$", "")
-			label = said ~= "" and ("inscription: " .. said) or "inscription"
-		elseif full:match("examines the ([%a%s%-]+)") then
-			label = full:match("examines the ([%a%s%-]+)"):gsub("%s+$", "")
+			label = "inscription"
+		else
+			label = obj_label(best.obj)
 		end
-		name = nil
-	end
-	-- "There appears to be a button on the wand." (the Quarantomb's sage statues): "statue's
-	-- wand with a button"
-	local bx, by = text:match("^There appears to be an? ([%a%s]-) on the ([%a%s]-)%.")
-	if not label and bx and by and #bx < 20 and #by < 20 then
-		label = (by == "wand" and "statue's wand" or by) .. " with a " .. bx
-	end
-	if label then
-		-- already worked out above
 	elseif name and #name <= 24 then
 		label = name
-	else
-		local words, out = 0, {}
-		for w in text:gmatch("%S+") do
-			words = words + 1
-			out[#out + 1] = w
-			if words >= 8 or w:match("[%.!%?]$") or (words >= 4 and w:match(",$")) then break end
-		end
-		local snippet = table.concat(out, " "):gsub("[%.,!%?]+$", "")
-		if snippet == "" then return end
-		label = (best.thing and 'something that says "' or 'someone who says "') .. snippet .. '"'
 	end
+	if not label or label == "-" then return end
 	people[best.key] = label
 	local f = io.open(PLACES_FILE, "a")
 	if f then f:write(best.key .. "|npc|0|0|" .. label .. "\n") f:close() end
@@ -4448,11 +5097,11 @@ function door_lock(mapid, gids)
 	local db = DOOR_LOCKS and DOOR_LOCKS[mapid]
 	if not db or not gids then return nil end
 	local now = story_now()
-	local locked, key = false, nil
+	local locked, key, known = false, nil, false
 	for _, gid in ipairs(gids) do
 		local rules = db[gid]
 		if rules then
-			local first = nil
+			local first, manual_key = nil, false
 			for _, r in ipairs(rules) do
 				if now >= r[1] and now <= r[2] then
 					if not first then
@@ -4460,14 +5109,20 @@ function door_lock(mapid, gids)
 						for _, c in ipairs(r[3]) do if not door_cond(c) then ok = false break end end
 						if ok then first = r[4] end
 					end
-					if r[4] == "u" and r[5] > 0 then key = math.min(key or 9, r[5]) end
+					if r[4] == "u" and r[5] > 0 then
+						key = math.min(key or 9, r[5])
+						manual_key = manual_key or (mapid == 5707 and now >= 1406 and now < 2000 and r[5] == 3)
+					end
 				end
 			end
+			-- The later lower prison rules omit the locked fallback. The key
+			-- permits the original A-button action, and its saved flag opens the door.
+			if manual_key and (not first or first == "u") then first = "l" end
+			if first then known = true end
 			if first == "l" then locked = true end
 		end
 	end
-	if not locked then return nil end
-	return true, key
+	return locked or nil, locked and key or nil, known
 end
 ------------------------------------------------------------------------------ story guide ---
 -- LT + RT (or Y on the keyboard): where to go next in the story, and how to open the locked
@@ -4483,8 +5138,14 @@ GUIDE = {
 	{ ch = { 1, 1 }, areas = { "M01" }, text = "In Angel Falls, gather benevolessence by helping people: clean out the stables, take the lost ring back to the old woman in the church, and talk to the lost spirit in the north east of the village. Then offer it to the tree." },
 	{ ch = { 2, 2 }, areas = { "M01" }, text = "You have lost your wings. In Angel Falls, talk to the Mayor in the westernmost house, then eat and sleep at Erinn's inn on the east side, and leave the village." },
 	{ ch = { 2, 2 }, areas = { "S01" }, text = "In the Mountain Pass, see the crashed Starflight Express, talk to Ivor by the landslide, then go back to the Mayor in Angel Falls." },
-	{ ch = { 2, 2 }, areas = { "S04", "D01" }, boss = "Hammibal", text = "Go to the Hexagon. Level up to about 5 first. Examine the writing in the north, follow the ghost west to a switch, and go down to the lowest floor to find Patty and the boss. Then go back to Angel Falls: there is a scene at the inn, and a little statue hidden behind the inn to show to the ghost, then to Erinn." },
-	{ ch = { 2, 2 }, st = { 206, 206 }, areas = { "S01" }, text = "Go to the Mountain Pass and examine the door of the Starflight Express. After the scene with Stella, carry on along the pass to Stornway." },
+	{ ch = { 2, 2 }, st = { 203, 205 }, areas = { "S04", "D01" }, boss = "Hammibal",
+	  text = "Go to the Hexagon from Angel Falls Region to find Patty. Examine the writing in the north, follow the ghost west to a switch, and go down to the lowest floor.",
+	  text_by_story = {
+		[203] = "Talk to Mayor Litlun and check on Erinn in Angel Falls. Then go to the Hexagon from Angel Falls Region to look for Patty.",
+		[205] = "Return to Angel Falls with Patty. Visit Erinn at the inn and look behind it for the little statue to show to the ghost.",
+	  },
+	},
+	{ ch = { 2, 2 }, st = { 206, 206 }, areas = { "S01" }, text = "Go to the Mountain Pass. The road to Stornway leads north past the landslide." },
 	{ ch = { 2, 3 }, st = { 207, 301 }, areas = { "C01" }, text = "In Stornway, talk to everyone at the inn, and get three companions from Patty at the inn's counter. Then read the sign in the middle of town about the King's request, and go up to the castle north of town to see King Schott in the throne room." },
 	{ ch = { 3, 3 }, st = { 302, 302 }, areas = { "F02", "S02" }, boss = "Wight Knight", text = "Go to Loch Storn to deal with the Wight Knight. Leave Stornway over the small bridge north of town and keep heading north; the loch is in the clearing by the river." },
 	{ ch = { 3, 3 }, st = { 303, 303 }, areas = {}, text = "Go back to Stornway and tell King Schott about the Wight Knight. He is in the throne room, up the middle stairs of the castle." },
@@ -4507,26 +5168,23 @@ GUIDE = {
 	{ ch = { 9, 9 }, areas = {}, text = "In Bloomingdale: talk to the old man at the harbour; in the daytime visit Marion at the mansion in the north; talk to the old woman in the small house in the west; talk to Randolph at the armour shop in the middle of town; then go into Marion's mansion and talk to the ghost on the ground floor, in the people list (it only says \"......\"); then go out into the mansion's garden and examine the gravestone there. Until you have done both, the kidnappers in the Bad Cave cannot be overheard and their chair does nothing." },
 	{ ch = { 9, 10 }, areas = { "D09" }, boss = "Tyrantula", text = "Go to the Bad Cave, north of Bloomingdale. On the first floor, walk to the end of the ledge to overhear the kidnappers, read the sign by their table, then sit in the lone chair at the table; a kidnapper comes out and puts down a ladder. The boss at the end is Tyrantula. Then go back to Bloomingdale for the fygg." },
 	{ ch = { 9, 10 }, st = { 904, 904 }, areas = { "D09", "M09" }, text = "Tyrantula is beaten. Go back to Bloomingdale, into Marion's mansion and out into its garden, the graveyard. Marion's doll sits by the grave, in the people list: examine it for the fygg, and Marion's ship is yours. Then talk to the old man at the harbour, in the people list, about the ship." },
-	{ ch = { 9, 11 }, areas = { "C02", "F15" }, text = "Sail to Gleeba, the desert town on the island to the north. Agree to help the Chancellor on the second floor of the palace. Use the Clap party trick by the north western tree in the shade outside the palace to scare out a lizard, and give it to the Chancellor. Talk to the soldier at the bath on the first floor and the woman south of the bath door. On the roof, go round the big oval building and in from the north to get the Magic Key. Then talk to the man on the fountain and jump into the fountain." },
+	{ ch = { 9, 11 }, areas = { "C02", "F15" }, text = "Sail to Gleeba, the desert town on the island to the north. Enter Mirage Mahal during the day. Agree to help the Chancellor on the second floor of the palace. Take the Gleeba door on the first floor back to town. In town, select the shaded tree west of the palace in Objects and use the Clap party trick there. Catch the lizard and take it to the Chancellor. Talk to the soldier at the bath on the first floor and the woman south of the bath door. On the roof, go round the big oval building and in from the north to get the Magic Key. Then talk to the man on the fountain and jump into the fountain." },
 	{ ch = { 9, 11 }, areas = { "D08" }, boss = "Grand Lizzier", text = "Follow the overgrown lizard into the well, down into the Plumbed Depths. The Queen is on the third floor down, and the boss is the Grand Lizzier. Afterwards, the waterfall in the west of Gleeba hides an item." },
 	{ ch = { 10, 11 }, areas = { "M10", "S06", "F21" }, text = "Sail to Batsureg, on the island north of Gleeba. Talk to Chief Batkhaan in the north western yurt, go to the Hunters' Yurts north of town and examine the northern one, then talk to Batzorig in the southern yurt. Then go north to Mount Ulbaruun, where Batzorig is in a cave to the west." },
 	{ ch = { 10, 11 }, areas = { "F23", "S11", "F22", "D12" }, text = "Talk to the ghost in the cave on Mount Ulbaruun, then go east to Mount Ulzuun. In its north, go into the cave, Gerzuun; the ghost opens the door. Find the Bodura grass at the underground spring. Then go back to Batsureg, rest at the inn, and talk to Batzorig at the southern Hunters' Yurt." },
 	{ ch = { 10, 11 }, areas = {}, boss = "Larstastnaras", text = "Heal up, then step onto the raised ground in the middle of Batsureg to fight the boss, Larstastnaras. Afterwards rest, and go back to the grave where you met Batzorig and his ape." },
 	{ ch = { 11, 12 }, areas = { "F20", "F16", "M11" }, text = "Go to Swinedimples Academy: from the Urdus Marshland head east to Hermany, then north twice. Talk to the man at the gate. In the east dormitory, listen to the students on the second floor, then go into their room. Talk to Fred behind the western house, then rest in your dormitory room. At night, examine the statue on the third floor balcony of the main building." },
-	{ ch = { 12, 12 }, areas = { "D13" }, boss = "Dreadmaster", text = "Go down to the Old School, under the academy: the stairs opened at the founder's grave, east of the main building (stairs down into the Old School, in the exits list). On the second floor down, talk to the ghost teacher, the Dreadmaster, to fight him. Then fly to Alltrades Abbey and go to the glimmering tree in the west to ride the Starflight Express to the Observatory." },
+	{ ch = { 12, 12 }, st = { 1204, 1205 }, areas = { "D13" }, boss = "Dreadmaster", text = "Go to the old underground school in the northeast of the academy grounds. On the second floor down, talk to the ghost teacher, the Dreadmaster, to fight him. Then fly to Alltrades Abbey and go to the glimmering tree in the west to ride the Starflight Express to the Observatory." },
 	{ ch = { 12, 13 }, areas = { "M12", "F26", "H17" }, text = "In Wormwood Creek, buy new gear, rest at the inn until night, then talk to the Mayor at the church. Then go to the cave north of town, squeeze through the small hole in the wall for the Lucida Shard, and talk to Wallace. On the way out the ghost Serena asks for something from town: examine the guardian statue by the weapon shop, then the stone in the church's north east corner, and take her the Serene Necklace." },
 	{ ch = { 13, 13 }, areas = { "F27", "H19", "D14" }, boss = "Gadrongo", text = "From Wormwood Creek go north, then west, to Western Wormwood and the Bowhole. The boss at the bottom is Gadrongo, whose attack can paralyse. Take the Wyrmlight Bow from the pedestal." },
 	{ ch = { 13, 14 }, areas = { "F28", "F29", "F30", "F32", "F33", "M13" }, text = "Go west from Wormwood Creek to Wormwood Canyon, stand on the dragon's face and fire the Wyrmlight Bow to make a bridge of light. Go round the mountains to Upover, in the middle of the Wyrmsmaw region. Talk to the Mayor in the north east, then the guard outside the cave to the right of the Mayor's house." },
-	{ ch = { 13, 14 }, areas = { "D16" }, boss = "Greygnarl", text = "Go through the Magmaroo, six floors and the summit, to the boss, Greygnarl. Afterwards, leave the area for a scene and go back to Upover. Talk to the man in purple armour at the town's entrance." },
+	{ ch = { 13, 14 }, areas = { "D16" }, boss = "Greygnarl", text = "Go through the Magmaroo, five floors, to the boss, Greygnarl. Afterwards, leave the area for a scene and go back to Upover. Talk to the man in purple armour at the town's entrance." },
 	{ ch = { 14, 14 }, areas = {}, text = "Leave your companions at Stornway's inn: the next part is on your own. In Upover, talk to the old woman at the Magmaroo entrance; she wants Drunken Dragon from the brewery down the stairs west of her. Take it to her, then fly to Magmaroo Peak, beat the beast on the southern path, and talk to Greygnarl. Wear the dragon warrior armour he gives you and ride him." },
 	{ ch = { 14, 14 }, areas = { "S07" }, text = "In Gortress, examine the door of your cell, go upstairs and talk to Sterling. Visit the graveyard, examine the barrier, and talk to the soldiers in the east corner and the south corner, then Sterling by the middle bridge. The next day, go to the gallows in the north. Then fly to Stornway to get your companions back." },
 	{ ch = { 14, 14 }, areas = {}, boss = "Goreham-Hogg", text = "Back in Gortress, go up the watch tower, beat the armour guarding the shield generator and turn it off. Sterling opens the way to the boss, Goreham-Hogg, on the first floor; heal at the blue light first. His chest holds the Ultimate Key: use it on the prison doors downstairs, then talk to Sterling." },
-	-- (story steps 1501-1502: to the Realm of the Almighty; 1503 on: back, and on to Gittingham Palace)
-	{ ch = { 15, 15 }, st = { 1501, 1502 }, areas = { "X01", "X03", "X05", "S14" }, text = "All the fyggs are back. Board the Starflight Express: it waits on the 4th floor of the Observatory, at the top. In the front carriage, talk to Sterling and ask for the Realm of the Almighty. There, go north up the glowing stairs to the Temple of the Almighty, talk to Apus Major, Stella and Sterling, then on up to the top of the temple, step into the light and offer the fyggs. Press the guide key in the Realm for the way." },
-	{ ch = { 15, 15 }, st = { 1503, 1599 }, areas = { "X01", "X03", "X05", "S14" }, text = "Back at the Observatory after the Realm of the Almighty. Talk to Stella and Sterling, and board the Starflight Express: it waits on the 4th floor, at the top. In the front carriage, talk to Sterling, then talk to him again and choose Gittingham Palace. You land by a blue tree: walk north until an evil barrier stops you; Celestria takes it away. Go on north into Gittingham Palace." },
-	{ ch = { 14, 15 }, st = { 1400, 1500 }, areas = { "X01", "X03" }, text = "At the Observatory, talk to Apus Major on the second floor: he is in the big room behind the main hall of the 1st floor. In the hall, take the exit called way into the big room behind the hall, where Apus Major is: auto walk goes up the stairs just inside the door outside and along the upper walkway to it. Then go up to the fourth floor, talk to him again by the Starflight Express and board it. In the Realm of the Almighty, go to the top of the second floor, step into the light and offer the fyggs. Then talk to Stella and Sterling, and take the train to Alltrades Abbey." },
-	{ ch = { 15, 16 }, st = { 1500, 1601 }, areas = { "F34", "C04" }, boss = "Godwyn", text = "Travel east from Gortress through the Gittish Empire to Gittingham Palace. Bosses: Hootingham-Gore with two Bad Karmours at the entrance (beat the Karmours first, and use attacks, not spells, on him), Goresby-Purrvis at the top of the outdoor part, then King Godwyn upstairs, who attacks twice a turn and removes your buffs: bring Multiheal or two healers." },
-	{ ch = { 16, 17 }, areas = { "D17", "C04" }, text = "King Godwyn is beaten. On level 2 of Gittingham Palace, the middle door's shining barrier is gone (the floor in front of it hurts: Safe Passage stops that). Go through it and down the stairs, past the priest, into the Oubliette, and down to its sixth floor, where Corvus is chained in the middle room. Free him; the battle you cannot win and a long scene follow. At the Observatory, take the fygg from the great tree, board the Starflight Express, talk to Sterling, eat the fygg, and talk to him again; the Realm of the Mighty is the last dungeon." },
+	{ ch = { 14, 15 }, areas = { "X01", "X03" }, text = "At the Observatory, talk to Apus Major on the second floor, then go up to the fourth floor, talk to him again by the Starflight Express and board it. In the Realm of the Almighty, step into the light at the top of the temple, then examine the offering point to offer the fyggs. Back at the Observatory, talk to Stella and Sterling, then board the Starflight Express. Speak to Sterling aboard to travel to Gittingham Palace." },
+	{ ch = { 15, 16 }, areas = { "F34", "C04" }, boss = "Godwyn", text = "From the Starflight Express landing in the Gittish Empire, follow the road north to the barrier and trigger the scene. Continue to Gittingham Palace after the barrier opens. Bosses: Hootingham-Gore with two Bad Karmours at the entrance (beat the Karmours first, and use attacks, not spells, on him), Goresby-Purrvis at the top of the outdoor part, then King Godwyn upstairs, who attacks twice a turn and removes your buffs: bring Multiheal or two healers." },
+	{ ch = { 16, 17 }, areas = { "D17" }, text = "On the second floor of Gittingham Palace, the sealed door is now open. Go through it into the Oubliette, down to the sixth floor below, where Corvus is chained in the middle room. Free him; the battle you cannot win and a long scene follow. At the Observatory, take the fygg from the great tree, board the Starflight Express, talk to Sterling and answer the fygg prompt. The Realm of the Mighty is the last dungeon." },
 	{ ch = { 17, 18 }, areas = { "X04" }, boss = "Corvus", text = "The Realm of the Mighty: level 43 or more is a good idea. Goreham-Hogg is on the third floor, Hootingham-Gore on the eighth; at the fork after him the main way is west. Jump into the purple pit at the end of the red carpet. Then Goresby-Purrvis, and Corvus on the throne. Go back out of the double red doors; at the second one a scene drops you in the middle, where touching the big glowing red ball starts Barbarus. Heal first: after him comes Corvus, the last boss. Keep Multiheal and Magic Barrier going." },
 	{ ch = { 19, 99 }, areas = {}, text = "The story is finished. Next: in Porth Llaffan, find Jona in the shack in the far south east, stay at the inn until night, talk to the ghost on the shore and say no. Then wear a flowing dress from Wormwood Creek, a watermaul wand from Gleeba and a silver shield from Stornway, see Jona, and follow her to Tywll Cave to fight Lleviathan again. You get Sterling's Whistle, to call the Starflight Express anywhere and fly to new places. Treasure map grottos are the main thing to do after the story." },
 }
@@ -4539,8 +5197,6 @@ KEY_FROM = {
 -- doors the story keeps shut, by where they are: when they open
 STORY_DOORS = {
 	{ code = "C01", label = "treasure room", text = "King Schott opens it as your reward, once you have dealt with the Wight Knight's business at Brigadoom" },
-	{ code = "C04", label = "throne room", text = "talk to him and beat him, and it opens" },
-	{ code = "C04", label = "middle door", text = "the shining barrier goes once King Godwyn is beaten" },
 }
 guide = { prog = {}, loaded = false, boss = nil, boss_story = 0, boss_step = nil }
 GUIDE_FILE = DIR .. "dq9-access-guide.txt"
@@ -4580,6 +5236,11 @@ function guide_step()
 	if not guide.loaded then guide_load() end
 	local now = story_now()
 	local ch = now // 100
+	if ch == 1 and (map_code() or ""):sub(1, 3) == "X01" then
+		local visited = guide.prog[1]
+		if visited and visited.idx == 3 and visited.st <= now then return 2, true end
+		return now == 101 and 1 or 2
+	end
 	local cands = {}
 	for i, s in ipairs(GUIDE) do
 		if ch >= s.ch[1] and ch <= s.ch[2] then cands[#cands + 1] = i end
@@ -4598,14 +5259,17 @@ function guide_step()
 	local best = cands[1]
 	for c = ch - 1, ch do
 		local p = guide.prog[c]
-		if p and p.st <= now and p.idx >= best and guide_has(cands, p.idx) then best = p.idx end
+		if p and p.st <= now and p.idx >= best and guide_has(cands, p.idx) then
+			local step = GUIDE[p.idx]
+			if not step.st or now >= step.st[1] then best = p.idx end
+		end
 	end
 	-- (a step pinned to story numbers you are past is done)
 	while GUIDE[best].st and now > GUIDE[best].st[2] and guide_has(cands, best + 1) do best = best + 1 end
 	-- where you are now: a later step of this chapter that happens here
 	local code = (map_code() or ""):sub(1, 3)
 	for _, i in ipairs(cands) do
-		if i > best and guide_has(GUIDE[i].areas, code) and not (GUIDE[i].st and now > GUIDE[i].st[2]) then best = i break end
+		if i > best and not GUIDE[i].st and guide_has(GUIDE[i].areas, code) then best = i break end
 	end
 	return best
 end
@@ -4680,191 +5344,16 @@ end
 -- beaten (the story number moves past "before"). Door notes: what opens a locked door (by map
 -- number and door part number). The words are from walkthroughs of each dungeon.
 DUNGEON_GUIDE = {
-	-- The Gortress (S07), chapter 14: the same steps in all its parts, by how far the story has
-	-- gone (1404 the first days in the prison, 1405 after Sterling's plan, 1406 the break out).
-	S07 = { name = "The Gortress", before = 1499 },
-	-- The Realm of the Mighty (X04), chapter 17: Corvus's realm, from the Starflight to the summit
-	-- (from walkthroughs, fitted to the maps: the outside is 4400, Interior 1 is L1 behind the left
-	-- door, Interior 2 to 7 are L2 to L6, the discs and the summit above)
-	X04 = { name = "the Realm of the Mighty", before = 1799,
-		M00 = function()
-			local _, py = player_pos()
-			local t = {
-				"Outside, at the bottom, where the Starflight lands. Step on the blue panel on the ground (blue panels are not in the lists): stairs appear up to the terrace. On the terrace, in Doors, take left door, into L1, Interior 1: the way in. Right door is the shortcut into the room off the walled garden, locked until you open it from inside, after L5. Two chests on the terrace to the west, one a mini medal.",
-				"The walled garden, at the bottom of the long vine, after L5: treasure chest 4 holds a seed of life. In Exits, way into the room off the walled garden; in there, in Doors, door out to the front, the right door of the two: walk into it to open the shortcut. After that, from the garden, auto walk to anything at the front goes through the room by itself. To go on: in Exits, way into L6, Interior 7, at the top, by the long vine (auto walk climbs the vine first).",
-				"Higher up, outside: blue panels make bridges and stairs appear, and red vines are the ladders in Items. From L1's other part's exit outside: step on the blue panel, cross the bridge east, climb the ladder to a seed of skill, come back down, north up the ramp and west, step on the next blue panel and climb its stairs, then in Exits, way into L2, Interior 2, up on the ledge above the doors. From L2's exit outside, east up the blue stairs to way into L3, Interior 3, the lower of its two, high up.",
-			}
-			if x04_in_garden(player_pos()) then t[1], t[2] = t[2], t[1] end
-			if py and py > 20 then
-				t[1] = "Outside, at the top, after L5. In Items, treasure chest 4: auto walk climbs down the long vine to the walled garden (a seed of life). Then the room off the garden and its door, the shortcut (step 2). Then in Exits, way into L6, Interior 7, at the top, by the long vine."
-			end
-			return t
-		end,
-		M04 = function()
-			local px, py, pz = player_pos()
-			local t = {
-				"L1, Interior 1. In Exits, door into Interior 1-C, far west: the way on, into L1's other part. The other doors into Interior 1-C cannot be reached from the ground. Treasure chest 3, east behind the railing, comes later (step 2).",
-				"L1's upper part, the north east, which you come down to from L2. Down the ramp to the east, then in Items, ladder, bottom end; up it onto the walkway, and south along it to treasure chest 3. Back up to L2: in Exits, stairs up to L2, Interior 2, from L1's upper part.",
-			}
-			if pz and pz < -38 or (px and px > 20 and pz and pz < -27 and py and py < 2.6) then
-				t[1], t[2] = t[2], t[1]
-			end
-			return t
-		end,
-		M05 = { "B1, Interior 1-A. Follow the path north and up the stairs: in Exits, the one to L1." },
-		M06 = { "B2, Interior 1-B. North to a chest with a seed of magic, then the stairs on the room's west side: in Exits, the one to B1, Interior 1-A." },
-		M07 = {
-			"L1's other part, Interior 1-C, the first time, from L1: east and up the stairs, west to a chest with mirror armour; back, south through the stone arch, as far south as you can: in Exits, the one to B2, Interior 1-B.",
-			"Back up from B1: north, east along the path, and down the stairs: in Exits, exit outside. Outside: step on the blue panel, cross the bridge east, climb the ladder to a seed of skill, come back down, north up the ramp and west, step on the next blue panel and climb its stairs, then in Exits, way into L2, Interior 2, up on the ledge above the doors.",
-		},
-		M08 = { "L2. Go east, then all the way south to a blue chest in the south east corner (pots to the west). Then the south west corner: in Exits, exit outside. Outside, east up the blue stairs to way into L3, Interior 3, the lower of its two, high up. Side trip: the stairs down to L1 lead to L1's upper part, and treasure chest 3 behind the railing." },
-		M09 = {
-			"L3. Go north east and follow the path south: in Exits, exit outside, to a chest with Yggdrasil dew. Come back in. Lieutenant Goreham-Hogg, a boss, is in the list of people. Heal first. Light hurts him most, ice too; fire and darkness barely touch him.",
-			"After him: the south west corner has a chest with a mini medal. The way on: in Doors, door to a big room with stairs up, another door and a treasure chest; then in Exits, the stairs up to L5. The exits to L4 lead to a side trip.",
-		},
-		M10 = {
-			"L4 is a side trip. The way on is L5: in Exits, way down to L3, the nearer one, by the south entrance; in L3, in Doors, door to a big room with stairs up, another door and a treasure chest; then in Exits, the stairs up to L5.",
-			"L4's side trip, for two blue chests: in Exits, way down to L3, north east corner; then south, unlock the door, north east to a blue chest. Back up on L4, south to a way out to the ledge outside, and west over the blue bridge to another blue chest.",
-		},
-		M11 = { "L5. The way on: in Exits, way out, south, to the outside high up, by the top of the long vine. First, the chests: east over the blue bridge, south to a chest with a ruby of protection. Then north to the north east island, west to the north west island, over the bridge at its south east end going east, along the path to a red vine; climb it and follow the path. At the fork, north to treasure chest 1, a blue chest at the tip of the walled path; then south, east over a blue bridge, and south to the way out." },
-		M12 = { "The room off the walled garden. North to a blue chest, treasure chest in Items. Then in Doors, door out to the front, the right door of the two: walk into it to open the shortcut back to where the Starflight lands, if you want to leave and heal. To go on: in Exits, way back out to the walled garden, then way into L6, Interior 7, at the top, by the long vine (auto walk climbs the long vine)." },
-		M13 = {
-			"L6, Interior 7. In Exits, exit outside, south, to the red vine and its blue chest. Outside, climb the red vine, the ladder in Items, to a blue chest, come back down, and back in at the bottom. Then north, west, north up the stairs, and west to the cells, the rooms behind the doors in a row upstairs. A blue chest in one cell, and east of it a red chest with a seed of therapeusis.",
-			"Out of the cells: in Exits, exit outside, north east, upstairs: the way on, to the blue stairs and Hootingham-Gore. Outside, west up the blue stairs, through the door, and talk to Hootingham-Gore, a boss, in the list of people. Heal first. He often casts Bounce, so hit him rather than cast spells at him; light hurts him most.",
-		},
-	},
-	-- The Oubliette (D17), under Gittingham Palace, after King Godwyn: six floors down to the
-	-- prisoner in the last cell (from walkthroughs; the floors are B1 to B6, maps 8701 to 8706)
-	D17 = { name = "the Oubliette", before = 1699,
-		M01 = {
-			"The first floor of the Oubliette. One path only: from the stairs go east, then south, then west past a couple of cells, then north, and follow the path to the stairs down at its end.",
-		},
-		M02 = {
-			"Go east to a hole in the wall: a hidden tunnel leads to two chests, battler's bracers and a mini medal. Come back through the tunnel.",
-			"The stairs down are in the south west corner.",
-		},
-		M03 = {
-			"The prison floor. North first: the bookshelves have recipes. Then on north to the cells: open every cell door and talk to every Celestrian inside; they are the captives you came for.",
-			"When they are all free, the stairs down are in the north east corner.",
+	X04 = { name = "Realm of the Mighty", before = 1800,
+		M00 = {
+			"If the stairs are dark, step on the light tile and cross the stairs while they are lit. Select the onward exit for directions to the tile on your floor.",
 		},
 		M04 = {
-			"Follow the straight path to the middle area, then go east and follow the path to its end, to the stairs down.",
+			"At the two bridges inside, step on the first light tile and cross. Step on the next tile on the far bank, cross the second bridge, and take the stairs to Interior 2. Select that exit for directions from your current side.",
 		},
-		M05 = {
-			"A winding path. At the fork keep going north, to an island with a hole in its middle; go west round it, then on to the stairs down in the north east corner.",
-		},
-		M06 = {
-			"The last floor. Follow the straight path to a broken bridge, then go to the east wall and cross the boxes, going south. The path leads to a room in the south: go in and head east, opening the blue chest on the way.",
-			"At the end is a cell. Heal first, then open it and talk to the one chained in the middle, Corvus, Aquila's teacher. Answer however you like: the battle that follows cannot be won, none of your attacks touch him, so just get through it. A long scene follows, and you end up back at the Observatory.",
-		},
-		M07 = {
-			"Talk to the one chained in the middle, Corvus. Answer however you like: the battle that follows cannot be won, so just get through it. A long scene follows, and you end up back at the Observatory.",
-		},
-	},
-	-- Gittingham Palace (C04), chapter 16, until King Godwyn is beaten (the story stays at 1601
-	-- the whole way through). Parts: the palace grounds outside (C04), South, East, West and North
-	-- on level 1, North Lv 2, the rooms off the courtyard (M06), Lv 2, Lv 3 and Lv 4, the throne
-	-- room. The way is from walkthroughs, fitted to the doors and exits the game has here.
-	C04 = { name = "Gittingham Palace", before = 1602,
-		M00 = function()
-			local _, py, pz = player_pos()
-			if py and pz and py < -2.5 and pz > 25 then
-				return {
-					"You are at the front of Gittingham Palace. The way in is straight ahead: South door, in the doors list. Everything else here is behind it.",
-					"Inside, the South part of level 1, the hall splits in two. The right hand corridor leads to the East part, then through its North door into the North part, where six chests are, and on out into the palace grounds: the way on. The left hand corridor leads to the West part and the west half of the North part, which does not reach the chests; its stairs go up to North level 2, with a bookshelf and a way out onto the roof above this door, to a chest with a mini medal.",
-					"The route after that: back through the East part and out into the palace grounds, the rooms off the grounds, up through levels 2 and 3, then up to Goresby-Purrvis at the top. Press the guide key in each part for its steps.",
-				}
-			end
-			return {
-				"The palace grounds, outside. The ground is two long yards, east and west, joined at the south end; ramparts run above them, and the middle is the highest part, with the throne room door at its top.",
-				"Coming out of the East part by the East door: the two passages on the ground at the inner edge of the yards lead into rooms. The east one has a chest with a seed of deftness; the west one has a chest with a dark shield. From there go north through a door to a blue healing light, then take the stairs up to level 2.",
-				"From level 2, leave by its east exit onto the ramparts. Go north round the wall to a chest with a seed of skill, in the items list.",
-				"Then, up in the middle, one of the two doors called door inside, to a room with stairs, two treasure chests and a second door out: that is level 3, with a red chest and a blue one, one of them a mini medal. Go out by its other door and up the central stairs to the top.",
-				"At the top, Lieutenant Goresby-Purrvis stands in front of the door to the throne room. Heal first. Talk to him to fight: his multislash hits everyone, and his upward slice can hit very hard. When he is beaten, the door opens: go through, cross the bridge north and climb the stairs to King Godwyn.",
-				"King Godwyn has two forms. The second attacks twice a turn, uses fire spells and a wave that cancels your buffs: keep healing rather than buffing, and have sage's elixirs ready.",
-			}
-		end,
-		M01 = {
-			"The South part of level 1, the entrance hall. It splits into two corridors. The right hand one, north east, leads to the East door, into the East part: the way on, and the way to the North part's six chests.",
-			"The left hand one, north west, leads to the West door, into the West part, and from there into the west half of the North part, which is walled off from the chests. Its stairs lead up to North level 2: a bookshelf with Secrets of the Supreme Sage, and a way out onto the roof above the front door to a chest with a mini medal. Optional.",
-		},
-		M02 = {
-			"The East part of level 1. Two chests here, in the items list: a mini medal and a reckless necklace.",
-			"The North door, in the north west corner, leads into the east half of the North part, where six chests stand in a walled square open on its east side: a mini medal, a celestial spear and 5000 gold among them. From there, stairs lead up to North level 2, with the book Secrets of the Supreme Sage on a shelf (optional: it starts the quest that opens up the Sage vocation).",
-			"When you are done, the way on is the other door, the one out into the palace grounds. Outside, the two passages on the ground lead into rooms with a seed of deftness and a dark shield, then on to a healing light and the stairs up to level 2.",
-		},
-		M03 = {
-			"The West part of level 1, off the left hand corridor of the entrance hall. Its North door leads into the west half of the North part, which is walled off from the six chests; stairs there lead up to North level 2, with a bookshelf and a way out onto the roof to a chest with a mini medal.",
-			"For the chests and the way on: back out by the exit to the South part, through the entrance hall to its East door, the East part, and that part's North door.",
-		},
-		M04 = function()
-			local px = player_pos()
-			local chests = "Six chests stand in a walled square in the middle, three red and three blue, among them a mini medal, a celestial spear and 5000 gold; the square is open only on its east side."
-			if px and px < -4 then
-				return {
-					"The west half of the North part, where you come in from the West part. " .. chests .. " This half does not lead to them.",
-					"The quick way to them: the stairs up here, to North level 2's west side, and drop through the hole in the floor up there: you land among the chests. Then walk out of their square on its east side and take the east stairs up to North level 2 again, for the bookshelf with Secrets of the Supreme Sage (it starts the quest for the Sage vocation).",
-					"The long way: back out by exit to West, through the entrance hall to the East part, and through its North door: you come in on the east side. Up on North level 2's west side, a door also leads out onto the west rampart, to a chest with a mini medal above the front door.",
-				}
-			end
-			return {
-				"The east half of the North part, where you come in from the East part. " .. chests .. " Open them all from the items list.",
-				"Then go back out by exit to East, and in the East part take its other door, out into the palace grounds: the way on.",
-				"Optional: the stairs up to North level 2's east side, on this side, lead to a bookshelf, Secrets of the Supreme Sage, that starts the quest for the Sage vocation.",
-			}
-		end,
-		M05 = function()
-			local px = player_pos()
-			if px and px < 0 then
-				return {
-					"North level 2, the west side. A big hole in the middle of the floor looks down on the North part's six chests; the bookshelf, with Secrets of the Supreme Sage, is across it on the east side, and no way leads round.",
-					"To get to both: drop through the hole (hole in the floor, in the exits list). You land among the six chests below: open them. Walk out of their square on its east side, then take the stairs up to North level 2's east side; the bookshelf is beside the top. Examine it to start the quest for the Sage vocation.",
-					"The door out onto the palace grounds' west rampart, here on the west side, leads round the wall to a chest with a mini medal, above the front door. Optional.",
-				}
-			end
-			return {
-				"North level 2, the east side. Examine the bookshelf: Secrets of the Supreme Sage, the start of the quest for the Sage vocation (it is in the objects list).",
-				"Nothing here leads on. Take the stairs back down, then exit to East, and in the East part its other door out into the palace grounds.",
-			}
-		end,
-		M06 = {
-			"The rooms off the palace grounds, on the ground floor. One side has a chest with a seed of deftness, the other a chest with a dark shield (the items list).",
-			"Go north through the door to the blue healing light: walk into it to get your HP and MP back. Then the stairs up, to level 2. (After King Godwyn, a priest is here to save with.)",
-		},
-		M07 = {
-			"Level 2. A bookshelf on the west side has recipes; stairs on the east side lead up to more bookshelves with recipes, level 3's north room. Both are optional.",
-			"The way on is the exit on the east side, out onto the ramparts: north round the wall to a chest with a seed of skill, then into the middle by one of the doors to a room with stairs and two treasure chests, up towards Goresby-Purrvis.",
-			"A door here with a shining barrier is kept shut until King Godwyn is beaten; it then leads down to the Oubliette.",
-		},
-		M08 = {
-			"Level 3, in the middle of the palace. A red chest and a blue chest here, one of them a mini medal: go round the room to them.",
-			"Then go out by the other door and up the central stairs to the top, where Goresby-Purrvis guards the throne room door. Heal before you talk to him.",
-		},
-		M09 = {
-			"The way to the throne room. Cross the bridge north and climb the stairs; King Godwyn is at the top. Heal and get ready before you talk to him: two forms, the second attacks twice a turn and cancels your buffs.",
-		},
-	},
-	-- The Realm of the Almighty (X03), chapter 15, before the fyggs are offered
-	X03 = { name = "The Realm of the Almighty", before = 1502,
-		M01 = {
-			"The Realm of the Almighty, the lower part, where the Starflight Express sets you down. The way on is north, up the long glowing stairs: stairs to Realm of the Almighty 2, in the exits list. The doors at the top open as you come.",
-		},
-		M02 = {
-			"The upper part of the Realm: the long stairs up from where you come in, then a square at the top. Straight ahead, north, is the Temple of the Almighty. Go in by its door: Temple of the Almighty door, in the doors list. (The side steps on either side of the door lead into the same hall, but the door is the easy way.)",
-			"Side trips, optional: on the right, east, exit to Small Temple 2, a small temple with three inscriptions on the walls telling the Almighty's story. A guide also tells of a small temple off the west side with a red chest, a white knight's shield.",
-			"The way on is inside the temple: Apus Major, Stella and Sterling wait just inside the door, and the way up is further in, at the north end of the hall.",
-		},
-		M03 = {
-			"The Temple of the Almighty. Apus Major, Stella and Sterling wait just inside the door; talk to them. The way on is up: stairs up to the temple's top floor, the way on, in the exits list. There are two, on the raised sides of the hall, left and right; from whichever side you are on, pick the one you can get to. Up there, walk to the light.",
-		},
-		M04 = {
-			"The temple's top floor, the grassy room. The light is up on the raised platform in the middle, north of the stairs you came up: it is in the objects list. Walk to it. Apus Major gives you the fyggs: examine the light and offer them. A long scene follows, and you are taken back to the Observatory.",
-		},
-		M05 = {
-			"A small temple, off the west side of the Realm's upper part. Its red chest holds a white knight's shield. Then back out the way you came.",
-		},
-		M06 = {
-			"A small temple, off the east side of the Realm's upper part, with three inscriptions on the walls, in the objects list, telling the Almighty's story. Nothing else is here: exit to Realm of the Almighty 2 takes you back out. The way on is the stairs up beside the Temple of the Almighty's door.",
+		M11 = {
+			"Cross the light bridges to the red vine and climb it.",
+			"Cross the upper bridge. Take the sloping path down on the east bank, then use the next two light tiles to reach the onward exit.",
 		},
 	},
 	-- Tywll Cave (D06): the shore and the high ledge outside, the 1st floor with two side caves,
@@ -5107,198 +5596,6 @@ DUNGEON_GUIDE = {
 			}
 		end,
 	},
-	-- The Plumbed Depths (D08), under Gleeba, through the well in the Queen's bathing chamber.
-	-- B1 is in three parts: the upper part where you come in; the lower part, reached only
-	-- through the ghost king's room (in by its roof, out by its south door); and a ledge at the
-	-- top of a ladder with the stairs down to B2. Then B2, its ladder down a hole to B3, and the
-	-- boss, the Grand Lizzier (Drak). The names are in EXIT_NAMES_XY and DOOR_NAMES_XY.
-	D08 = { name = "The Plumbed Depths", before = 1104,
-		M02 = {
-			"The Plumbed Depths, B1: the start, under the dried-up well in the Queen's bathing chamber. The way on is north: way on, north, into B1, in the exits list.",
-		},
-		M03 = function()
-			local n = nav_ready()
-			local px, py, pz = player_pos()
-			local R = n and px and reach_region3(n, px, py, pz, {}, 12000, 0.25)
-			local function has(x, z, y) return R and reach_near3(R, n, x, z, y) end
-			if has(-3.5, -17.1, 0.8) and not has(-16.3, -5.8, 0.5) then
-				return { "B1, at the top of the ladder. The way on is the stairs down to B2, in the exits list. Optional: a pot here, in the items list." }
-			end
-			if has(-16.3, -5.8, 0.5) then
-				return {
-					"B1's lower part, out of the ghost king's room. Optional: the red chest to the south west, in the items list, has an enchanted stone.",
-					"North of here, under the stone bridge, is the purple door to the jail, in the doors list. The Magic Key opens it, the key from the red chest in the Mirage Mahal's dome. Inside, the cells are locked; the stairs down, west, to the graves lead to a chest with mythril ore. Optional too.",
-					"The way on is the ladder in the north east, on the wall of a passage reached through the low archway under the stone bridge, east of the king's room: pick ladder, bottom end, in the items list, and auto walk takes you there and climbs it. Or pick the stairs down to B2 in the exits list, and it goes by the ladder. At the top, take the stairs down to B2.",
-				}
-			end
-			return {
-				"B1, the upper part, where you came in. Optional: a barrel and pots along the way, in the items list. Monsters wander here.",
-				"The way on goes through the small room in the middle, where the ghost of the old king is: take the stairs up onto the roof of the ghost king's room, and down into it, the way on, in the exits list. The two pots on its roof are optional.",
-				"The chest, the purple door, the ladder and the stairs to B2 are all in B1's lower part, which the lists say you cannot reach from here: it is only reached through the ghost king's room, out of its south door.",
-			}
-		end,
-		M04 = {
-			"The ghost king's room. Talk to the ghost, in the people list: it is Aqeus, the old king of Gleeba and the Queen's father, who asks you to save her. The bookshelf beside him has alchemy recipes.",
-			"Then go out by the south door, out to B1's lower part, the way on, in the doors list.",
-		},
-		M07 = {
-			"The jail, behind the purple door. The cells are locked and stay shut. Take the stairs down, west, to the graves and a chest, in the exits list: the chest in the north of that room has mythril ore.",
-			"Then come back and go out by the door back out to B1. The way on is the ladder in the north east of B1's lower part, through the low archway under the stone bridge.",
-		},
-		M08 = {
-			"The graves under the jail. The chest in the north of the room, in the items list, has mythril ore. Then take the stairs back up to the jail, and out to B1: the way on is the ladder in the north of B1's lower part.",
-		},
-		M05 = {
-			"B2, the watery floor. The way on is the ladder down the hole to B3, the way on, in the exits list, north of the middle: pick it, and auto walk takes you there and climbs down it.",
-			"Optional chests first, all in the items list: two blue chests in a side room to the south east, a red chest with a mini medal through an archway to the north west, and a red chest with a magic shield through the arch north of the ladder. Barrels to the south east.",
-			"Heal before you climb down: the boss is on B3.",
-		},
-		M06 = {
-			"B3. The Queen is calling for help. The way to the left is blocked: go round the other way, to the north west corner, where the Queen and Drak are.",
-			"Heal everyone first. Drak has grown huge: he is the boss, the Grand Lizzier. He acts once a turn, with Fire Breath on everyone, Intimidating Scream, which can stop someone acting for a turn, and plain attacks. Keep everyone's HP up; Dragon Slash, a sword skill, does extra damage to him.",
-			"After the fight, watch the scene: you get the fifth fygg. Press this again for where the story goes next.",
-		},
-		M09 = {
-			"The boss's room. The boss is the Grand Lizzier, Drak grown huge. He acts once a turn, with Fire Breath on everyone, Intimidating Scream, which can stop someone acting for a turn, and plain attacks. Keep everyone's HP up; Dragon Slash, a sword skill, does extra damage to him.",
-			"After the fight, watch the scene: you get the fifth fygg.",
-		},
-	},
-	-- The Old School (D13), under Swinedimples Academy, down the stairs at the founder's grave
-	D13 = { name = "The Old School", before = 1206,
-		M01 = {
-			"The Old School, B1: a library of tall bookshelves. The way on is the stairs down to B2, the way on, in the exits list, at the far end. The way climbs over the shelves, by stairs made of books and two ladders: pick the stairs and auto walk finds the way, by the ladders where it needs them.",
-			"Optional chests, in the items list: a blue chest; a red chest with a brainy bracer, down a ladder and through a door; and a red chest with a seed of therapeusis, past a wooden plank across the shelves.",
-		},
-		M02 = {
-			"The Old School, B2. Optional: the bookshelves through the door to the west have recipes, and a red chest to the south has an Einhänder.",
-			"The way on is the open door in the wall past the beds, to the classroom, in the exits list. It is the long way round, through the west: a pot blocks the narrow passage there, and auto walk smashes it on the way. Heal before you go in: the boss is inside.",
-		},
-		M03 = {
-			"The classroom. The missing pupils are being lectured by the ghost of Sir Sternivus Swinedimple, the founder. Talk to the ghost, in the people list, and he becomes the boss, the Dreadmaster.",
-			"He casts Zammle on everyone, Crackle, Double Trouble, which lets him act twice, and Psych Up, which makes his next attack far stronger: heal after it, or defend. Keep everyone's HP up. After the fight you get the last fygg.",
-		},
-	},
-	-- The Bowhole (D14): the hollow outside (D14), the first cave with its three holes (M01),
-	-- four floors down (M02, M04, M05, M06), a short cut room (M03), and the boss's hall (M07).
-	D14 = { name = "The Bowhole", before = 1399,
-		M00 = {
-			"The Bowhole, outside. The way in is the cave mouth at the north end, exit to Cave 2 - in the exits list; Serena's prayer has cleared the barrier there.",
-			"Optional first: three chests to the east, in the items list. The locked door in the north east, Cave 4 - door, opens from inside the cave later, as a short cut back here.",
-		},
-		M01 = {
-			"Cave 2, the first cave. Optional: the ghost at the north end, Dr Earlybird, in the people list, teaches you the party trick Weird Dance.",
-			"The way down is one of three holes in the floor, each in the exits list as exit to Cave 3 -, basement. All three drop to the same floor, so walk into whichever is nearest.",
-		},
-		M02 = {
-			"Cave 3, the first basement. Chests, all in the items list: a few in the north west, a red one with a mini medal; one in the south west; a prayer ring to the south; and gold in the far east.",
-			"Optional short cuts: in the far south east, stairs up to Cave 4 -, a little room with a door out to the hollow by the entrance; open it and it stays open, a quick way back in after a rest. Two doors in the middle of the floor open only from one side, from the north.",
-			"The way on: the stairs down in the north east, exit to Cave 5 - B2 in the exits list.",
-		},
-		M03 = {
-			"Cave 4, the short cut room. One exit goes back down into Cave 3; the other is the door out to the hollow outside, by the entrance. Go through it once and it stays open.",
-		},
-		M04 = {
-			"Cave 5, the second basement. Chests, in the items list: one far to the north, with a holy talisman; one in the north west; and two together in the south east, one with light gauntlets.",
-			"The way on: the stairs down in the south west, exit to Cave 6 - B3 in the exits list.",
-		},
-		M05 = {
-			"Cave 6, the third basement. Chests, in the items list: a blue chest to the north, and a red chest with a gold bar down a side passage in the east.",
-			"Liquid metal slimes turn up on this floor: a lot of experience, but they run, so hit hard and fast. The guides suggest being around level 33 for the boss.",
-			"The way on: the stairs down on the west side, exit to Cave 7 - B4 in the exits list.",
-		},
-		M06 = {
-			"Cave 7, the fourth basement. Go straight north to the building at the far end, exit to Cave 8 - B4 Interior. Heal first: the boss is inside.",
-		},
-		M07 = {
-			"The boss's hall. Examine the stone statue to start the fight with Gadrongo, a beast.",
-			"He acts once a turn. His Ground Pound hits the whole party hard, or one member very hard; Heart Breaker can paralyse; he sometimes uses Burning Breath. Keep one person on healing, and use skills strong against beasts. Sleep, paralysis and the like do not work on him.",
-			"After the fight, examine the pedestal for the Wyrmlight Bow. Then Evac out, go back to Wormwood Creek, and cross the bridge opposite the way in to Wormwood Canyon: stand on the panel there and use the bow.",
-		},
-	},
-	-- The Magmaroo (D16): the game's floors L1 to L6 are its maps Lv 1 to Lv 7 (L1 is M02 and M03,
-	-- L2 is M04, L3 is M05 to M07, L4 M08, L5 M09 and M10, L6 M11), then the summit (M12) and
-	-- Greygnarl's lair (M13).
-	D16 = { name = "The Magmaroo", before = 1499,
-		M02 = {
-			"The Magmaroo, L1. Optional: north east, then east, then south to a way outside, with a blue chest out there.",
-			"The way up: the stairs in the north west, in the exits list.",
-		},
-		M03 = {
-			"Outside on L1: a blue chest, in the items list. Then go back in and take the stairs up in the north west.",
-		},
-		M04 = {
-			"L2. Chests, in the items list: one with 1,500 gold to the north west, across the lava (each step on lava hurts a little); and a seed of defence in the south east corner.",
-			"A red chest with a mini medal stands up on a ledge in the north, where the list says no way there. You get to it from L3: its stairs in the north come down onto that ledge.",
-			"The way on: the stairs to the 4th floor that you can reach, in the exits list. The other one, out of reach, is the way down to the ledge from above.",
-		},
-		M05 = {
-			"L3. Optional: the stairs down in the north go to L2's ledge, with the red chest and its mini medal.",
-			"The way on: south to the way outside. Out there, go west, then south where you can, for a red chest with saint's ashes; then on west to the stairs up to L4.",
-		},
-		M06 = {
-			"L3, past the way outside. Go west; where you can turn south, a red chest with saint's ashes, in the items list. Then on west to the stairs up to L4, in the exits list.",
-		},
-		M07 = {
-			"L3, on the way to L4. The way on is the stairs up to L4, in the exits list. The red chest with saint's ashes is south of the way west, if you have not opened it.",
-		},
-		M08 = {
-			"L4, a tangle of stairs. Left from where you come in, stairs go up onto a high platform; a walkway under it only has pots.",
-			"On the platform, go west and take the stairs down. South, then east down a slope onto the dirt path at the level of the lava, and follow it east to a red chest with a Hades' helm. It is cursed: do not wear it.",
-			"The way on: follow the dirt path back west, past where you came down, then round to the north west and up the next stairs. North across an empty area, past stairs, then down stairs on the right onto another dirt path. Follow it north to stairs up, then east along the top to the stairs up to L5. The walls keep you off the lava; auto walk knows the way.",
-		},
-		M09 = {
-			"L5. Optional: south, past the stairs up, to a room outside at the far south, with a chest of safety boots.",
-			"The way on: the stairs up.",
-		},
-		M10 = {
-			"The room outside on L5: the chest with safety boots, in the items list. Then go back in and take the stairs up.",
-		},
-		M11 = {
-			"L6: go south and out to the summit.",
-		},
-		M12 = {
-			"The summit. Follow the path round, with a blue chest on the way, into the middle to Greygnarl's lair. Heal first.",
-		},
-		M13 = {
-			"Greygnarl's lair. He is a dragon: Fire Breath hits everyone, Blinding Light makes your attacks miss more, and he hits hard. Dragon Slash, a sword skill, does extra damage to him.",
-			"After the fight he will not help. Leave, Zoom back to Upover, and talk to the man in purple armour by the entrance; the story guide has the rest.",
-		},
-	},
-	-- Gerzuun (D12): the ruined village inside Mount Ulzuun (M01), its huts and cellar (M02 to
-	-- M06), and the way to the Bodura grass: the Hidden Passage (M07) and the Depths (M08). No
-	-- boss; the steps stay for the optional chests.
-	D12 = { name = "Gerzuun", before = 99999,
-		M01 = {
-			"Gerzuun, the ruined village inside Mount Ulzuun. You come in at the south east, through the gate Bayarmaa opened. The way to the Bodura grass is the door in the north cave wall: exit to Hidden Passage, in the exits list. Everything else here is optional.",
-			"Optional, on the east side: exit to basement, north of the gate, goes down to the old jail, with two chests: a sober ring and Hephaestus' flame. Exit to Church, further north, has only pots.",
-			"Optional, in the west: exit to Yurt A, in the south west, has two cupboards to search. The Well, at the far west, goes down to a chest, a cupboard and pots. Exit to Gerzuun - Underground Passage, in the far north west, is not a passage, just a small hut, with a red chest with a mini medal, and a cupboard.",
-			"The chests outside are in the items list: some on the ground between the huts, and some a level higher, up on the walkways at the ends of the bridges; a slime crown and a resurrock are among those. Auto walk finds the way up. A chest the list may show by the slanting rock, north of the middle, is not really there: stand on its spot and it is taken off the list.",
-			"When you are ready, go through exit to Hidden Passage, in the north cave wall.",
-		},
-		M02 = {
-			"The Church: a small hut with two pots and nothing else. Go back out by the way out in the exits list.",
-		},
-		M03 = {
-			"The old jail under the village. The cells are locked and stay shut. At the north end of the room, a little to the west of where you came in, are two chests, in the items list: a sober ring and Hephaestus' flame. Then go back up by the way out in the exits list.",
-		},
-		M04 = {
-			"Yurt A: two cupboards to search for something random, and nothing else. Go back out by the way out in the exits list.",
-		},
-		M05 = {
-			"The bottom of the well: a chest, a cupboard and two pots close by, in the items list. Then climb back out by the way out in the exits list.",
-		},
-		M06 = {
-			"A small hut in the north west of the village: a red chest with a mini medal, and a cupboard, both in the items list. Then go back out by the way out in the exits list.",
-		},
-		M07 = {
-			"The Hidden Passage: a long way north. The ghosts of the villagers are here, in the people list; talking to them is optional.",
-			"At the far north end are the stairs down to the Depths, in the exits list. Take them.",
-		},
-		M08 = {
-			"The Depths, the underground spring. No monsters come here. From the stairs, go south to the strange grass by the water, in the items list, and press A at it to pick the Bodura grass.",
-			"Then leave: Evac takes you straight out of Gerzuun, or go back up the stairs, south through the Hidden Passage, and out of the village by the gate in the south east. Take the grass to Batzorig, in the southern Hunters' Yurt.",
-		},
-	},
 	-- Zere Rocks (M07): the slime in the north east house starts the boss, Garth Goyle
 	M07 = { name = "Zere Rocks", before = 803,
 		M00 = {
@@ -5350,90 +5647,6 @@ DUNGEON_GUIDE = {
 		doors = { [7301] = { [8] = "it opens from the inside: you unlock it from the western tower. Go down to the basement, up into the western tower, then south to this door; after that it is a short cut." } },
 	},
 }
--- The Realm of the Mighty above L6: the discs and the summit, one route for all of them
-do
-	local disc = {
-		"After Hootingham-Gore: east, down the stairs at the end and east again to a chest with a rusty sword; then west to a ladder and up. Up the short ladder to a chest with a spellward circlet, south out of the room, east through a door, up the stairs and the ladder; then west and up the stairs.",
-		"On the next floor go south and walk off the edge of the red carpet: you drop into an air vent. East to a chest with an elfin elixir, then west to Goresby-Purrvis, a boss: wind, blast and darkness hurt him; fire, ice and light barely do.",
-		"After him go north into the palace, east or west up the stairs, and through the middle door. Heal, then talk to Corvus. He attacks twice a turn and builds up tension: light hurts him most. After the scene, go north and examine the sphere: Barbarus, then Corvus again, the last battles of this part.",
-	}
-	for k = 14, 25 do DUNGEON_GUIDE.X04[string.format("M%02d", k)] = disc end
-	-- the summit: the outside of the palace, and the palace
-	DUNGEON_GUIDE.X04.M22 = {
-		"The outside of the palace at the summit, after Goresby-Purrvis. In Doors, middle door, into the palace at the summit: the way on. The two ways in up on the east and west sides are on the ledge by the top door, which you come out on from the palace's top floor.",
-		disc[3],
-	}
-	-- after Corvus at the top of the palace: out of the palace's middle door, a scene, and you are
-	-- by the stairs of light up to the dark sphere (map 4403)
-	DUNGEON_GUIDE.X04.M03 = function()
-		local _, py = player_pos()
-		if story_now() >= 1702 and py and py < 72 then
-			return { "The room under the stairs of light, up the ladder from Disc 5: a dead end, the stairs of light are far above. In Exits, exit to Disc 5, back down the ladder. Then in Disc 5, the one to Disc 1; in Disc 1, the one to Disc 2; in Disc 2, the one to Disc 3; and in Disc 3, the one to the stairs of light, down its ladder. That brings you out by the stairs of light, below the dark sphere." }
-		end
-		if story_now() >= 1702 then
-			return { "The stairs of light, north, up to the dark sphere. In People, Corvus, the boss: auto walk takes you straight up the stairs to it. Heal, then press A at the sphere: Barbarus, then Corvus again, the last battles of this part." }
-		end
-		return disc
-	end
-	DUNGEON_GUIDE.X04.M23 = {
-		"Inside the palace at the summit. Go up the stairs on the east or the west side, then through the middle door at the top, to the palace's top floor. Heal first: Corvus is there. Talk to him; he attacks twice a turn and builds up tension, and light hurts him most.",
-		"After the scene, go north and examine the sphere: Barbarus, then Corvus again, the last battles of this part.",
-	}
-	DUNGEON_GUIDE.X04.M24 = function()
-		if story_now() >= 1702 then
-			return { "Corvus is beaten, for now, and waits for you below. Leave the palace at the bottom: in Doors, door to the outside of the palace at the summit, out onto the ledge by the top door; then in Exits, way into the palace, up on the west side (or east), back in on the ground floor; then in Doors, door to the outside of the palace at the summit, the middle door. Outside a short scene takes you to the stairs of light; in People, Corvus, the boss, is the dark sphere at the top. Heal before you press A at it: Barbarus, then Corvus again." }
-		end
-		return { DUNGEON_GUIDE.X04.M23[1], DUNGEON_GUIDE.X04.M23[2] }
-	end
-	-- back to the dark sphere after Corvus at the top of the palace (beaten, or after a wipe): Disc 1,
-	-- 2, 3, then Disc 3's ladder down to the stairs of light
-	local SPHERE_WAY = {
-		M14 = "Back to the dark sphere: in Exits, exit to Disc 2.",
-		M16 = "Back to the dark sphere: in Exits, the one to Disc 3.",
-		M17 = "Back to the dark sphere: in Exits, the one to the stairs of light, down its ladder.",
-		M19 = "Back to the dark sphere: in Exits, the one to Disc 1; then in Disc 1, the one to Disc 2; in Disc 2, the one to Disc 3; in Disc 3, the one to the stairs of light. The ladder up from here only leads to a dead end under them.",
-	}
-	-- Disc 1, where Hootingham-Gore was: its three exits, as the lists name them
-	DUNGEON_GUIDE.X04.M14 = {
-		"L8, Disc 1, after Hootingham-Gore. A side trip first: in Exits, exit to Disc 5, east; down the stairs at the end and east again to a chest with a rusty sword, then come back. The way on is west: in Exits, exit to Disc 2.",
-		disc[1]:gsub("^After Hootingham%-Gore: east, down the stairs at the end and east again to a chest with a rusty sword; then west", "From Disc 1's exit to Disc 2: west"),
-		disc[2], disc[3],
-	}
-	for k, line in pairs(SPHERE_WAY) do
-		local base = DUNGEON_GUIDE.X04[k]
-		DUNGEON_GUIDE.X04[k] = function()
-			local b = type(base) == "function" and base() or base
-			if story_now() >= 1702 then
-				local t = { line }
-				for _, x in ipairs(b) do t[#t + 1] = x end
-				return t
-			end
-			return b
-		end
-	end
-end
--- Gittingham Palace after King Godwyn (story 1602): the way down to the Oubliette, from each part
-do
-	local after_way = "Level 2's middle door is reached from level 2's north side, and the way onto that side is up from the ramparts, which the raised middle of the palace grounds does not reach. From the top, go down the central stairs and into level 3 by one of the two doors (door inside, to a room with stairs, two treasure chests and a second door out). In level 3 take the stairs down to level 2's middle walkway, then the door out south, onto the palace grounds' walkway. From there take the passage up on the east or west rampart, into level 2: on its north side, go to the middle door; its shining barrier is gone now. The floor in front of it hurts; the Safe Passage spell stops that, or just walk across quickly. Behind it, stairs lead down to a room with a priest (save there), and from there the way down to the Oubliette. From the ground instead (out of the East part by its East door, into the palace grounds' east yard): walk round to the passage on the ground, into the west room off the palace grounds, then take the stairs up to level 2, by the healing light; that also brings you onto level 2's north side. The outer west rampart, where North level 2's west door comes out, leads to neither."
-	local after = {
-		M09 = { "King Godwyn is beaten. Stella says the Celestrians are held somewhere else in the palace: down in the Oubliette, under it. Take the exit here, back down to the top of the palace grounds.", after_way },
-		M00 = { "King Godwyn is beaten, and the captive Celestrians are down in the Oubliette, under the palace.", after_way },
-		M08 = { "Level 3. Take the stairs down to level 2's middle walkway, then its door out south, onto the palace grounds' walkway; from there take the passage up on the east or west rampart, into level 2, and you come in on its north side. (The other stairs here are in a walled off part with the bookshelves, and the ways out onto the raised middle of the grounds do not reach the ramparts.) On level 2's north side go to the middle door, whose shining barrier is gone now that King Godwyn is beaten. The floor in front of it hurts: Safe Passage stops that, or walk across quickly." },
-		M07 = { "Level 2. The door in the middle is open now that King Godwyn is beaten: go through it, and in the room behind it take the stairs down to level 1's middle, by the priest and the way down to the Oubliette. It is reached from level 2's north side; if you are on the walled in walkway in the middle, go out by its door out south, onto the palace grounds' walkway, and take the passage up on the east or west rampart, into level 2. The floor in front of it hurts; the Safe Passage spell stops that, or just walk across quickly. Behind it, stairs lead down to a room with a priest, where you can save, and then the way down to the Oubliette." },
-		M06 = { "This floor has the priest, to save with, and the way down to the Oubliette, now that King Godwyn is beaten: both are a few steps from the stairs up to level 2, to the room behind its middle door. Heal at the blue healing light first if you can reach it from here, then go down: the captive Celestrians are on the Oubliette's third floor, and the one Aquila asked you to free is at the very bottom." },
-	}
-	local rest = "King Godwyn is beaten, and the captive Celestrians are in the Oubliette, under the palace. Go to level 2's middle door, whose shining barrier is gone now: from the palace grounds, up through level 3 (the doors in the middle of the grounds) and down its stairs to level 2, or up the stairs from the rooms off the grounds."
-	local G = DUNGEON_GUIDE.C04
-	for _, k in ipairs({ "M00", "M01", "M02", "M03", "M04", "M05", "M06", "M07", "M08", "M09" }) do
-		local before_part = G[k]
-		local a = after[k] or { rest }
-		G[k] = function()
-			if story_now() >= 1602 then return a end
-			if type(before_part) == "function" then return before_part() end
-			return before_part
-		end
-	end
-end
 function dungeon_guide()
 	-- (the map's own number says which part it is: the code in memory is the file's, and the
 	-- eastern tower's file is "D03M02")
@@ -5481,83 +5694,161 @@ end
 -- each press: the next step of the part of the dungeon you are in; after the last one, the
 -- story's next step; then round again. A new part starts from its first step.
 guide_press = { code = nil, n = 0 }
--- The walkthrough names exits and doors as the lists read them: after each one it names, where
--- it is in that list from where you stand ("Exits, 7 of 8"). The lists go nearest first, so the
--- numbers are worked out each time a step is read.
-function guide_numbers(text)
-	if not NEARBY_IN_CATEGORY then return nil end
-	local found = {}
-	for ci, cname in ipairs(CATEGORIES) do
-		if cname == "Exits" or cname == "Doors" or cname == "Items" then
-			local l = NEARBY_IN_CATEGORY(ci)
-			-- (the part before the first comma, when nothing else in the list starts the same:
-			-- "way into the room off the walled garden", "treasure chest 4" when it is opened)
-			local heads = {}
-			local nns = {}
-			for _, it in ipairs(l) do
-				local h = (it.label or ""):match("^([^,]+)") if h then heads[h] = (heads[h] or 0) + 1 end
-				local n2 = (it.label or ""):match("^(.-) %d+$") or (it.label or ""):match("^(.-) %d+,")
-				if n2 then nns[n2] = (nns[n2] or 0) + 1 end
-			end
-			for k, it in ipairs(l) do
-				local keys = {}
-				local lab = it.label or ""
-				keys[#keys + 1] = lab
-				local short = lab:gsub(", it goes %a+$", "")
-				if short ~= lab then keys[#keys + 1] = short end
-				-- (several alike, numbered "exit to Disc 2 1", "exit to Disc 2 2": the text names them
-				-- without the number, and each gets its place)
-				local nn = lab:match("^(.-) %d+$") or lab:match("^(.-) %d+,")
-				if nn and #nn >= 8 and (nns[nn] or 0) >= 2 then
-					local a, b = text:find(nn, 1, true)
-					-- (not when the text goes on with a number of its own: "treasure chest 4",
-					-- "exit to Disc 2")
-					if a and not text:sub(b + 1, b + 1):match("[%w]") and not text:sub(b + 1, b + 3):match("^ %d") then keys[#keys + 1] = nn end
-				end
-				local hd = lab:match("^([^,]+)")
-				if hd and hd ~= lab and heads[hd] == 1 and #hd >= 14 then
-					-- (only where the text does not go on with more of a longer name)
-					local a, b = text:find(hd, 1, true)
-					if a and not text:sub(b + 1, b + 1):match("[%w]") then keys[#keys + 1] = hd end
-				end
-				-- (named by where it leads: "the one to L5", "the stairs up to L5")
-				local f = X04_FLOORS and it.kind == 0 and X04_FLOORS[it.id]
-				if f then
-					for _, pre in ipairs({ "the one to ", "the ones to ", "the stairs up to ", "the stairs down to ", "the exits to " }) do keys[#keys + 1] = pre .. f end
-				end
-				for _, key in ipairs(keys) do
-					if #key >= 8 then
-						local a, b = text:find(key, 1, true)
-						if a then
-							found[b] = found[b] or { cat = cname, n = #l, idx = {} }
-							local fb = found[b]
-							if fb.cat == cname then
-								local dup = false
-								for _, x in ipairs(fb.idx) do if x == k then dup = true end end
-								if not dup then fb.idx[#fb.idx + 1] = k end
-							end
-							break
-						end
-					end
-				end
+function gortress_tour_instruction(variant)
+	if variant == 3 then return "Talk to Sterling by the prison stairs. Look in People." end
+	if variant == 5 then return "Cross the east shield field. Look in Objects." end
+	if variant == 6 then return "Cross the west shield field. Look in Objects." end
+	if variant == 8 then return "Talk to Sterling by the central bridge and tell him you are ready to work. Look in People." end
+	if variant ~= 4 and variant ~= 7 then return end
+	if not door_cond(0x4000C) then return "Visit the graveyard scene on the west side. Look in Objects." end
+	if not door_cond(0x4000D) then return "Talk to the south gate guard. Look in People." end
+	if not door_cond(0x4000B) then return "Talk to the east workyard guard. Look in People." end
+	if not door_cond(0x4000A) then return "Examine the gallows. Look in Objects." end
+	if variant == 4 and not door_cond(0x4000E) then return "Approach the east shield field. Look in Objects." end
+	return "Return to the central bridge for Sterling."
+end
+
+function palace_first_visit_guide(room, x, y, z)
+	if room == 404 then
+		return "For the Sage bookshelf, take the east stairs from the treasure room. From the west wing, take the west stairs up and use the labeled hole to reach the treasure room."
+	elseif room == 405 then
+		return "For the Sage bookshelf, take Drop through the hole to the treasure room and Sage bookshelf. Downstairs, take the east stairs back up and read the bookshelf in Items."
+	elseif room == 406 and x > 4 and z < 2 then
+		return "Take East stairs up to Level 2. Then take East exit to the middle terrace."
+	elseif room == 407 then
+		if math.abs(x) < 2 and z > 3 then return "Take Central stairs up to Level 3." end
+		if x > 4 then return "Take East exit to the middle terrace. Outside, use Central door to the Level 2 stairs." end
+		if x < -4 then return "Take West exit to the middle terrace. Outside, use Central door to the Level 2 stairs." end
+	elseif room == 408 then
+		if z >= 0 then return "Take East exit to the roof. On the roof, look for Lieutenant Goresby-Purrvis in People." end
+		if x > 3 then return "Take Stairs down from the Level 3 side room. On Level 2, use East exit to the middle terrace." end
+	elseif room == 400 and y > -2.1 and y < -1.4 then
+		return "Use Central door to the Level 2 stairs, then Central stairs up to Level 3."
+	elseif room == 400 and y > 0 and z < 2 then
+		if not door_cond(96) then return "Talk to Lieutenant Goresby-Purrvis. Look in People." end
+		return "Take the throne room door and confront King Godwyn."
+	elseif room == 409 then
+		return "Find King Godwyn in People and talk to him."
+	end
+end
+
+function realm_northwest_wing(x, z, components)
+	-- The one-sided passage separates the west wing from the central hall.
+	return x < -8.5 and z < -5.4 and (not components or components[20] or components[21])
+end
+
+function realm_goreham_guide(room, x, y, z, variant, components)
+	if room == 4400 and math.abs(y - 20.297) < 0.65 then
+		return "Take East stairs into Interior 4, main section. Then take East passage back to Interior 3."
+	end
+	if room == 4410 then
+		if x < -8 then
+			return "Take West stairs out toward the blue chest and next light bridge. Then take East stairs into Interior 4, main section."
+		end
+		return "Take East passage back to Interior 3 to reach the central hall."
+	end
+	if room == 4409 then
+		if realm_northwest_wing(x, z, components) then
+			return "Take Northwest passage onward to Interior 4. Then take East passage back to Interior 3."
+		end
+		if (components and not components[23]) or (not components and variant >= 2) then
+			return "Take North stairs to Interior 5, the island with treasure chests."
+		end
+		local fight = "Select Lieutenant Goreham-Hogg in People and press A when facing him."
+		if (not components or components[18] or components[19]) and z > -3.25 then
+			return "Open the central double door. " .. fight
+		end
+		return fight
+	end
+end
+
+function say_guide()
+	local room, story = u16(MAPID), story_now()
+	if room == 4403 and story == 1702 then
+		for _, actor in ipairs(characters()) do
+			if actor.final_sphere then
+				say("Next in the story: " .. actor.label .. ". Look in Objects and press A when you reach the sphere.", true)
+				return
 			end
 		end
 	end
-	local ends = {}
-	for b in pairs(found) do ends[#ends + 1] = b end
-	if #ends == 0 then return nil end
-	table.sort(ends, function(x, y) return x > y end)
-	for _, b in ipairs(ends) do
-		local fb = found[b]
-		table.sort(fb.idx)
-		local nums = {}
-		for _, x in ipairs(fb.idx) do nums[#nums + 1] = tostring(x) end
-		local ns = #nums > 1 and (table.concat(nums, ", ", 1, #nums - 1) .. " and " .. nums[#nums]) or nums[1]
-		text = text:sub(1, b) .. " (" .. fb.cat .. ", " .. ns .. " of " .. fb.n .. ")" .. text:sub(b + 1)
+	if story == 1701 and (room == 4400 or room == 4409 or room == 4410) then
+		local x, y, z = player_pos()
+		local components = nav_scene_components and nav_scene_components("X04A0900")
+		local instruction = x and realm_goreham_guide(room, x, y, z, u32(0x020F9090), components)
+		if instruction then say(instruction, true) return end
 	end
-	return text
-end
-function say_guide()
+	if story == 1601 and room >= 400 and room <= 409 then
+		local x, y, z = player_pos()
+		local instruction = x and palace_first_visit_guide(room, x, y, z)
+		if instruction then say(instruction, true) return end
+	end
+	if story == 1701 and (room == 4504 or room == 4507) then
+		local variant = u32(0x020F9090)
+		if room == 4507 and variant == 12 then
+			say("Next in the story: Approach Celestria's call. Look in Objects.", true)
+			return
+		elseif room == 4504 and variant == 13 then
+			say("Next in the story: Go to Celestria at the world tree. Look in Objects.", true)
+			return
+		end
+	end
+	if story == 1602 then
+		local instruction
+		if room == 409 then
+			instruction = "Leave the throne room. Take the east gallery door on the roof."
+		elseif room == 408 then
+			instruction = "Take the stairs down to the centre of the second floor."
+		elseif room == 400 or room == 406 or room == 407 then
+			local x, y, z = player_pos()
+			if x and room == 400 and math.abs(x) < 2 then
+				if y > 2.2 and z < 1 then
+					instruction = "Take the east gallery door on the roof."
+				elseif y < -1.4 and y > -2.1 and math.abs(z - 11) < 2 then
+					instruction = "Enter the east doorway from this terrace to go back to the second floor."
+				end
+			elseif x and room == 407 then
+				if math.abs(x) < 2 and math.abs(z - 4.45) < 2 then
+					instruction = "Go out through the central exit. Reenter the second floor through the east doorway."
+				elseif x > 9 and math.abs(z + 2.27) < 2 then
+					instruction = "Take the stairs down to the prison gallery."
+				end
+			elseif x and room == 406 and math.abs(x + 1.87) < 2 and math.abs(z + 18.58) < 2 and door_cond(97) then
+				instruction = "Take the passage to the Oubliette."
+			end
+		end
+		if instruction then say(instruction, true) return end
+	end
+	if story == 1503 then
+		-- The Observatory advances after each conversation. A separate save flag
+		-- enables the travel choice after Sterling speaks in the carriage.
+		local instruction
+		if room == 4504 then
+			local variant = u32(0x020F9090)
+			if variant == 1 then instruction = "Talk to Stella and Sterling by the Starflight Express."
+			elseif variant == 2 then instruction = "Talk to Sterling by the Starflight Express."
+			elseif variant == 3 then instruction = "Talk to Stella by the Starflight Express."
+			elseif variant == 4 then instruction = "Board the Starflight Express, Carriage 1." end
+		elseif room == 6401 then
+			instruction = door_cond(333) and "Speak to Sterling again and choose Gittingham Palace."
+				or "Talk to Sterling aboard the Starflight Express."
+		end
+		if instruction then say("Next in the story: " .. instruction, true) return end
+	end
+	if room == 5700 and story == 1404 then
+		local instruction = gortress_tour_instruction(u32(0x020F9090))
+		if instruction then say("Next in the story: " .. instruction, true) return end
+	end
+	if room == 8612 and story == 1404 then
+		local variant = u32(0x020F9090)
+		if variant == 1 then
+			say("Next in the story: Defeat the Imperial attacker on the south path. Look in Monsters.", true)
+			return
+		elseif variant == 3 then
+			say("Next in the story: Equip the Dragon Warrior gear and speak to Greygnarl.", true)
+			return
+		end
+	end
 	local part, g, code = dungeon_guide()
 	if part then
 		if guide_press.code ~= code then guide_press.code, guide_press.n = code, 0 end
@@ -5569,7 +5860,6 @@ function say_guide()
 			if code_unlocked_shortcut(g) and text:find("walk into it from this side to unlock it", 1, true) then
 				text = "They bring you out on the walkway behind the double door, which is unlocked now: your short cut back to the ruins and Zere."
 			end
-			do local okn, t2 = pcall(guide_numbers, text) if okn and t2 then text = t2 end end
 			local head = (i == 1 and (g.name .. " walkthrough, ") or "") .. "step " .. i .. " of " .. #part .. ". "
 			local tail = ""
 			if i == #part then
@@ -5586,40 +5876,15 @@ function say_guide()
 		end
 		guide_press.n = 0
 	end
-	local i = guide_step()
-	local s = GUIDE[i]
-	local parts = { "Next in the story: " .. s.text }
+	local i, returning = guide_step()
+	local step = GUIDE[i]
+	local text = (step.text_by_story and step.text_by_story[story]) or step.text
+	if returning then text = "In the Observatory, go up to the great tree, Yggdrasil, with the benevolessence you collected in Angel Falls." end
+	local parts = { "Next in the story: " .. text }
 	local doors = guide_doors()
 	if #doors > 0 then parts[#parts + 1] = "Locked doors here: " .. table.concat(doors, " ") end
 	say(table.concat(parts, " "), true)
 end
--- the Gortress' steps, all its parts alike
-function gortress_steps()
-	local now = story_now()
-	if now <= 1404 then
-		return {
-			"The Gortress, the Empire's prison. Your companions have been taken, so you are on your own for now. In your cell, examine the cell door, then talk to the prisoner next door. After a night's sleep, leave the cell, go in at the door of the small tower in the middle, and up the stairs.",
-			"Up top, Sterling waits at the end of the bridge and joins you. On the left of the bridge, a priest saves your game, and a shifty-looking man sells items.",
-			"Sterling shows you round. Go to each of these for a short scene: the guards in the south corner; the gallows, north of the pit of cells; the slaves at work in the east corner, with their guard; the graveyard in the west corner; and up the stairs in the north, the glowing wall. Sterling has you walk through it: the Empire's mark on you lets you pass.",
-			"When you have seen them all, talk to Sterling by the bridge and tell him you are ready to work. Back in the cells he tells you his plan to escape: agree to help him.",
-		}
-	elseif now == 1405 then
-		return {
-			"Sterling has told you his plan. Next morning, go up to the main area: a prisoner is being led to the gallows in the north. Sterling goes for the guard, then tells you how to beat the glowing walls: turn off the machine that makes them, at the top of the watchtower.",
-			"First get your companions back. Leave by the exit in the south; the Gortress is now on your Zoom list. Zoom to Stornway, talk to Patty in the Quester's Rest and call your friends back into the party, then Zoom back to the Gortress.",
-		}
-	end
-	return {
-		"The break out. With your companions back, go to the watchtower in the north corner. Leave its lower door for now: go up the stairs, through the door, and up the next stairs.",
-		"At the top, a soldier guards the machine that makes the glowing walls. Beat him, a Lethal Armour, then examine the machine to turn it off. There is nothing else up there: go back down and outside.",
-		"Sterling goes in at the tower's lower door to free the prisoners: follow him. A blue light in a corner heals you all, and the priest outside saves your game. Downstairs, the bookshelves on the left teach you alchemy recipes.",
-		"Boss: Goreham-Hogg, in the throne room in the middle of that floor. He is a huge pig who hits hard and can psyche himself up; heal at the blue light before you go in. He drops a tough guy tattoo.",
-		"In the throne room are two red chests. Sterling takes a whistle from one; the other holds the Ultimate Key, which opens every lock in the Gortress, and later many other locked doors in the world.",
-		"Go left out of the throne room and down the stairs, and walk up to Sterling. Unlock each of the four cells there and examine the cocoon inside each to free who is in it. When all four are free, talk to Sterling.",
-		"Optional, with the Ultimate Key: back in your old block of cells, every cell opens now. In one of them, examining a skull finds a mini medal.",
-	}
-end
-for _, k in ipairs({ "M00", "M01", "M02", "M03", "M04", "M05", "M06", "M07" }) do DUNGEON_GUIDE.S07[k] = gortress_steps end
 -- Brigadoom's short cut: the door's lock rule says flag 126 opens it
 function code_unlocked_shortcut(g)
 	if g.name ~= "Brigadoom" then return false end
@@ -5757,11 +6022,6 @@ function name_doors(ds)
 	local named = {}
 	for _, d in ipairs(ds) do if d.dest_label then d.label = d.dest_label named[#named + 1] = d end end
 	rename_doors(ds)
-	-- the Observatory's 1st floor: a hall with ten doors round it, and ten rooms that the game
-	-- keeps on one map. In the hall, say which door each is, counted from the way in at the
-	-- south ("2nd door on the left, a room with bookshelves"); in the rooms, the door of the
-	-- one you are in is the door back to the hall, and the other rooms' doors are left out.
-	pcall(observatory_doors, ds)
 	-- the same name twice or more: say where each one is (among the ones you can walk to, and
 	-- apart from that among the ones in other rooms)
 	if reach_mark then pcall(reach_mark, ds) end
@@ -5812,90 +6072,114 @@ function rename_doors(ds)
 		end
 	end
 end
--- Playing together: the other players' heroes in the party (the party's people with a player's
--- marker at +0x37c; the companions have none). Here: where they are; on another map: which.
-function other_players()
-	local out, mine = {}, hero_obj()
-	for k = 0, 3 do
-		local p = u32(PLAYER_PTR + 4 * k)
-		if inram(p, 0x380) and p ~= mine and u32(p + 0x37c) ~= 0 then
-			local rec = u32(p + 0x130)
-			local name = inram(rec, 0x40) and cstring(rec + 0x24, 12) or ""
-			if not printable(name) or name == "" then name = "player " .. (k + 1) end
-			local x, z = s32(p + 0x44) / 4096, s32(p + 0x4C) / 4096
-			local map = u16(p + 6)
-			if map == u16(MAPID) then
-				out[#out + 1] = { label = name, x = x, z = z, obj = p, posoff = 0x44, player = true }
-			else
-				local m = MAPIDS[map]
-				local where = m and m[2] or "another place"
-				local px, _, pz = player_pos()
-				out[#out + 1] = { label = name .. ", not here: in " .. where, x = px or 0, z = pz or 0, player = true, elsewhere = true }
-			end
-			PLAYER_OBJS = PLAYER_OBJS or {}
-			PLAYER_OBJS[p] = frame
-		end
-	end
-	return out
+function gortress_early_prison()
+	local phase = story_now()
+	return phase == 1404 or phase == 1405
 end
 
-local function build_nearby()
-	local px, _, pz = player_pos()
-	if not px then return {} end
-	local list = characters()
-	do   -- (the other players: in their own list, not among the people)
-		local pl = other_players()
-		if #pl > 0 then
-			local keep = {}
-			for _, it in ipairs(list) do if not (it.obj and PLAYER_OBJS and PLAYER_OBJS[it.obj] == frame) then keep[#keep + 1] = it end end
-			list = keep
-			for _, it in ipairs(pl) do list[#list + 1] = it end
+function gortress_prison_stair_door(door)
+	local volume = door.door_volume
+	-- The shared exterior board publishes upstairs warps alongside this
+	-- lower doorway. Match the native action volume in all three axes.
+	return door.kind == 1 and door.id == 5701 and volume
+		and math.abs(volume.x + 5186 / 4096) < 0.02
+		and math.abs((volume.y0 + volume.y1) / 2 + 2.5) < 0.02
+		and math.abs(volume.z - 3023 / 4096) < 0.02
+end
+
+function gortress_main_prison_stairs(exit)
+	return exit.kind == 0 and exit.id == 5700 and math.abs(exit.x - 5730 / 4096) < 0.02
+		and math.abs(exit.z - 43446 / 4096) < 0.02
+end
+
+function gortress_upper_prison_return(exit)
+	return exit.kind == 0 and exit.id == 5701 and math.abs(exit.x) < 0.02
+		and math.abs(exit.z + 0.65) < 0.02
+end
+
+function append_gortress_route_doors(ds, list, room)
+	-- A single destination map can have several distinct landings.
+	local early_prison = (room == 5707 or room == 5701) and gortress_early_prison()
+	for _, d in ipairs(ds) do
+		d.prison_stair_exit = nil
+		if early_prison and room == 5707 and gortress_prison_stair_door(d) then
+			d.label, d.prison_stair_exit = "central door to the prison stairs", true
+		elseif early_prison and room == 5701 and gortress_main_prison_stairs(d) then
+			d.label = "main stairs to the Gortress courtyard"
 		end
-	end
-	for _, m in ipairs(monsters()) do list[#list + 1] = m end
-	for _, m in ipairs(map_items()) do list[#list + 1] = m end
-	for _, m in ipairs(sparkles()) do list[#list + 1] = m end
-	local ds = {}
-	for _, d in ipairs(doors()) do ds[#ds + 1] = d end
-	for _, d in ipairs(town_doors()) do ds[#ds + 1] = d end
-	name_doors(ds)
-	-- many exits into the same place (the archways all round a tower): list only the nearest
-	-- (only exits that would be read out the same: ones the mod names, "way out, west end", each
-	-- go somewhere different and are all listed, though they lead to the same map)
-	local same = {}
-	local function gk(d) return tostring(d.id) .. "|" .. (d.exit_label or d.label or "") end
-	for _, d in ipairs(ds) do
-		if d.kind == 0 then same[gk(d)] = (same[gk(d)] or 0) + 1 end
-	end
-	local nearest = {}
-	for _, d in ipairs(ds) do
-		if d.kind == 0 and same[gk(d)] >= 3 then
-			local dd = (d.x - px) ^ 2 + (d.z - pz) ^ 2
-			if not nearest[gk(d)] or dd < nearest[gk(d)][2] then nearest[gk(d)] = { d, dd } end
-		end
-	end
-	for _, d in ipairs(ds) do
-		local k = gk(d)
-		d.exit_label = d.exit_label or d.label
-		if d.kind == 0 and same[k] >= 3 then
-			if nearest[k][1] == d then
-				d.label = d.exit_label .. ", nearest of " .. same[k]
-				list[#list + 1] = d
-			end
-		else
+		-- The upper warp to the stairs is a different return. In the lower
+		-- passage the native central door above is the usable way back.
+		if not (early_prison and room == 5707 and gortress_upper_prison_return(d)) then
 			list[#list + 1] = d
 		end
 	end
+end
+
+function palace_treasure_chest_below(it)
+	return it.chest and it.fy and math.abs(it.fy + 2.4) < 0.02
+		and math.abs(it.x) < 2.2 and it.z > 3.3 and it.z < 5.9
+end
+
+local function build_nearby()
+	observe_nav_layout()
+	local px, py, pz = player_pos()
+	if not px then return {} end
+	local list = characters()
+	if u16(MAPID) == 5700 and story_now() == 1404 then
+		for _, actor in ipairs(list) do
+			local id = navigation_actor_id(actor)
+			if id == 203 then actor.label = "Sterling"
+			elseif id == 212 then actor.label = "south gate guard"
+			elseif id == 238 then actor.label = "east workyard guard" end
+		end
+	end
+	for _, m in ipairs(monsters()) do list[#list + 1] = m end
+	local items = map_items()
+	for _, m in ipairs(items) do
+		if not courtyard_container_unavailable(m, py) then list[#list + 1] = m end
+	end
+	for _, m in ipairs(sparkles()) do list[#list + 1] = m end
+	local mark = DQ9_PANELS and DQ9_PANELS:field_map()
+	if mark and mark.region == u16(MAPID) then
+		list[#list + 1] = { x = mark.x, z = mark.z, fy = mark.y, treasure_map = true,
+			label = "Treasure map mark", code = here_code(), use_volume = DQ9_GROTTO.entrance_volume(mark) }
+	end
+	local ds = {}
+	for _, d in ipairs(doors()) do
+		ds[#ds + 1] = d
+		if d.palace_treasure_drop then
+			-- The upper gallery publishes copies of the six chests below.
+			for _, item in ipairs(items) do
+				if palace_treasure_chest_below(item) then item.palace_drop = true end
+			end
+		end
+	end
+	for _, d in ipairs(town_doors()) do ds[#ds + 1] = d end
+	name_doors(ds)
+	append_gortress_route_doors(ds, list, u16(MAPID))
+	if gleeba_lizard_pending() then
+		-- This supported spot lies inside the stock region-10 volume.
+		list[#list + 1] = { label = "shaded tree, lizard hiding place", story_spot = true, clap_tree = true,
+			gate_action = "perform the Clap party trick", event_complete = 322,
+			x = -15.5, z = -40.5, fy = 2.16, x0 = -16.1, x1 = -14.9, z0 = -41.1, z1 = -39.9, y0 = 1.65, y1 = 2.65 }
+	end
 	local key = place_key()
 	for _, p in ipairs(places) do
-		if p.code == key and p.kind == "mark" then list[#list + 1] = { label = p.label, x = p.x, z = p.z, mark = true } end
+		if p.code == key then list[#list + 1] = { label = p.label, x = p.x, z = p.z, mark = true, mark_record = p } end
 	end
 	-- story spots you have to walk to before the story goes on (in the objects list, until you
 	-- have been there)
 	for _, e in ipairs(event_spots()) do
 		local lb = EVENT_LABELS[u16(MAPID) .. ":" .. (e.key:match("^%d+:(%d+):") or "")]
 		if lb and not e.label:find("already seen", 1, true) then
-			list[#list + 1] = { label = lb .. (e.not_yet and (", " .. e.not_yet) or ""), x = e.x, z = e.z, fy = e.fy, story_spot = true }
+			local label = lb .. (e.not_yet and (", " .. e.not_yet) or "")
+			if e.event_id then
+				-- Keep the footprint, height and native conditions for routing.
+				e.label, e.story_spot = label, true
+				list[#list + 1] = e
+			else
+				list[#list + 1] = { label = label, x = e.x, z = e.z, fy = e.fy, story_spot = true }
+			end
 		end
 	end
 	for _, sp in ipairs(sea_places()) do list[#list + 1] = sp end
@@ -5949,44 +6233,12 @@ local function build_nearby()
 			end
 		end
 	end
-	-- Everything else with the same name gets a number each too ("treasure chest 1", "treasure
-	-- chest 2, opened", "exit to Gittingham Palace 1"), the same number for the same thing while
-	-- you are here: monsters by their place in the game's list, the rest by where they are.
-	-- (", opened" does not make a name different: the number stays when a chest is opened.)
-	do
-		local groups = {}
-		for _, it in ipairs(list) do
-			local person = it.obj and not it.thing and not it.item and not it.monster
-			if it.label and not person and not it.mark then
-				-- (a thing kept from one list to the next: start again from its own name)
-				if not it.nb_base or it.label ~= it.nb_label then it.nb_base = it.label end
-				local key = it.nb_base:gsub(", opened$", "")
-				local g = groups[key] or {}
-				groups[key] = g
-				g[#g + 1] = it
-			end
-		end
-		for _, g in pairs(groups) do
-			if #g > 1 then
-				table.sort(g, function(a, b)
-					if a.obj and b.obj and a.obj ~= b.obj then return a.obj < b.obj end
-					if math.abs(a.x - b.x) > 0.05 then return a.x < b.x end
-					return a.z < b.z
-				end)
-				for k, it in ipairs(g) do
-					local base = it.nb_base
-					local head, tail = base:match("^(.-)(, .*)$")
-					it.label = head and (head .. " " .. k .. tail) or (base .. " " .. k)
-					it.nb_label = it.label
-				end
-			end
-		end
-	end
 	for _, it in ipairs(list) do it.d = math.sqrt((it.x - px) ^ 2 + (it.z - pz) ^ 2) end
 	if reach_mark then reach_mark(list) end
 	-- things you can walk to first, nearest first; then the ones in other rooms
 	table.sort(list, function(a, b)
 		if (a.unreachable or false) ~= (b.unreachable or false) then return not a.unreachable end
+		if a.d == b.d then return (a.warp_slot or -1) < (b.warp_slot or -1) end
 		return a.d < b.d
 	end)
 	return list
@@ -5994,23 +6246,135 @@ end
 function build_nearby_g() return build_nearby() end
 
 local sel_item = nil
-local function announce_selected()
+
+function refresh_celestrian_selection()
+	if not sel_item or not sel_item.celestrian_cell or sel_item.code ~= here_code() then return false end
+	for _, actor in ipairs(characters()) do
+		if actor.celestrian_cell == sel_item.celestrian_cell then
+			actor.code, actor.grotto = sel_item.code, sel_item.grotto
+			sel_item = actor
+			return true
+		end
+	end
+	return false
+end
+
+-- The native co-op field update joins the live wireless slots to the named
+-- player actors. Use the controlled leader's room and position in either role.
+function multiplayer_read_player(slot, peer, own_actor, origin)
+	local actor = u32(PLAYER_PTR + slot * 4)
+	if actor == own_actor or not inram(actor, 0x154) or u16(actor) & 0x800 == 0 or u16(actor + 4) ~= slot then return end
+	local room = u16(actor + 6)
+	if room == 0 or room == 0xFFFF then return end
+	local member = u32(actor + 0x150)
+	local name = inram(member, 0x48) and clean(cstring(member + 0x3C, 12))
+	return {player_slot = slot, player_actor = actor, player_peer = peer, room = room,
+		label = name and printable(name) and name or "Player " .. (slot + 1),
+		x = s32(actor + 0x44) / 4096, fy = s32(actor + 0x48) / 4096, z = s32(actor + 0x4C) / 4096,
+		player_origin = origin}
+end
+
+function multiplayer_players()
+	local players = {}
+	local net, game = 0x020FEFEC, PLAYER_PTR - 8
+	if u32(net) == 0 then return players end
+	local aid = u16(0x021015A0)
+	if aid >= 16 then return players end
+	local own_slot = u8(net + 0x1038 + aid)
+	local own_id = u8(game + 0x397C)
+	if own_slot >= 4 or own_id > 0xE8 then return players end
+	local own_actor = u32(PLAYER_PTR + 4 * own_id)
+	if not inram(own_actor, 0x50) then return players end
+	local room = u16(own_actor + 6)
+	if room == 0 or room == 0xFFFF then return players end
+	local origin = { x = s32(own_actor + 0x44) / 4096, fy = s32(own_actor + 0x48) / 4096,
+		z = s32(own_actor + 0x4C) / 4096 }
+	local active = u8(net + 0x100C)
+	local seen = {}
+	for peer = 0, 15 do
+		local slot = u8(net + 0x1038 + peer)
+		if slot < 4 and not seen[slot] then
+			-- The native slot lookup takes the first matching association.
+			seen[slot] = true
+			if slot ~= own_slot and slot ~= own_id and active & (1 << peer) ~= 0 then
+				local player = multiplayer_read_player(slot, peer, own_actor, origin)
+				if player and player.room == room then players[#players + 1] = player end
+			end
+		end
+	end
+	table.sort(players, function(a, b) return a.player_slot < b.player_slot end)
+	return players
+end
+
+function same_multiplayer_player(a, b)
+	return a.player_slot == b.player_slot and a.player_peer == b.player_peer
+		and a.player_actor == b.player_actor and a.label == b.label
+end
+
+function multiplayer_bearing(player)
+	local origin = player.player_origin
+	local bearing = directions_to(player.x, player.z, nil, origin)
+	local height = player.fy - origin.fy
+	if height > 0.75 then return bearing .. ", higher up" end
+	if height < -0.75 then return bearing .. ", lower down" end
+	return bearing
+end
+
+function read_selected_player(selected_player)
+	for _, player in ipairs(multiplayer_players()) do
+		if same_multiplayer_player(player, selected_player) then
+			say(multiplayer_bearing(player) .. ".", true)
+			return
+		end
+	end
+	say(selected_player.label .. " is no longer on this map.", true)
+end
+
+function route_interaction(it)
+	return it.chest or it.container or it.kind == 1 and it.id and MAP_NAMES_FROM_GAME and MAP_NAMES_FROM_GAME[it.id] == "Well"
+end
+local function announce_selected(category_summary)
 	local it = nearby[selected]
 	if not it then say("Nothing nearby.") return end
 	sel_item = it
+	if ROOM_DIRECTIONS and ROOM_DIRECTIONS.goal ~= it then ROOM_DIRECTIONS = nil end
 	it.code = here_code()
+	it.grotto = DQ9_GROTTO.current
+	local prefix = category_summary and category_summary .. ". " or ""
+	if it.player_slot then
+		say(prefix .. it.label .. ", " .. multiplayer_bearing(it) .. ". " .. selected .. " of " .. #nearby)
+		return
+	end
+	if it.elsewhere then say(prefix .. it.label .. ". " .. selected .. " of " .. #nearby) return end
+	if it.palace_drop then
+		say(prefix .. it.label .. ", below. Drop into the treasure room first. " .. selected .. " of " .. #nearby)
+		return
+	end
+	local face = not it.monster and not it.event and (it.obj or it.kind == 1 or it.item or it.sparkle or it.use_volume)
+		and (it.door_volume or it.use_volume or it)
+	local compass, facing_hint = directions_to(it.x, it.z, face)
+	local unreachable = it.unreachable
+	if route_interaction(it) then
+		local point = listed_interaction_point(it)
+		if point then
+			compass = directions_to(point.x, point.z, face)
+		elseif native_route_gate(nav_ready(), it) then
+			compass, unreachable = "open the door first", false
+		elseif not facing_hint then
+			compass = "no verified interaction position"
+		end
+		-- The general flood excludes warp tiles, including the well's verified approach.
+		if point and point.well then unreachable = false end
+	end
 	-- (a chest up a vine: auto walk climbs there, so not "no way there")
 	local how = ", no way there from here"
-	if x04_garden_via(it) then how = ", through the room off the walled garden"
-	elseif it.unreachable and item_note(it) then
-		how = ", " .. ((it.item or it.kind == 0) and ladder_route_known(it) and "by ladders, " or "") .. item_note(it)
-	elseif it.unreachable and (it.item or it.kind == 0) and ladder_route_known(it) then how = ", by ladders" end
-	if it.elsewhere then say(it.label .. ". " .. selected .. " of " .. #nearby) return end
-	say(it.label .. ", " .. directions_to(it.x, it.z) .. (it.unreachable and ((it.level and ", " .. it.level or "") .. how) or "") .. ". " .. selected .. " of " .. #nearby)
+	if unreachable and item_note(it) then how = ", " .. item_note(it)
+	elseif unreachable and (it.item or it.kind == 0) and ladder_route_known(it) then how = ", by ladders" end
+	say(prefix .. it.label .. ", " .. compass .. (unreachable and ((it.level and ", " .. it.level or "") .. how) or "") .. ". " .. selected .. " of " .. #nearby)
 end
 
 -- Categories for the nearby list: N and B (or the controller) only go through the chosen one.
-CATEGORIES = { "Players", "People", "Monsters", "Items", "Sparkly spots", "Doors", "Exits", "Vehicles", "Objects", "Marks" }   -- (Events taken out: not useful)
+CATEGORIES = { "Players", "People", "Monsters", "Items", "Sparkly spots", "Doors", "Exits", "Vehicles", "Objects", "Quests", "Treasure Maps", "Marks" }
 -- these are always offered, even when there are none here, so you know they exist
 ALWAYS_SHOWN = { ["Monsters"] = true, ["Sparkly spots"] = true }
 local category = 2      -- (People; Players, the first, is there only when playing together)
@@ -6092,89 +6456,186 @@ WORLD_PLACES = {
 	{ 6200, 2, 16.48, 60.96, "Hope Springs" },
 	{ 6500, 2, -57.02, 18.31, "Wyrmward" },
 }
--- at sea (the ocean map, 10000): the towns and other places, in the exits list, with the way to
--- them. Coasts you can land on are walls of the ocean map with a landing number (byte 24 of the
--- wall; 54 is a coast with nowhere to land).
+SAILING_LANDING_NAMES = {}
+do
+	local f = io.open(DIR .. "dq9-access-sailing-labels.txt", "r")
+	if f then
+		for row in f:lines() do
+			local region, label = row:match("^(%d+) (.+)$")
+			if region and #label <= 100 then SAILING_LANDING_NAMES[tonumber(region)] = label end
+		end
+		f:close()
+	end
+end
+-- The ocean sidecar is local to the cartridge. Its approach anchor and D-pad
+-- heading have passed the game's contact test with offset starts.
+do
+local coasts, shores_by_place, sea_basins, sailing_departures, shore_landings
+local SEA_WIDTH, SEA_HEIGHT = 576, 448
+local function load_sailing_coasts()
+	if coasts then return end
+	coasts, shores_by_place, sailing_departures, shore_landings = {}, {}, {}, {}
+	local f = io.open(DIR .. "dq9-access-sailing.bin", "rb")
+	if not f then return end
+	local raw = f:read(SEA_WIDTH * SEA_HEIGHT + 16385)
+	f:close()
+	if not raw or not raw:match("^DQ9%-SAILING 2\n") then return end
+	local grid = raw:find("\0", 1, true)
+	if not grid or grid > 16384 or #raw - grid ~= SEA_WIDTH * SEA_HEIGHT then return end
+	sea_basins = raw:sub(grid + 1)
+	local routes = raw:sub(1, grid - 1)
+	local groups = {}
+	for row in routes:gmatch("[\r\n]+([^\r\n]+)") do
+		local tag, region, basin, x, z, d, group = row:match("^([AL]) (%d+) (%d+) (%-?%d+) (%-?%d+) ([0-7]) ?(%d*)$")
+		if region then
+			region, basin, x, z, d = tonumber(region), tonumber(basin), tonumber(x) / 4096, tonumber(z) / 4096, tonumber(d)
+			if region >= 20000 and region < 20100 and basin > 0 and basin < 255
+				and math.abs(x) < 144 and math.abs(z) < 112 then
+				local heading = d * math.pi / 4
+				local point = {x = x, z = z, dx = math.cos(heading), dz = math.sin(heading),
+					basin = basin}
+				-- Only original town approaches bind a named place. Extra
+				-- landings have a verified shore contact of their own.
+				if tag == "A" then
+					local points = coasts[region] or {}
+					coasts[region] = points
+					points[basin] = points[basin] or point
+				end
+				-- A group is written only after native walks connect the disembark
+				-- points. The first point supplies a stable list identity.
+				local key = #group > 0 and (region .. ":" .. group)
+				local landing = key and groups[key]
+				if not landing then
+					landing = {region = region, point = point, approaches = {}}
+					shore_landings[#shore_landings + 1] = landing
+					if key then groups[key] = landing end
+				end
+				landing.approaches[#landing.approaches + 1] = point
+			end
+		else
+			local id, coast = row:match("^P (%d+) (%d+)$")
+			id, coast = tonumber(id), tonumber(coast)
+			if id and id > 0 and id < 10000 and coasts[coast] then
+				local list = shores_by_place[id] or {}
+				shores_by_place[id] = list
+				list[#list + 1] = coast
+			end
+			local sx, sz, x, z, direction, basin = row:match("^R (%-?%d+) (%-?%d+) (%-?%d+) (%-?%d+) ([0-7]) (%d+)$")
+			if sx then
+				local heading = tonumber(direction) * math.pi / 4
+				sailing_departures[#sailing_departures + 1] = {sx = tonumber(sx) / 4096, sz = tonumber(sz) / 4096,
+					x = tonumber(x) / 4096, z = tonumber(z) / 4096, dx = math.cos(heading), dz = math.sin(heading),
+					basin = tonumber(basin)}
+			end
+		end
+	end
+	-- Label once in chart order so the spoken landing number survives
+	-- movement, distance sorting and selection refreshes.
+	local counts, order = {}, {}
+	for _, landing in ipairs(shore_landings) do
+		local region = landing.region
+		local record = MAPIDS[region] or {}
+		-- Keep the established island label and distinguish the field
+		-- coast from Bloomingdale's separate direct town dock.
+		local name = region == 20061 and "Western Wormwood Island"
+			or region == 20010 and "the fields around Bloomingdale"
+			or (SAILING_LANDING_NAMES or {})[region]
+			or (MAP_NAMES_FROM_GAME or {})[region] or record[2]
+			or (AREAS or {})[record[1]] or record[1] or tostring(region)
+		landing.label = "shore in " .. name
+		counts[landing.label] = (counts[landing.label] or 0) + 1
+	end
+	for _, landing in ipairs(shore_landings) do
+		local label = landing.label
+		if counts[label] > 1 then
+			order[label] = (order[label] or 0) + 1
+			landing.label = label .. ", landing " .. order[label]
+		end
+	end
+end
+
+local function basin_at(x, z)
+	if not x or not sea_basins then return nil end
+	local i, j = math.floor(x * 2 + 0.5) + SEA_WIDTH // 2, math.floor(z * 2 + 0.5) + SEA_HEIGHT // 2
+	if i < 0 or i >= SEA_WIDTH or j < 0 or j >= SEA_HEIGHT then return nil end
+	local basin = sea_basins:byte(1 + j * SEA_WIDTH + i)
+	return basin ~= 0 and basin or nil
+end
+
 function sea_places()
 	local out = {}
-	if u16(MAPID) ~= 10000 then return out end
-	for _, p in ipairs(WORLD_PLACES) do
-		out[#out + 1] = { label = p.no_sail and (p[5] .. ", not by ship") or p[5], name = p[5], x = p[3], z = p[4], sea = true, sea_kind = p[2], no_sail = p.no_sail }
+	if not SAILING_NOW() then return out end
+	load_sailing_coasts()
+	for _, landing in ipairs(shore_landings) do
+		local point = landing.point
+		out[#out + 1] = {label = landing.label, x = point.x, z = point.z, sea = true,
+			shore = point, shore_approaches = landing.approaches}
+	end
+	for _, place in ipairs(WORLD_PLACES) do
+		local shores = shores_by_place[place[1]]
+		out[#out + 1] = {label = place[5], x = place[3], z = place[4], sea = true, shores = shores,
+			no_sail = place.no_sail or not shores and "There is no verified shore route for this place"}
 	end
 	return out
 end
--- the nearest bit of coast you can land on, by a place: where to sail to
-function sea_landing(x, z)
-	local n = nav_ready()
-	if not n then return nil end
-	for _, r in ipairs({ 14, 30 }) do
-		local best, bd = nil, r * r
-		for _, w in ipairs(n.walls or {}) do
-			if w.land and w.land ~= 54 then
-				local mx, mz = (w[1] + w[3]) / 2, (w[2] + w[4]) / 2
-				local dd = (mx - x) ^ 2 + (mz - z) ^ 2
-				if dd < bd then best, bd = { mx, mz, w.land, w }, dd end
+
+local function nearest_shore(approaches, basin, x, z)
+	local best, distance
+	for _, point in ipairs(approaches) do
+		if point.basin == basin then
+			local d = (point.x - x)^2 + (point.z - z)^2
+			if not distance or d < distance then best, distance = point, d end
+		end
+	end
+	return best
+end
+
+function choose_sailing_approach(it, n, x, z)
+	for _, departure in ipairs(sailing_departures or {}) do
+		if (x - departure.sx)^2 + (z - departure.sz)^2 < 0.08^2 then
+			if it.shore_approaches then
+				local point = nearest_shore(it.shore_approaches, departure.basin, departure.x, departure.z)
+				if point then return point, departure end
+			end
+			for _, region in ipairs(it.shores or {}) do
+				local point = coasts[region][departure.basin]
+				if point then return point, departure end
 			end
 		end
-		if best then return best end
 	end
-	return nil
+	local basin = basin_at(x, z)
+	if not basin then
+		local ax, az = math.floor(x * 2 + 0.5) / 2, math.floor(z * 2 + 0.5) / 2
+		for _, d in ipairs(NEIGH) do
+			local gx, gz = ax + d[1] / 2, az + d[2] / 2
+			local candidate = basin_at(gx, gz)
+			if candidate and line_ok(n, x, z, gx, gz, 0.7, {}) then
+				basin = candidate
+				break
+			end
+		end
+	end
+	if it.shore_approaches then
+		return nearest_shore(it.shore_approaches, basin, x, z)
+	end
+	local best, closest
+	for _, region in ipairs(it.shores or {}) do
+		local point = coasts[region][basin]
+		if point then
+			local distance = (point.x - it.x)^2 + (point.z - it.z)^2
+			if not closest or distance < closest then best, closest = point, distance end
+		end
+	end
+	if best then return best end
 end
+
+function sailing_departure_complete(point, x, z)
+	return (x - point.x)^2 + (z - point.z)^2 < 0.21^2 and basin_at(x, z) == point.basin
+end
+end
+
 function SAILING_NOW() return u16(MAPID) == 10000 end
--- how many times a straight line crosses the coasts of the ocean map (each wall once, though the
--- map has two triangles for each bit of wall)
-function sea_crossings(ax, az, bx, bz)
-	local n = nav_ready()
-	if not n then return 0 end
-	local function side(px, pz, qx, qz, rx, rz) return (qx - px) * (rz - pz) - (qz - pz) * (rx - px) end
-	local seen, c = {}, 0
-	for _, w in ipairs(n.walls or {}) do
-		if side(ax, az, bx, bz, w[1], w[2]) * side(ax, az, bx, bz, w[3], w[4]) < 0
-			and side(w[1], w[2], w[3], w[4], ax, az) * side(w[1], w[2], w[3], w[4], bx, bz) < 0 then
-			local x1, z1, x2, z2 = w[1], w[2], w[3], w[4]
-			if x1 > x2 or (x1 == x2 and z1 > z2) then x1, z1, x2, z2 = x2, z2, x1, z1 end
-			local k = string.format("%.1f %.1f %.1f %.1f", x1, z1, x2, z2)
-			if not seen[k] then seen[k] = true c = c + 1 end
-		end
-	end
-	return c
-end
--- sailing somewhere: the other coasts you can land on are kept clear of (touching one asks
--- "Disembark?" and stops the sailing), all but the one by the place you are going to
-SEA_LAND_TARGET = nil
-function sea_avoid(px, pz)
-	local out = {}
-	local n = nav_ready()
-	if not n or u16(MAPID) ~= 10000 then return out end
-	-- (each bit of coast in short pieces, a box round each: one box round a long slanting bit of
-	-- coast covered a wide stretch of sea besides, and closed the channel west of Swinedimples
-	-- on the way to Batsureg)
-	local seen = {}
-	for _, w in ipairs(n.walls or {}) do
-		if w.land and w.land ~= 54 and w.land ~= SEA_LAND_TARGET then
-			local x1, z1, x2, z2 = w[1], w[2], w[3], w[4]
-			if x1 > x2 or (x1 == x2 and z1 > z2) then x1, z1, x2, z2 = x2, z2, x1, z1 end
-			local key = string.format("%.1f %.1f %.1f %.1f", x1, z1, x2, z2)
-			if not seen[key] then
-				seen[key] = true
-				local len = math.sqrt((x2 - x1) ^ 2 + (z2 - z1) ^ 2)
-				local k = math.max(1, math.ceil(len / 1.5))
-				-- (most of a step and a bit clear: with more, a route through a narrow channel was
-				-- searched for in vain for half a minute before the ship moved)
-				local pd = SEA_AVOID_PAD or 0.9
-				for j = 0, k - 1 do
-					local ax, az = x1 + (x2 - x1) * j / k, z1 + (z2 - z1) * j / k
-					local bx, bz = x1 + (x2 - x1) * (j + 1) / k, z1 + (z2 - z1) * (j + 1) / k
-					local b = { x0 = math.min(ax, bx) - pd, x1 = math.max(ax, bx) + pd,
-					            z0 = math.min(az, bz) - pd, z1 = math.max(az, bz) + pd, pad = 0 }
-					-- (not one you are in already: just setting off from it)
-					if not (px > b.x0 and px < b.x1 and pz > b.z0 and pz < b.z1) then out[#out + 1] = b end
-				end
-			end
-		end
-	end
-	return out
-end
+
 -- Where the ship is: the game puts it at the dock (a kind 10 marker of the map) by where you
 -- went ashore. Kept in dq9-access-ship.txt: the map, and where you stepped off.
 SHIP_FILE = DIR .. "dq9-access-ship.txt"
@@ -6219,60 +6680,23 @@ function ship_tick()
 		end
 	end
 end
--- The ship itself, when it is on this map: the game keeps it as an object (type 0xc8, with 0xc9
--- and 0x000a0106 at +0x74 and +0x78) with its place at +8. Docked by a field it is drawn at
--- scale 0x180 and marked live (4 at +0x30); the one out at sea is smaller, and a stale copy
--- left from an earlier map is not marked 4. Zoom and chimaera wings move it to the dock nearest
--- where you arrive, so this is how to know where it really is.
-SHIP_OBJ = nil
-function ship_live()
-	local id = u16(MAPID)
-	if id < 20000 or id >= 30000 then return nil end
-	local function check(o)
-		if u32(o) ~= 0xc8 or u32(o + 0x74) ~= 0xc9 or u32(o + 0x78) ~= 0x000a0106 then return false end
-		if u16(o + 0x20) ~= 0x180 or u8(o + 0x30) ~= 4 then return false end
-		return true
+-- The field board command matches its native ship region and dock number.
+-- Resolve the marker on demand for a list, a route or arrival.
+function ship_boarding_marker()
+	local room, ship = u16(MAPID), u16(MAPID + 0x2786)
+	if room ~= ship or room < 20000 or room >= 30000 then return end
+	local dock = u16(MAPID + 0x2784)
+	local base, count = u32(GIMMICK_PTR), u32(GIMMICK_COUNT)
+	if count < 1 or count > 200 or not inram(base, count * 0x74) then return end
+	for offset = 0, (count - 1) * 0x74, 0x74 do
+		local marker = base + offset
+		if u32(marker + 4) == 10 and u16(marker + 0x2C) == dock then return marker end
 	end
-	if SHIP_OBJ and SHIP_OBJ.map == id and check(SHIP_OBJ.a) then
-		return s32(SHIP_OBJ.a + 8) / 4096, s32(SHIP_OBJ.a + 0x10) / 4096
-	end
-	-- (looked for at most every 2 seconds)
-	if SHIP_OBJ and SHIP_OBJ.map == id and SHIP_OBJ.none and frame - SHIP_OBJ.at < 120 then return nil end
-	SHIP_OBJ = { map = id, none = true, at = frame }
-	for _, a in ipairs(find_words(0x02200000, 0x200000, 0x000a0106, 64)) do
-		local o = a - 0x78
-		if check(o) then
-			SHIP_OBJ = { map = id, a = o }
-			return s32(o + 8) / 4096, s32(o + 0x10) / 4096
-		end
-	end
-	return nil
 end
--- where to stand to board it: the nearest floor by it at about your own height
-function ship_shore(sx, sz)
-	local n = nav_ready()
-	local px, py, pz = player_pos()
-	if not n or not px then return sx, sz end
-	local R = (REACH_BIG.n == n) and REACH_BIG.R or nil
-	local best, bx, bz = 1e9, sx, sz
-	for r = 1, 12 do
-		local rr = r * 0.5
-		for k = 0, 23 do
-			local a = k * math.pi / 12
-			local x, z = sx + math.cos(a) * rr, sz + math.sin(a) * rr
-			local h = floor_near(n, x, z, py, 1.5)
-			if h and h > -0.5 and (not R or reach_near(R, x, z) < 0.6) then
-				-- (the nearer the ship the better; then the nearer you)
-				local d = rr * 10 + math.sqrt((x - px) ^ 2 + (z - pz) ^ 2) * 0.01
-				if d < best then best, bx, bz = d, x, z end
-			end
-		end
-		if best < 1e9 then break end
-	end
-	return bx, bz
-end
--- the ship, when it is docked on this map: at the dock nearest where you stepped off
 function ship_where()
+	local region = u16(MAPID + 0x2786)
+	local native = MAP_NAMES_FROM_GAME and MAP_NAMES_FROM_GAME[region] or (MAPIDS[region] or {})[2]
+	if SHIP and native and region >= 20000 and region < 30000 then return "in " .. native end
 	return SHIP and (SHIP.name and ("in " .. SHIP.name) or "where you last went ashore from it") or nil
 end
 function vehicles()
@@ -6280,55 +6704,33 @@ function vehicles()
 	local id = u16(MAPID)
 	local code = map_code() or ""
 	if id == 10000 or code:match("^S09") then return out end
-	-- the ship seen on this map: where it really is (after a Zoom it has moved to the dock nearest
-	-- where you arrived)
-	local sx, sz = ship_live()
-	if sx then
-		if not SHIP or SHIP.map ~= id or SHIP.zoomed or math.abs(SHIP.x - sx) > 0.5 or math.abs(SHIP.z - sz) > 0.5 then
-			SHIP = { map = id, x = sx, z = sz, name = map_name() or (MAPIDS[id] and MAPIDS[id][2]) }
-			ship_save()
+	local marker = ship_boarding_marker()
+	if marker then
+		local volume = door_interaction_volume(marker)
+		if volume then
+			volume.precise_clearance, volume.subgrid = true, true
+			out[1] = { label = "ship", x = volume.x, z = volume.z, vehicle = true,
+				boarding = marker, use_volume = volume }
 		end
-		local wx, wz = ship_shore(sx, sz)
-		out[1] = { label = "ship", x = sx, z = sz, vehicle = true, wx = wx, wz = wz }
-		return out
+	elseif SHIP then
+		local x, _, z = player_pos()
+		local where = ship_where()
+		out[1] = { label = where and ("ship, docked " .. where) or "ship, elsewhere",
+			x = x or 0, z = z or 0, vehicle = true, elsewhere = true }
 	end
-	if not SHIP then return out end
-	local px, _, pz = player_pos()
-	-- after a Zoom or a chimaera wing the ship follows you, to the dock nearest where you arrive
-	if SHIP.zoomed then
-		out[1] = { label = "ship, not on this map: it moved when you used Zoom or a chimaera wing, to the dock nearest where you arrived, in the fields outside the town", x = px or 0, z = pz or 0, vehicle = true, elsewhere = true }
-		return out
-	end
-	if SHIP.map ~= id then
-		-- (somewhere else: say where, so you know where to go back to)
-		out[1] = { label = "ship, not here: it is docked " .. ship_where() .. ", by the coast where you went ashore", x = px or 0, z = pz or 0, vehicle = true, elsewhere = true }
-		return out
-	end
-	local dx, dz, bd = nil, nil, 10
-	local base, n = u32(GIMMICK_PTR), u32(GIMMICK_COUNT)
-	if n > 0 and n <= 200 and inram(base, n * 0x74) then
-		for k = 0, n - 1 do
-			local g = base + k * 0x74
-			if u32(g + 4) == 10 then
-				local x, z = s32(g + 8) / 4096, s32(g + 0x10) / 4096
-				local dd = math.sqrt((x - SHIP.x) ^ 2 + (z - SHIP.z) ^ 2)
-				if dd < bd then dx, dz, bd = x, z, dd end
-			end
-		end
-	end
-	local wx, wz = ship_shore(SHIP.x, SHIP.z)
-	out[1] = { label = "ship", x = dx or SHIP.x, z = dz or SHIP.z, vehicle = true, wx = wx, wz = wz }
 	return out
 end
 local function category_of(it)
 	if it.player then return "Players" end
 	if it.vehicle then return "Vehicles" end
 	if it.sea then return "Exits" end
-	if it.monster then return "Monsters" end
+	if it.monster or it.summit_attacker then return "Monsters" end
 	if it.sparkle then return "Sparkly spots" end
-	-- (a ladder or vine to another floor is a way out of here)
-	if it.item and it.leads_off then return "Exits" end
+	if it.treasure_map then return "Treasure Maps" end
+	-- A scripted entrance, ladder, or vine can lead to another floor.
+	if (it.item or it.event) and it.leads_off then return "Exits" end
 	if it.item then return "Items" end
+	if it.celestrian_cell then return "People" end
 	-- things you work (the Quarantomb's sage statues, with a button on the wand; levers and
 	-- switches) go with the items, where you look for things to do
 	if it.thing and it.label and (it.label:find("button", 1, true) or it.label:find("lever", 1, true)
@@ -6336,31 +6738,172 @@ local function category_of(it)
 	if it.story_spot then return "Objects" end
 	if it.event then return "Events" end
 	if it.obj then return it.thing and "Objects" or "People" end
+	if it.kind == 0 or it.region_exit or it.prison_stair_exit then return "Exits" end
 	if it.kind == 1 then return "Doors" end
-	if it.kind == 0 then return "Exits" end
 	return "Marks"
 end
-local function nearby_in_category(cat)
-	local all = build_nearby()
+-- Quest order supplies the story quest's key, exact room and giver ID.
+-- Both uncompressed files are from the verified US cartridge. Read their
+-- numeric records only, then use live quest state on each list request.
+function quest_giver_index(rom_word)
+	local numbers_at, offers_at = 0x0C0C7C00, 0x0C10A800
+	if rom_word(numbers_at) ~= 205 or rom_word(numbers_at + 4) ~= 2480
+		or rom_word(offers_at) ~= 203 or rom_word(offers_at + 4) ~= 10656 then return nil end
+	local numbers, rooms = {}, {}
+	for record = 0, 202 do
+		local at = numbers_at + 32 + record * 12
+		if rom_word(at) ~= 0x05020068 then return nil end
+		local key, number = rom_word(at + 4), rom_word(at + 8)
+		if key >= 204 or number > 255 then return nil end
+		if number > 0 and number < 255 then numbers[key] = number end
+	end
+	local at, end_at = offers_at + 16, offers_at + 10656
+	for _ = 1, 203 do
+		local header = rom_word(at)
+		local count = (header >> 16) & 255
+		if header & 0xFFFF ~= 0x66 or header >> 24 ~= 0x55 or count < 6 or count > 14 then return nil end
+		local args = at + ((6 + ((count + 3) // 4)) & ~3)
+		at = args + count * 4
+		if at > end_at then return nil end
+		local key, room, npc = rom_word(args), rom_word(args + 4), rom_word(args + 8)
+		if key >= 204 or room > 65535 or npc > 65535 then return nil end
+		local number = numbers[key]
+		if number then
+			rooms[room] = rooms[room] or {}
+			local givers = rooms[room]
+			givers[npc] = givers[npc] or {}
+			local offer = { key = key, number = number }
+			-- Swinedimples weapon trials carry a live party skill condition.
+			-- Interpret only the two verified layouts of that quest family.
+			if room >= 2100 and room <= 2107 and number >= 63 and number <= 90 then
+				local first = number % 2 == 1
+				if count == (first and 14 or 13) then
+					local prior = rom_word(args + 24)
+					local condition = rom_word(args + (count - 2) * 4)
+					local skill, points = condition & 0xFFFF, rom_word(args + (count - 1) * 4)
+					local starter = first and prior == 0xFFFFFFFF and points == 30 and rom_word(args + 44) == 17
+					local followup = not first and prior >= 51 and prior <= 64 and points == 100
+					if condition >> 16 == 44 and skill >= 1 and skill <= 14 and (starter or followup) then
+						offer.mastery = { skill = skill, points = points, flag = starter and 17 or nil,
+							prior = followup and prior or nil, story = rom_word(args + 12) * 100 + rom_word(args + 16) }
+					end
+				end
+			end
+			givers[npc][#givers[npc] + 1] = offer
+		end
+	end
+	return rooms
+end
+do
+local quest_givers
+local function quest_offer_state(key)
+	-- The low two bits are status. Bit 3 means unavailable DLC.
+	return (u8(STORY_BASE + 0x2CC + key // 2) >> ((key & 1) * 4)) & 0xB
+end
+local function mastery_quest_ready(offer)
+	if u8(0x02109407) * 100 + u8(0x02109408) < offer.story then return false end
+	if offer.flag and not flag_bit(STORY_BASE + 0x8C, offer.flag) then return false end
+	if offer.prior and quest_offer_state(offer.prior) ~= 3 then return false end
+	-- Read the same active roster and living members as the native skill condition.
+	local field = 0x020F33D8
+	local count = u8(field + 0x3980)
+	if u32(field + 0x3AC) > 3 or count < 1 or count > 4 then return false end
+	for slot = 0, count - 1 do
+		local id = u8(field + 0x397C + slot)
+		local actor = id <= 0xE8 and u32(field + 8 + id * 4)
+		if actor and inram(actor, 0x154) then
+			local vitals, skills = u32(actor + 0x130), u32(actor + 0x150)
+			if inram(vitals, 6) and u32(vitals) & 1 == 0 and u16(vitals + 4) > 0
+				and inram(skills, 0x465 + offer.skill) and u8(skills + 0x464 + offer.skill) >= offer.points then
+				return true
+			end
+		end
+	end
+	return false
+end
+function current_quest_starts(all)
+	local out = {}
+	if pending or in_battle() or fading() or u8(0x02109DA4) ~= 1 then return out end
+	if quest_givers == nil then
+		local ok, index = pcall(quest_giver_index, function(address) return memory.read_u32_le(address, "ROM") end)
+		quest_givers = ok and index or false
+	end
+	local givers = quest_givers and quest_givers[u16(MAPID)]
+	if not givers then return out end
+	for _, it in ipairs(all) do
+		local placement = it.obj and not it.thing and inram(it.obj, 0x10) and u32(it.obj + 0x0C)
+		local offers = placement and inram(placement, 0x20) and givers[u8(placement)]
+		if offers then
+			for _, offer in ipairs(offers) do
+				local state = quest_offer_state(offer.key)
+				-- Native interaction can offer an eligible trial while saved status is still zero.
+				local mastery = offer.mastery
+				if (not mastery and state == 1) or (mastery and state <= 1 and mastery_quest_ready(mastery)) then
+					local quest = {}
+					for key, value in pairs(it) do quest[key] = value end
+					quest.label = it.label .. ", quest marker"
+					out[#out + 1] = quest
+					break
+				end
+			end
+		end
+	end
+	return out
+end
+end
+local function nearby_in_category(cat, all)
+	local category = CATEGORIES[cat]
+	if category == "Quests" then return current_quest_starts(all) end
+	if category == "Players" then return multiplayer_players() end
 	local out = {}
 	for _, it in ipairs(all) do
-		if category_of(it) == CATEGORIES[cat] and not (it.hide_away and it.unreachable) then out[#out + 1] = it end
+		if category_of(it) == category then out[#out + 1] = it end
 	end
 	return out
 end
 
-NEARBY_IN_CATEGORY = nearby_in_category
+local step_category
+local function navigation_field_ready()
+	return not pending and not in_battle() and navigation_controls_ready() and not fading()
+end
 local function step_nearby(delta)
-	nearby = nearby_in_category(category)
+	if not navigation_field_ready() then return end
+	local all = build_nearby()
+	nearby = nearby_in_category(category, all)
 	if #nearby == 0 then
-		selected = 0 sel_item = nil
-		say("No " .. CATEGORIES[category]:lower() .. " nearby.")
-		return
+		step_category(delta, all, true)
+		if #nearby == 0 then return end
 	end
 	-- keep your place in the list even though it is re-sorted by distance every time
 	local at = 0
-	if sel_item then
-		-- the same thing again: same name, and the closest to where it was (people move a little)
+	if sel_item and sel_item.player_slot then
+		for i, it in ipairs(nearby) do
+			if same_multiplayer_player(it, sel_item) then at = i break end
+		end
+	elseif sel_item and sel_item.mark_record then
+		for i, it in ipairs(nearby) do
+			if it.mark_record == sel_item.mark_record then at = i break end
+		end
+	elseif sel_item and sel_item.shore then
+		for i, it in ipairs(nearby) do
+			if it.shore == sel_item.shore then at = i break end
+		end
+	elseif sel_item and sel_item.celestrian_cell then
+		for i, it in ipairs(nearby) do
+			if it.celestrian_cell == sel_item.celestrian_cell then at = i break end
+		end
+	elseif sel_item and sel_item.warp_slot then
+		-- Stacked exits can share a label and horizontal position. The native
+		-- slot and original volume identify the selected departure.
+		for i, it in ipairs(nearby) do
+			if it.warp_slot == sel_item.warp_slot and it.id == sel_item.id and it.x == sel_item.x
+				and it.z == sel_item.z and it.y0 == sel_item.y0 and it.y1 == sel_item.y1 then
+				at = i
+				break
+			end
+		end
+	elseif sel_item then
+		-- The same thing again: same name, and the closest to where it was (people move a little).
 		local bestd = 2.5
 		for i, it in ipairs(nearby) do
 			local d = math.abs(it.x - sel_item.x) + math.abs(it.z - sel_item.z)
@@ -6373,13 +6916,21 @@ local function step_nearby(delta)
 end
 
 -- Next or previous category, skipping the ones with nothing in them right now.
-local function step_category(delta)
+step_category = function(delta, all, quiet)
+	if not navigation_field_ready() then return end
+	all = all or build_nearby()
 	for _ = 1, #CATEGORIES do
 		category = (category - 1 + delta) % #CATEGORIES + 1
-		local items = nearby_in_category(category)
+		local items = nearby_in_category(category, all)
 		local n = #items
-		if n > 0 or ALWAYS_SHOWN[CATEGORIES[category]] then
-			selected, sel_item = 0, nil
+		if n > 0 then
+			nearby = items
+			if quiet then
+				-- An item key skips an empty category, then applies its own direction.
+				selected, sel_item = 0, nil
+				return
+			end
+			selected = 1
 			local away = 0
 			for _, it in ipairs(items) do if it.unreachable and not it.leads_off then away = away + 1 end end
 			local note = ""
@@ -6393,10 +6944,12 @@ local function step_category(delta)
 			elseif climb and away > 0 then note = ", " .. away .. " of them on other levels, up or down ladders or another way"
 			elseif away == n and n > 0 then note = open and ", all out of reach from here" or ", all in other rooms, no way there from here"
 			elseif away > 0 then note = ", " .. away .. (open and " of them out of reach from here" or " of them in other rooms") end
-			say(CATEGORIES[category] .. ", " .. (n > 0 and n or "none here right now") .. note, true)
+			announce_selected(CATEGORIES[category] .. ", " .. n .. note)
 			return
 		end
 	end
+	selected, sel_item, nearby = 0, nil, {}
+	say("Nothing nearby.", true)
 end
 
 -- Walk there for you: the script holds the D-pad toward the thing you picked. A door is walked
@@ -6405,41 +6958,10 @@ end
 ------------------------------------------------------------------------------ path finding --
 -- The game's own collision walls for every map come from dq9-access-maps.bin (taken from the
 -- ROM). With them the script plans a real route around cliffs, fences and houses.
-NAV_FILE = DIR .. "dq9-access-maps.bin"
--- Wormwood Creek: the lane north from the top of the slope in the middle of the village, to
--- the item shop and the inn, has walls but no floor in the map file; you walk it level with the
--- top of the slope.
--- The Magmaroo's L4: the lava lake below the walkways is floor in the map file, and the
--- route went down into it, where the game stops you at the edge.
-FLOOR_SKIP_BELOW = {}
-FLOOR_FILL = {
-	M12A0000 = { { -3.0, 7.5, -20.6, -4.4, 1.7 } },
-}
-local nav_index = nil          -- name -> { off, n }
+dofile(DIR .. "dq9-access-nav.lua")
+DQ9_NAV_REQUEST = dofile(DIR .. "dq9-access-nav-request.lua")
 local nav = nil                -- walls and floors of the current map
 local nav_cache = nil
-NB = 2.0                 -- bucket size in world units
-NCELL = 0.5              -- path grid size
-
-local function nav_load_index()
-	if nav_index then return nav_index end
-	nav_index = {}
-	local f = io.open(NAV_FILE, "rb")
-	if not f then return nav_index end
-	local head = f:read(8)
-	if head and head:sub(1, 4) == "DQ9N" then
-		local count = string.unpack("<I4", head, 5)
-		local idx = f:read(count * 16) or ""
-		for i = 0, count - 1 do
-			local name = idx:sub(i * 16 + 1, i * 16 + 8)
-			local off, n, v = string.unpack("<I4I2I2", idx, i * 16 + 9)
-			nav_index[name] = { off = off, n = n, scale = 2 ^ (12 - v) }
-		end
-	end
-	f:close()
-	return nav_index
-end
-
 -- Walls the map file has but the game lets you walk through (the Bad Cave's floor 1: walls all
 -- round the foot of the kidnappers' ladder, though you walk straight east from there to the
 -- hole). Learned when you walk through one yourself, kept in dq9-access-walls.txt: map file,
@@ -6460,111 +6982,869 @@ do
 		f:close()
 	end
 end
-function wall_passable(name, w)
-	for _, q in ipairs(WALLS_PASS[name] or {}) do
-		if math.abs(q[1] - w[1]) < 0.02 and math.abs(q[2] - w[2]) < 0.02 and math.abs(q[3] - w[3]) < 0.02 and math.abs(q[4] - w[4]) < 0.02 then return true end
-	end
-	return false
-end
-local function bucket_add(t, x0, z0, x1, z1, v)
-	for i = math.floor(x0 / NB), math.floor(x1 / NB) do
-		for j = math.floor(z0 / NB), math.floor(z1 / NB) do
-			local k = i * 100000 + j
-			local b = t[k]
-			if not b then b = {} t[k] = b end
-			b[#b + 1] = v
-		end
-	end
-end
-
--- The collision file of the map you are on, from the map number (the map name string is the
--- same for every house in a town, the number is not).
-local function nav_name()
+function nav_asset_name()
 	local m = MAPIDS[u16(MAPID)]
 	local code = m and m[1]
-	if not code then
-		code = map_code()
-		return code and (code:sub(1, 3) .. "A" .. code:sub(5, 8))
+	local live = map_code()
+	-- The regional cabins use M0100 in their root archives. H07 uses
+	-- M0000. H08 also has a duplicate name inside the Dourbridge archive.
+	if code and code:match("^H%d%d$") and code ~= "H07" then
+		local name = code .. "A0100"
+		if nav_load_index()[name] then return name end
 	end
+	if live == "H08M0100" and nav_load_index().H08A0100 then return "H08A0100" end
+	if live and live:match("^%u%d%dM%d%d%d%d$") and
+		(not code or live:sub(1, 6) == code or #code == 3 and live:sub(1, 6) == code .. "M00") then
+		local name = live:sub(1, 3) .. "A" .. live:sub(5, 8)
+		if nav_load_index()[name] then return name end
+	end
+	code = code or live
+	if not code then return nil end
 	if #code == 3 then return code .. "A0000" end
 	return code:sub(1, 3) .. "A" .. code:sub(5, 6) .. "00"
 end
 -- Read a map's walls and floors from the file. When run as a background job (a coroutine) it
 -- does a slice each frame, so arriving in a big area does not make the game hitch.
-function nav_build(name)
-	local e = nav_load_index()[name]
-	if not e then return nil end
-	local f = io.open(NAV_FILE, "rb")
-	if not f then return nil end
-	f:seek("set", e.off)
-	local raw = f:read(e.n * 24) or ""
-	f:close()
-	local n = { name = name, walls = {}, wb = {}, fb = {}, bb = {}, nfloors = 0 }
-	for t = 0, e.n - 1 do
-		if t % 150 == 149 and coroutine.isyieldable() then coroutine.yield() end
-		local v = { string.unpack("<hhhhhhhhhh", raw, t * 24 + 1) }
-		local ny = v[10] / 4096
-		local sc = e.scale
-		local x1, z1, x2, z2, x3, z3 = v[1] / sc, v[3] / sc, v[4] / sc, v[6] / sc, v[7] / sc, v[9] / sc
-		local low = FLOOR_SKIP_BELOW[name] and (v[2] + v[5] + v[8]) / 3 / sc < FLOOR_SKIP_BELOW[name]
-		if ny >= 0.5 and low then
-			-- (a lava lake you cannot step down into)
-		elseif ny >= 0.5 then
-			local tri = { x1, z1, x2, z2, x3, z3, v[2] / sc, v[5] / sc, v[8] / sc }
-			n.nfloors = n.nfloors + 1
-			bucket_add(n.fb, math.min(x1, x2, x3), math.min(z1, z2, z3), math.max(x1, x2, x3), math.max(z1, z2, z3), tri)
-		elseif ny > -0.5 then
-			-- a wall: its footprint on the ground is its longest edge
-			local p = { { x1, z1 }, { x2, z2 }, { x3, z3 } }
-			local ba, bb, bl = 1, 2, -1
-			for a = 1, 2 do for b = a + 1, 3 do
-				local l = (p[a][1] - p[b][1]) ^ 2 + (p[a][2] - p[b][2]) ^ 2
-				if l > bl then ba, bb, bl = a, b, l end
-			end end
-			if bl > 0.0001 then
-				-- with its height, so walls of a floor below a bridge can be left out
-				local y1, y2, y3 = v[2] / sc, v[5] / sc, v[8] / sc
-				local w = { p[ba][1], p[ba][2], p[bb][1], p[bb][2], math.min(y1, y2, y3), math.max(y1, y2, y3) }
-				-- the kind of wall, from the low bits of its flags: 3 is furniture (counters, tables,
-				-- shelves) that the game lets you talk across; 0 and 6 are the building's walls
-				w.k = (raw:byte(t * 24 + 21) or 0) % 16
-				w.land = raw:byte(t * 24 + 24)
-				-- where each corner sits along the footprint (0..1) and its height, so the wall's
-				-- height at any point along it can be worked out (a slanted wall beside a ramp)
-				local ax, az = w[3] - w[1], w[4] - w[2]
-				local l = ax * ax + az * az
-				local ys = { y1, y2, y3 }
-				for c = 1, 3 do
-					w[5 + 2 * c] = ((p[c][1] - w[1]) * ax + (p[c][2] - w[2]) * az) / l
-					w[6 + 2 * c] = ys[c]
-				end
-				if not wall_passable(name, w) then
-				n.walls[#n.walls + 1] = w
-				bucket_add(n.wb, math.min(w[1], w[3]) - 0.8, math.min(w[2], w[4]) - 0.8,
-				           math.max(w[1], w[3]) + 0.8, math.max(w[2], w[4]) + 0.8, w)
+-- The field owns the native floor buffer. Read it only after its loader clears the field's
+-- pending flag and native movement resumes. The builder receives a 256-byte Lua string.
+do
+local grotto_catalog
+local function prepared_grotto()
+	if grotto_catalog == nil then
+		local file = io.open(DIR .. "dq9-access-grotto-meshes.bin", "rb")
+		local data = file and file:read(256 * 1024 + 1)
+		if file then file:close() end
+		grotto_catalog = DQ9_GROTTO.read_catalog(data) or false
+	end
+	return grotto_catalog
+end
+
+function grotto_nav_tick(id)
+	local grotto = DQ9_GROTTO
+	local current = grotto.current
+	local boss = grotto.is_boss_room(id)
+	if not (boss or grotto.is_generated(id)) or u32(MAPID + 0x424) ~= 0 then
+		if current then doors_cache.list = nil end
+		grotto.current = nil
+		return
+	end
+	if current and current.id ~= id then grotto.current, doors_cache.list = nil, nil current = nil end
+	if pending or in_battle() or not navigation_controls_ready() or fading() then return end
+	if current then
+		if current.co then
+			local ok, generated = plan_resume(current.co)
+			if not ok or coroutine.status(current.co) == "dead" then
+				current.nav, current.co = ok and generated or nil, nil
+				doors_cache.list = nil
+			end
+		end
+		return
+	end
+	if frame < (grotto.retry or 0) and grotto.retry_id == id then return end
+	grotto.retry, grotto.retry_id = frame + 30, id
+	local catalog = prepared_grotto()
+	-- The US grotto archive loader selects theme one for the special map type.
+	local theme = u8(0x020F9828) == 2 and 1 or u8(0x020F97C1)
+	if not boss then theme = math.max(1, math.min(5, theme)) end
+	local mesh = catalog and catalog[theme]
+	if boss then
+		if mesh then
+			grotto.current = {id = id, co = coroutine.create(function()
+				return nav_from_bake(("Z0%dA9900"):format(theme), mesh.boss, 0)
+			end)}
+		end
+		return
+	end
+	local floor = MAPID + 0x25B4 -- embedded FloorMap used by the US field loader
+	local width, height, data = u32(floor + 8), u32(floor + 12), u32(floor)
+	if width < 8 or width > 16 or height < 8 or height > 16 or not inram(data, 256) then return end
+	local x, y, z = player_pos()
+	if not x then return end
+	local tiles = mem_str(data, 256)
+	if #tiles ~= 256 or not grotto.standing_on_floor(tiles, width, height, x, z) then return end
+	local stairs = grotto.stairs(tiles, width, height, u32(floor + 0x10))
+	local adjacent = mesh and u32(floor + 4)
+	if mesh and not inram(adjacent, 256) then return end
+	local neighbours = mesh and mem_str(adjacent, 256)
+	local stair_pose = mesh and mem_str(floor + 0x38, 16)
+	grotto.current = { id = id, stairs = stairs, co = coroutine.create(function()
+		if mesh then
+			local bake = grotto.floor_bake(tiles, neighbours, width, height, mesh, stair_pose)
+			return nav_from_bake(("Z0%dA0000"):format(theme), bake, 0)
+		end
+		local n = grotto.build("generated grotto " .. id, tiles, width, height, y, bucket_add)
+		if n then n.floor_snapshot = { tiles = tiles, width = width, height = height, y = y } end
+		return n
+	end) }
+end
+end
+
+local nav_for
+do
+local active_nav = {}
+-- Special route helpers outside this block can use only a ready, matching scene.
+function nav_scene_components(name)
+	if active_nav.ready and active_nav.name == name then return active_nav.scene.enabled end
+end
+local automatic_door_rules
+
+local function walkable_door_parts(name, catalog)
+	if not automatic_door_rules then
+		automatic_door_rules = {}
+		local file = io.open(catalog or DIR .. "dq9-access-door-colliders.txt", "rb")
+		if file then
+			local data = file:read(131073)
+			file:close()
+			if data and #data <= 131072 and data:match("^DQ9%-DOOR%-COLLIDERS 1[\r\n]") then
+				for row in data:gmatch("[\r\n]+([^\r\n]+)") do
+					local asset, rest = row:match("^(%u%d%dA%d%d%d%d)%s+(.+)$")
+					if not asset then break end
+					local values = {}
+					for v in rest:gmatch("%S+") do values[#values + 1] = math.tointeger(v) or math.huge end
+					if #values ~= 10 or values[1] < 1 or values[1] > 65535 or values[2] < 0 or values[2] > 65535 then break end
+					local rules = automatic_door_rules[asset] or {}
+					automatic_door_rules[asset] = rules
+					rules[#rules + 1] = values
 				end
 			end
 		end
 	end
-	-- ground the map file has no floor for, where the game keeps you at the height you came in
-	-- at: a flat box, x0 x1 z0 z1 and the height
-	for _, fb in ipairs(FLOOR_FILL[name] or {}) do
-		local x0, x1, z0, z1, y = fb[1], fb[2], fb[3], fb[4], fb[5]
-		for _, tri in ipairs({ { x0, z0, x1, z0, x1, z1, y, y, y }, { x0, z0, x1, z1, x0, z1, y, y, y } }) do
-			n.nfloors = n.nfloors + 1
-			bucket_add(n.fb, x0, z0, x1, z1, tri)
+	local rules = automatic_door_rules[name]
+	if not rules then return end
+	-- The Palace's automatic panels are available after its seal event.
+	-- A matching marker alone does not authorize passage before that flag.
+	if name == "C04A0700" and not door_cond(97) then return end
+	local base, count = u32(GIMMICK_PTR), u32(GIMMICK_COUNT)
+	if count < 1 or count > 200 or not inram(base, count * 0x74) then return end
+	local openable = {}
+	for i = 0, count - 1 do
+		local door = base + i * 0x74
+		-- The native selector uses bit 0x100 for an automatic two-sided
+		-- door. A scripted/disabled or room-transition marker is ineligible.
+		if u32(door + 4) == 2 and u16(door + 0x30) == 0 and u16(door + 0x2E) & 0x0148 == 0x0100 then
+			local identity = u16(door + 0x2C)
+			for _, rule in ipairs(rules) do
+				if identity == rule[2] and s32(door + 8) == rule[3] and s32(door + 12) == rule[4]
+					and s32(door + 16) == rule[5] and s32(door + 20) == rule[6] and s32(door + 24) == rule[7]
+					and s32(door + 28) == rule[8] and u16(door + 0x20) == rule[9] and u16(door + 0x22) == rule[10] then
+					openable[rule[1]] = true
+				end
+			end
 		end
 	end
-	return n
+	return openable
 end
-local function nav_for()
-	local name = nav_name()
+-- Observe component state after the native field has admitted this frame.
+-- Revisions invalidate active paths and their geometry without touching the game.
+function refresh_nav_scene(ready, requested)
+	if not ready then
+		active_nav.ready, active_nav.observed = false, nil
+		return
+	end
+	local name = nav_asset_name()
+	-- A settled idle room keeps the last observed geometry for labels.
+	-- Active navigation and newly requested interactions recheck it before use.
+	if active_nav.name == name and active_nav.observed
+		and (not requested or active_nav.observed == frame) then return end
+	active_nav.observed = frame
+	local entry = name and nav_load_index()[name]
+	if not entry or not entry.variant then
+		active_nav.name, active_nav.scene, active_nav.ready = name, nil, false
+		return
+	end
+	local previous = active_nav.name == name and active_nav.scene or nil
+	local scene = nav_scene_snapshot(entry, MAPID, u16, u32, s32, inram, previous, walkable_door_parts(name))
+	active_nav.name, active_nav.scene, active_nav.ready = name, scene, scene ~= nil
+	if scene == previous then return end
+	if nav and nav.name == name then nav = nil end
+	if nav_cache then nav_cache[name] = nil end
+	nav_job, nav_failed, doors_cache.list, doors_cache.town = nil, nil, nil, nil
+	invalidate_navigation_reach()
+	return previous ~= nil
+end
+local function realm_bridge_light_tile(panel, marker, py, west_edge)
+	local x, y, z = s32(marker + 8) / 4096, s32(marker + 12) / 4096, s32(marker + 16) / 4096
+	local w, h, d = s32(marker + 20) / 8192, s32(marker + 24) / 8192, s32(marker + 28) / 8192
+	local angle = u16(marker + 0x22)
+	if angle >= 0x8000 then angle = angle - 0x10000 end
+	if w < 1 or h <= 0 or d < 0.9 or u32(marker + 0x28) & 8 ~= 0 then return end
+
+	-- The two inner bridges have different approach edges. The second
+	-- box is rotated. Keep its lower-side strip in the marker's local axes.
+	local cosine, sine = math.cos(angle / 4096), math.sin(angle / 4096)
+	local u, v, half_width, half_depth
+	if west_edge or panel == 10 or panel == 20 then
+		u, v, half_width, half_depth = -w + 0.36, 0, 0.30, d - 0.04
+	elseif panel == 5 then
+		u, v, half_width, half_depth = w - 0.36, d - 0.36, 0.30, 0.30
+	elseif panel == 22 then
+		-- This rotated exterior marker is entered along its local depth.
+		u, v, half_width, half_depth = 0, -d + 0.36, w - 0.04, 0.30
+	else
+		u, v, half_width, half_depth = w - 0.52, -d + 0.35, 0.48, 0.31
+	end
+	x, z = x + cosine * u + sine * v, z - sine * u + cosine * v
+	return {
+		x = x, z = z, fy = py, event = true, light_stair = true, subgrid = true,
+		x0 = x - half_width, x1 = x + half_width, y0 = y - h + 0.1, y1 = y + h - 0.1,
+		z0 = z - half_depth, z1 = z + half_depth, cosine = cosine, sine = sine,
+		label = "tile that lights the stairs",
+	}
+end
+local function realm_local_exit_approach(it)
+	-- A timed light can go out after the player has crossed. On the far
+	-- bank the requested door may still have a clear local approach.
+	local x, y, z = player_pos()
+	if not x or not it.x or it.locked or (it.x - x)^2 + (it.z - z)^2 > 12^2 then return end
+	local n = nav_ready()
+	if not n or n.nfloors == 0 then return end
+	local start = floor_near(n, x, z, y, 0.4)
+	if not start then return end
+	local target = {x = it.x, z = it.z, gy = it.y0 and it.y0 + 1 or it.fy}
+	navigation_geometry_approach(n, it, x, y, z, target)
+	local finish = target.approach_height
+	if not finish and target.route_trigger then
+		finish = floor_near(n, target.x, target.z, start, 0.7)
+		if finish and not inside_route_trigger(target.route_trigger, target.x, finish, target.z) then return end
+	end
+	if not finish then return end
+	local avoid = avoid_list(target.x, target.z, x, z, it.id)
+	return line_ok3(n, x, z, start, target.x, target.z, 0.24, avoid, finish)
+end
+
+local function realm_pair_light_prerequisite(enabled, first_panel, second_panel, same_level)
+	if not enabled[first_panel] and not enabled[second_panel] then return end
+	local px, py = player_pos()
+	local base, count = u32(GIMMICK_PTR), u32(GIMMICK_COUNT)
+	if not px or not py or count < 1 or count > 200 or not inram(base, count * 0x74) then return end
+	local first, second
+	for i = 0, count - 1 do
+		local marker = base + i * 0x74
+		if u32(marker + 4) == 12 and u8(marker + 0x2C) == 1 and u8(marker + 0x34) == 0 then
+			local panel = u8(marker + 0x35)
+			if panel == first_panel then first = marker
+			elseif panel == second_panel then second = marker end
+		end
+	end
+	if not first then return end
+
+	-- The first light closes behind the hero. Use the side of the marker
+	-- and the supporting level to distinguish arrival from onward travel.
+	local west = px <= s32(first + 8) / 4096
+	local y, h = s32(first + 12) / 4096, s32(first + 24) / 8192
+	if (west or same_level) and (py < y - h or py > y + h) then return end
+	if west and enabled[first_panel] then return realm_bridge_light_tile(first_panel, first, py, true) end
+	if enabled[second_panel] and second then return realm_bridge_light_tile(second_panel, second, py) end
+end
+function navigation_actor_id(it, include_objects)
+	if not it.obj or it.thing and not include_objects or not inram(it.obj, 0x10) then return end
+	local descriptor = u32(it.obj + 0x0C)
+	if inram(descriptor, 0x1C) then return u8(descriptor) end
+end
+
+local function gortress_guard_prerequisite(it, enabled)
+	local id = navigation_actor_id(it)
+	if id ~= 206 and id ~= 210 and id ~= 214 and id ~= 238 then return end
+	local story = story_now()
+	local x, y, z = player_pos()
+	local prison_landing = x and math.abs(x - 0.71) <= 0.08 and math.abs(z - 0.33) <= 0.08
+		and math.abs(y + 0.84) < 0.18
+	if (id == 210 or id == 214) and (story == 1405 or story == 1406) and u32(0x020F9090) == 1 then
+		-- Both regions start the same scene. From the prison stairs the verified approach is east.
+		if story == 1405 and prison_landing then
+			local hint = "Finish the gallows scene first."
+			for _, event in ipairs(event_spots()) do
+				if event.event_id == 14710 and event.x > 0 then return hint, event end
+			end
+			return hint
+		end
+		local road_landing = x and math.abs(x) <= 0.08 and math.abs(z - 31) <= 0.08
+			and math.abs(y + 0.3) < 0.18
+		-- The verified courtyard lane near the gallows also reaches the lower tower.
+		local gallows_lane = x and x >= -1.921 and x <= 2.001 and z >= -10.601 and z <= -7.999
+			and math.abs(y + 0.85) < 0.18
+		if story == 1406 and (prison_landing or road_landing or gallows_lane) and not door_cond(305) then
+			-- The generator sets flag 305. Returning to the courtyard then runs the
+			-- scene that clears the central passage and moves the guard above it.
+			local hint = "Turn off the shield generator in the watchtower, then return to the courtyard."
+			for _, door in ipairs(doors()) do
+				local volume = door.door_volume
+				if door.gdoor and door.id == 5702 and volume
+					and math.abs(volume.x + 2.008) < 0.02 and math.abs(volume.z + 25.488) < 0.02 then
+					return hint, door
+				end
+			end
+			return hint
+		end
+	end
+	local enclosed = id == 206 and enabled[1] and it.fy and math.abs(it.fy - 1.18) < 0.25
+		and math.abs(it.x - 19.78) < 0.2 and math.abs(it.z + 0.60) < 0.2
+	local hint = enclosed and "The guard is behind the enclosure wall until he moves later in the story."
+	-- The original conversation retires the actor blocking this stair arrival.
+	-- Other starting lanes and later actor placements use their usual routes.
+	if story == 1404 and prison_landing and id ~= 210 and (id ~= 206 or enclosed) then
+		for _, actor in ipairs(characters()) do
+			if actor.fy and math.abs(actor.x - 4.36) < 0.18 and math.abs(actor.z - 3.98) < 0.18
+				and navigation_actor_id(actor) == 203 then
+				local action = "Talk to the guard near the prison stairs first."
+				return hint and (hint .. " " .. action) or action, actor
+			end
+		end
+	end
+	return hint
+end
+
+local function palace_east_paired_door(it)
+	local action = it.door_volume
+	if not it.gdoor or not action or (it.id ~= 401 and it.id ~= 404)
+		or action.x ~= -68874 / 4096 or action.z ~= -100851 / 4096 then return end
+	local marker = action.marker
+	return inram(marker, 0x74) and u32(marker + 4) == 2 and u16(marker + 0x30) == it.id
+		and u16(marker + 0x20) == 3216 and (u16(marker + 0x2E) & 0xFFEF) == (it.id == 401 and 0xA1 or 0x81)
+end
+
+local function palace_east_ramp_prerequisite(it)
+	if not palace_east_paired_door(it) then return end
+	-- The unopened leaves share one native action. The last record queues
+	-- a landing outside the South room. The separate ramp has its own floor.
+	for _, door in ipairs(town_doors_raw()) do
+		if door.id ~= it.id and palace_east_paired_door(door) then
+			for _, exit in ipairs(doors()) do
+				if exit.kind == 0 and exit.id == 401
+					and math.abs(exit.x + 17.399) < 0.02 and math.abs(exit.z - 25.356) < 0.02 then
+					local message = "Use " .. exit.label .. "."
+					-- The north request reaches the same room through the west wing.
+					if it.id == 404 then
+						for _, trip in ipairs(native_room_itineraries(402) or {}) do
+							if trip.request and room_exit_matches(exit, trip.legs[1])
+								and room_itinerary_available(trip, active_nav.scene, it) then
+								return message, exit, {legs = trip.legs, goal = it, terminal = trip.terminal,
+									story = story_now(), stage = 1, started = frame}
+							end
+						end
+					end
+					return message, exit
+				end
+			end
+			return "This doorway leads to an unusable landing."
+		end
+	end
+end
+
+local function palace_west_pot_prerequisite(it)
+	local id = it.container_id
+	if not it.container or not id then return end
+	local x, y, z = player_pos()
+	if not x or y >= 0.5 then return end
+	local lower_cluster = id >= 154 and id <= 159 and z < 5
+	local upper_cluster = (id == 503 or id == 504) and x > 0 and z < -10
+	if not lower_cluster and not upper_cluster then return end
+	-- From the north arrival the floor under the raised platform appears
+	-- joined in the bake. The original hall return lands on the pot side.
+	for _, trip in ipairs(native_room_itineraries(403) or {}) do
+		local first, second = trip.legs[1], trip.legs[2]
+		if first.id == 401 and second and second.id == 403 and #trip.legs == 2
+			and room_itinerary_available(trip, active_nav.scene, it) then
+			local door = room_live_warp(first)
+			if door then return "Use " .. door.label .. ".", door,
+				{legs = trip.legs, goal = it, story = story_now(), stage = 1, started = frame} end
+		end
+	end
+end
+
+function navigation_prerequisite_action(it)
+	if it.purity_gate then return "face the gate and press A to examine it" end
+	if it.summit_attacker then return "face the attacker and press A to fight" end
+	return it.gate_action or (it.light_stair and "stand on the tile" or (it.kind == 0 or it.door_volume or it.kind == 1) and ("go through " .. it.label)
+		or it.obj and not it.thing and "face the person and press A to talk" or "walk into the event")
+end
+
+function navigation_prerequisite(it)
+	-- Realm access uses native landings because its exterior shares one ID
+	-- across several disconnected elevations.
+	if realm_progression_prerequisite and active_nav.ready
+		and active_nav.name and active_nav.name:sub(1, 3) == "X04" then
+		local handled, hint, target, plan = realm_progression_prerequisite(it)
+		if handled then return hint, target, plan end
+	end
+	if active_nav.name == "T01A0000" and it.kind == 1 and it.id == 9001 and not door_cond(52) then
+		-- The closed door opens only after Bow inside the original marker.
+		-- Walking into the portal cannot start that scene.
+		if story_now() < 604 then
+			local hint = "Learn the Bow party trick from the priest at Alltrades Abbey."
+			for _, exit in ipairs(doors()) do
+				if exit.kind == 0 and exit.id == 20007 then return hint, exit end
+			end
+			return hint
+		end
+		local hint = "The tower door opens with the Bow party trick."
+		for _, event in ipairs(event_spots()) do
+			if event.event_id == 0 and event.event_complete == 52 then
+				event.label, event.gate_action = "Bow position", "face the tower door and perform Bow"
+				return hint, event
+			end
+		end
+		return hint
+	end
+	-- The inn publishes these stair barriers until it reaches the
+	-- corresponding rank. Read the same component state used by the bake.
+	if not active_nav.ready then return end
+	if active_nav.name == "C04A0300" then
+		local message, door, passage = palace_west_pot_prerequisite(it)
+		if message then return message, door, passage end
+	end
+	if active_nav.name == "C04A0500" and palace_treasure_chest_below(it) then
+		-- These six visible chests are published again at floor level after the drop.
+		local leg = {from_room = 405, id = 404, kind = 0, x = 0.803, y = -4.5, z = 5.188,
+			landing = {x = 0.270, y = 0.180, z = 7.720}}
+		local drop = room_live_warp(leg)
+		if drop and drop.motion then
+			return "Drop into the treasure room first.", drop, {legs = {leg}, goal = it,
+				story = story_now(), stage = 1, started = frame, palace_treasure = true}
+		end
+	end
+	local enabled = active_nav.scene.enabled
+	if active_nav.name == "X03A0100" and (enabled[8] or enabled[9]) and not door_cond(109)
+		and (it.kind == 0 and (it.id == 4302 or it.id == 4305) or navigation_actor_id(it, true) == 201) then
+		local _, _, z = player_pos()
+		if z and z > -17.287 then
+			-- Opening the two original leaves also exposes the east statue approach.
+			local hint = "Examine the Purity gate to open the upper path."
+			for _, door in ipairs(town_doors()) do
+				if door.purity_gate then return hint, door end
+			end
+			return hint
+		end
+	end
+	if active_nav.name == "M08A0000" and enabled[33] and story_now() == 801 and not door_cond(163) then
+		local x, y, z = player_pos()
+		if it.kind == 1 and it.id == 1805 and math.abs(it.x - 7.161) < 0.02
+			and math.abs(it.z - 15.346) < 0.02 and x and y and z
+			and x > 10.921875 and y > 3.4 and z > 14.9 and z < 19.3 then
+			-- The east bridge deck is a separate component before the scene.
+			-- Only the eastern road is accessible from this approach.
+			local hint = "Trigger the bridge scene from the Slurry Coast side before approaching the upper shop. The eastern road to Dourbridge Region is open from here."
+			for _, exit in ipairs(doors()) do
+				if exit.kind == 0 and exit.id == 20011 then return hint, exit end
+			end
+			return hint
+		end
+		-- The native wall is east of the story trigger. A player already
+		-- on the eastern side can leave by that road before the scene.
+		if it.kind == 0 and it.id == 20011 and x and x < 10.921875 then
+			local hint = "The eastern road opens after the bridge scene."
+			for _, scene in ipairs(event_spots()) do
+				if scene.event_id == 0 and scene.event_complete == 163 then return hint, scene end
+			end
+			return hint
+		end
+	end
+	if it.obj and (active_nav.name == "M09A0900" or active_nav.name == "M09A1100") then
+		local actor = navigation_actor_id(it)
+		local main_counter = active_nav.name == "M09A0900"
+		if (main_counter and actor == 17 or not main_counter and actor == 21)
+			and not zone_box(it.action_obj or it.obj) then
+			-- These actors are published behind their counters before the
+			-- original customer-side talk areas become available.
+			local phase = story_now()
+			local hint = phase < 901 and "The counter opens after the story at Zere Rocks."
+				or "Continue Marion's story to reach this counter."
+			local id = main_counter and 1900 or 1909
+			local x, _, z = player_pos()
+			local next_exit, nearest
+			if x then
+				for _, exit in ipairs(doors()) do
+					if exit.kind == 0 and exit.id == id then
+						local distance = (x - exit.x)^2 + (z - exit.z)^2
+						if not nearest or distance < nearest then next_exit, nearest = exit, distance end
+					end
+				end
+			end
+			return hint, next_exit
+		end
+	end
+	if active_nav.name == "M09A0000" and enabled[33] and it.kind == 1 and math.abs(it.x - 2.993) < 0.02
+		and (it.id == 1904 and math.abs(it.z + 17.072) < 0.02
+			or it.same_room_door and math.abs(it.z + 13.415) < 0.02) then
+		-- Part 33 closes the shared approach to both mansion entrances.
+		-- The town scenario opens it after the harbour scene and daytime conversation.
+		local phase = story_now()
+		if phase == 801 or phase == 802 then
+			local hint = "The gate opens after the story at Zere Rocks."
+			for _, exit in ipairs(doors()) do
+				if exit.kind == 0 and exit.id == 20010 then return hint, exit end
+			end
+			return hint
+		end
+		if phase == 901 and not door_cond(0x40002) then
+			local harbour_seen = door_cond(0x40001)
+			if harbour_seen and u32(FIELD_CLOCK) == 0 then
+				return "Return to Marion's gate during the daytime."
+			end
+			local npc_id = harbour_seen and 12 or 15
+			local hint = harbour_seen and "Talk to the person at Marion's gate."
+				or "Talk to the old man at the harbour about the ship first."
+			for _, actor in ipairs(characters()) do
+				if navigation_actor_id(actor) == npc_id then return hint, actor end
+			end
+			return hint
+		end
+	end
+	if active_nav.name == "M09A0000" and enabled[38] and it.kind == 0 and it.id == 5900
+		and math.abs(it.x + 30.371) < 0.02 and math.abs(it.z + 12.717) < 0.02 then
+		-- The town's entry script publishes part 38 until the ship handover.
+		-- The stairs still have a warp during this story sequence.
+		local phase = story_now()
+		if phase == 901 and not door_cond(192) or phase == 904 and door_cond(0x40007) then
+			local hint = phase == 901 and "The gangplank is closed. Talk to the old man at the harbour about the ship."
+				or "The gangplank is closed. Talk to the old man at the harbour to board the ship."
+			for _, actor in ipairs(characters()) do
+				if navigation_actor_id(actor) == 15 then return hint, actor end
+			end
+			return hint
+		end
+		if phase == 901 then return "The gangplank is closed. Continue Marion's story at the mansion." end
+		if phase == 903 then return "The gangplank is closed. Finish the Bad Cave and return to Marion's grave." end
+		if phase == 904 then return "The gangplank is closed. Speak to Marion's doll at the grave for the fygg first." end
+		if phase < 905 then return "The gangplank is closed until Marion's story is complete." end
+		return "The gangplank is closed."
+	end
+	if active_nav.name == "D08A0800" and it.event_id == 10 and it.leads_off
+		and it.event_requires and not door_cond(it.event_requires) then
+		-- The original quest scene in the side room enables the entrance
+		-- on this floor. The normal exit is the first leg back to that room.
+		local hint = "Finish the quest scene in the side room to open the hidden chamber."
+		for _, exit in ipairs(doors()) do
+			if exit.kind == 0 and exit.id == 7807 then return hint, exit end
+		end
+		return hint
+	end
+	-- The two roof doors enter opposite ends of the same gallery. The
+	-- west action cannot be selected directly from the east or throne landings.
+	if active_nav.name == "C04A0000" and it.gdoor and it.id == 408
+		and room_exit_matches(it, {id = 408, kind = 1, x = -4.607, y = 0.715, z = -2.399}) then
+		local x, y, z = player_pos()
+		local east = x and x >= 3.5 and x <= 7 and y >= 0.30 and y < 0.7 and z >= -2 and z <= 0
+		local throne = x and math.abs(x) <= 1.5 and y >= 2.2 and y <= 2.65 and z >= -2.8 and z <= -0.4
+		if east or throne then
+			for _, trip in ipairs(native_room_itineraries(400) or {}) do
+				if trip.terminal and not trip.request and room_itinerary_available(trip, active_nav.scene, it) then
+					local door = room_live_warp(trip.legs[1])
+					if door then
+						return "Use " .. door.label .. ".", door,
+							{legs = trip.legs, goal = it, terminal = trip.terminal,
+								story = story_now(), stage = 1, started = frame}
+					end
+				end
+			end
+		end
+	end
+	if active_nav.name == "C04A0200" then
+		local hint, ramp, passage = palace_east_ramp_prerequisite(it)
+		if hint then return hint, ramp, passage end
+	end
+	if active_nav.name == "S07A0000" then
+		local hint, guard = gortress_guard_prerequisite(it, enabled)
+		if hint then return hint, guard end
+	end
+	if active_nav.name == "S07A0700" and gortress_early_prison() then
+		local y = it.y0 and (it.y0 + it.y1) / 2 or it.fy
+		if (it.kind == 0 or it.kind == 1) and not gortress_prison_stair_door(it)
+			and (gortress_upper_prison_return(it) or y and y > -1.5) then
+			local hint = "Use the central door to the prison stairs first, then take the main stairs to the courtyard."
+			for _, list in ipairs({doors(), town_doors()}) do
+				for _, door in ipairs(list) do
+					if gortress_prison_stair_door(door) then return hint, door end
+				end
+			end
+			return hint
+		end
+	end
+	if active_nav.name == "S07A0100" and it.kind == 0 and it.id == 5700
+		and math.abs(it.x + 63259 / 4096) < 0.02 and math.abs(it.z - 43659 / 4096) < 0.02 then
+		local story = story_now()
+		local escape
+		if (story == 1404 or story == 1405) and not enabled[3] and door_cond(311) then
+			local x, y, z = player_pos()
+			escape = x and x < -16.37 and y < 0.35 and z > 7.2 and z < 10.1
+		end
+		if escape or story >= 1406 and enabled[3] then
+			-- The original transfer takes precedence over this courtyard warp
+			-- during the escape and at the later closed west door.
+			local hint = "The west door leads to the lower prison passage. Use the main stairs to reach the courtyard."
+			for _, exit in ipairs(doors()) do
+				if gortress_main_prison_stairs(exit) then return hint, exit end
+			end
+			return hint
+		end
+	end
+	if active_nav.name == "D14A0000" and (enabled[13] or enabled[15])
+		and it.kind == 0 and it.id == 8401 then
+		-- The first Bowhole entrance stays physically sealed until its
+		-- conversation finishes. The shortcut and regional exit are separate.
+		local hint = "Talk to Serena at the entrance to break the seal."
+		if story_now() == 1307 then
+			for _, actor in ipairs(characters()) do
+				if navigation_actor_id(actor) == 26 then return hint, actor end
+			end
+		end
+		return hint
+	end
+	-- The town's two balcony records can be reached via the palace.
+	-- The original gate panel also controls that route from the town side.
+	if active_nav.name == "C02A0000" and enabled[33] and it.kind == 0 then
+		local balcony = it.id == 205 and it.y0 and it.y1
+			and math.abs((it.y0 + it.y1) * 0.5 - 7.549) < 0.02
+			and math.abs(math.abs(it.x) - 10.575) < 0.02 and math.abs(it.z + 28.666) < 0.02
+		if it.id == 202 or balcony then
+			local _, _, z = player_pos()
+			if z and z > -14 then return "The palace gate opens during the day." end
+		end
+	end
+	if active_nav.name == "S15A0000" and enabled[3] and it.kind == 0 and it.id == 20028
+		and it.x == -7.5 and it.z == 15 then
+		local x, _, z = player_pos()
+		-- The original barrier runs across the bridge on this diagonal.
+		-- A return from the far bank can take its own exit in either state.
+		if x and z < 8.822 + 0.466 * x then
+			local message = "Use the Wyrmlight Bow at the dragon symbol to open the bridge."
+			for _, actor in ipairs(characters()) do
+				if actor.obj and actor.thing and actor.fy then
+					local descriptor = u32(actor.obj + 0x0C)
+					if inram(descriptor, 0x1C) and u8(descriptor) == 1 then return message, actor end
+				end
+			end
+			return message
+		end
+	end
+	local light_panel
+	if active_nav.name == "X04A0000" and it.id == 4404 then
+		light_panel = 19
+	elseif active_nav.name == "X04A0000" and it.kind == 0 and it.id == 4409 then
+		light_panel = 20
+	elseif active_nav.name == "X04A0000" and it.kind == 0 and it.id == 4413 then
+		light_panel = 22
+	elseif active_nav.name == "X04A0100" and it.id == 4414 then
+		light_panel = 5
+	elseif active_nav.name == "X04A2200" and (it.id == 4423 or it.id == 4424) and not enabled[11] then
+		light_panel = 12
+	elseif active_nav.name == "X04A0400" and it.kind == 0 and it.id == 4408 then
+		local tile = realm_pair_light_prerequisite(enabled, 10, 11)
+		if tile and not realm_local_exit_approach(it) then return "The stairs light when you step onto the tile.", tile end
+	elseif active_nav.name == "X04A0300" and it.kind == 1 and it.id == 4418 and it.gdoor and not it.same_room_door then
+		local tile = realm_pair_light_prerequisite(enabled, 11, 10, true)
+		if tile and not realm_local_exit_approach(it) then return "The stairs light when you step onto the tile.", tile end
+	end
+	if light_panel and enabled[light_panel]
+		and (it.kind == 0 or it.kind == 1 and it.gdoor and not it.same_room_door) then
+		-- The summit's authored launch owns movement until the hero lands.
+		if light_panel == 12 then
+			local hero = u32(PLAYER_PTR)
+			if not inram(hero, 0xC2) or u8(hero + 0xC1) & 8 ~= 0 then return "Wait for the landing." end
+		end
+		if realm_local_exit_approach(it) then return end
+		-- Enter the lower edge of the native light volume from supported
+		-- terrain before asking the planner to cross the lit staircase.
+		local px, py, pz = player_pos()
+		local base, count = u32(GIMMICK_PTR), u32(GIMMICK_COUNT)
+		if not py or count < 1 or count > 200 or not inram(base, count * 0x74) then return end
+		for i = 0, count - 1 do
+			local marker = base + i * 0x74
+			if u32(marker + 4) == 12 and u8(marker + 0x2C) == 1
+				and u8(marker + 0x34) == 0 and u8(marker + 0x35) == light_panel
+				and (light_panel == 22 or u16(marker + 0x22) == 0) then
+				local x, y, z = s32(marker + 8) / 4096, s32(marker + 12) / 4096, s32(marker + 16) / 4096
+				local w, h, d = s32(marker + 20) / 8192, s32(marker + 24) / 8192, s32(marker + 28) / 8192
+				if light_panel == 5 then
+					if py < y - h then
+						local hint = "The light is on the higher ledge. Use the higher exit from the previous room."
+						for _, exit in ipairs(doors()) do
+							if exit.kind == 0 and exit.id == 4413 and py >= exit.y0 and py <= exit.y1 then
+								return hint, exit
+							end
+						end
+						return hint
+					end
+					if py >= y then return end
+					local tile = realm_bridge_light_tile(5, marker, py)
+					if tile then return "The stairs light when you step onto the tile.", tile end
+					return
+				end
+				if light_panel == 20 or light_panel == 22 then
+					-- This bridge starts on the exterior landing above the entrance.
+					-- A request from a floor above the tile uses the usual warp approach.
+					if not px or py < y - h or py >= y or px > x then return end
+					local tile = realm_bridge_light_tile(light_panel, marker, py)
+					if tile then return "The stairs light when you step onto the tile.", tile end
+					return
+				end
+				local front = z + d
+				if w <= 0 or h <= 0 or d <= 1 or py < y - h or py >= y or pz < front - 1.35 then return end
+				return "The stairs light when you step onto the tile.", {
+					x = x, z = front - 0.3, fy = py, event = true, light_stair = true, subgrid = true,
+					x0 = x - w * 0.5, x1 = x + w * 0.5, y0 = y - h, y1 = y,
+					z0 = front - 0.45, z1 = front - 0.12, label = "tile that lights the stairs",
+				}
+			end
+		end
+	end
+	-- These doors open after their original encounters. Use only the actor
+	-- the current field board actually publishes.
+	local encounter, encounter_actor
+	local realm_hall = active_nav.name == "X04A0900" and story_now() == 1701
+	local island_stair = realm_hall and it.kind == 0 and it.id == 4411
+	if active_nav.name == "C04A0000" and it.kind == 1 and it.gdoor
+		and not it.same_room_door and story_now() == 1601 then
+		encounter = it.id == 401 and not door_cond(0x40002) and 12
+			or it.id == 409 and not door_cond(96) and 13
+	elseif active_nav.name == "X04A1400" and it.kind == 0 and enabled[2]
+		and (it.id == 4416 or it.id == 4419) and story_now() == 1701 then
+		encounter = 202
+	elseif island_stair and enabled[23] then
+		-- The original encounter removes the barrier at the island stair.
+		encounter = 201
+	end
+	if encounter then
+		for _, actor in ipairs(characters()) do
+			if actor.obj and actor.fy and not actor.thing then
+				local descriptor = u32(actor.obj + 0x0C)
+				if inram(descriptor, 0x1C) and u8(descriptor) == encounter then
+					encounter_actor = actor
+					break
+				end
+			end
+		end
+	end
+	local encounter_hint = encounter_actor and ("Talk to " .. encounter_actor.label .. " to continue.")
+	if realm_hall and (enabled[18] or enabled[19]) then
+		local selected_actor = it.obj and not it.thing and inram(it.obj, 0x10) and u32(it.obj + 0x0C)
+		if island_stair or (selected_actor and inram(selected_actor, 0x1C) and u8(selected_actor) == 201) then
+			-- Both original central door leaves share this south-facing action.
+			-- The rear of the hall and the stair approach have their own ground.
+			local _, py, pz = player_pos()
+			if py and py >= -0.1 and py <= 0.65 and pz > -3.25 then
+				for _, door in ipairs(town_doors_raw()) do
+					if door.same_room_door and door.door_volume and door.x == 0 and door.fy == 0 and door.z == -3 then
+						return (encounter_hint and encounter_hint .. " " or "") .. "Go through the central door first.", door
+					end
+				end
+			end
+		end
+	end
+	if encounter_actor then return encounter_hint, encounter_actor end
+	if it.kind ~= 0 then return end
+	if active_nav.name == "D16A1200" and (it.id == 8611 or it.id == 8613) and summit_encounter_active() then
+		-- The return and the summit walls stay in place during the attack.
+		local hint = "Defeat the Imperial attacker on the south path to continue."
+		for _, actor in ipairs(characters()) do
+			if actor.summit_attacker then return hint, actor end
+		end
+		return hint
+	end
+	if active_nav.name == "D16A1200" and it.id == 8613 and enabled[2] then
+		-- The sealed summit has a walk-in scene before the actor interaction.
+		-- Once the native region retires, the existing actor/warp route takes over.
+		local phase = story_now()
+		for _, event in ipairs(event_spots()) do
+			if event.event_id == 0 then
+				local hint = phase == 1402 and "The summit interior is sealed. Start the departure scene to return to Upover."
+					or "The summit is sealed. Continue the story on the upper path."
+				return hint, event
+			end
+		end
+		if phase == 1403 or phase == 1404 and u32(0x020F9090) == 3 then
+			local hint = phase == 1403 and "Take Drunken Dragon to Greygnarl."
+				or "Equip the Dragon Warrior gear and speak to Greygnarl."
+			for _, actor in ipairs(characters()) do
+				if navigation_actor_id(actor) == 101 then return hint, actor end
+			end
+			return hint
+		end
+		if phase == 1402 then
+			local hint = "Return to Upover and speak to the knight at the town entrance."
+			for _, exit in ipairs(doors()) do
+				if exit.kind == 0 and exit.id == 8611 then return hint, exit end
+			end
+			return hint
+		end
+	end
+	if active_nav.name == "M13A0000" and it.id == 8602 and enabled[33] then
+		local phase = story_now()
+		if phase >= 1403 and phase <= 1405 then
+			-- The return visit is gated by the solo handover of Drunken Dragon.
+			-- The game removes the original collision panel when that scene starts.
+			local party_size = u8(0x020F8AF9)
+			if party_size >= 2 and party_size <= 4 then
+				return "Leave your companions with Patty at Quester's Rest, then return to the old woman alone."
+			end
+			local hint = "Speak to the old woman alone with Drunken Dragon to open the stair."
+			for _, actor in ipairs(characters()) do
+				if navigation_actor_id(actor) == 2 then return hint, actor end
+			end
+			return hint
+		end
+		if phase ~= 1401 then return end
+		-- Speaking to the mayor enables the guard's cave-opening action.
+		-- The original scene removes the collider after that conversation.
+		if door_cond(0x40001) then return "Wait for the cave entrance to open." end
+		if not door_cond(0x40000) then
+			local message = "Speak to the mayor before asking the guard to open the cave."
+			for _, door in ipairs(town_doors()) do
+				if door.id == 2308 and not door.same_room_door then return message, door end
+			end
+			return message
+		end
+	end
+	if active_nav.name == "F34A0000" and it.id == 400 and (enabled[20] or enabled[21]) then
+		-- The region-enter event opens these two panels and saves flag 110.
+		if door_cond(110) then return "Wait for the palace gate to open." end
+		local message = "The palace gate opens after the story event in front of it."
+		for _, event in ipairs(event_spots()) do
+			if event.key:match("^20034:29150:") then return message, event end
+		end
+		return message
+	end
+	if active_nav.name == "R01A0100" and it.id == 50103 and enabled[10] then
+		local message = "The upstairs guest room opens after seven guests check in. Talk to Erinn to canvass for guests."
+		for _, actor in ipairs(characters()) do
+			local action = actor.action_obj and u32(actor.action_obj + 0x0C)
+			if action and inram(action, 0x1C) and u8(action) == 208 then return message, actor end
+		end
+		return message
+	end
+	if active_nav.name == "R02A0300" and it.id == 50205 and enabled[21] then
+		local message = "The executive suite opens after nineteen guests check in. Talk to Erinn in the lobby to canvass for guests."
+		for _, exit in ipairs(doors()) do
+			if exit.id == 50201 and exit.kind == 0 then return message, exit end
+		end
+		return message
+	end
+end
+
+function nav_variant_pending()
+	local name = nav_asset_name()
+	local entry = name and nav_load_index()[name]
+	return entry and entry.variant and not nav_ready()
+end
+nav_for = function()
+	local id, current = u16(MAPID), DQ9_GROTTO.current
+	if DQ9_GROTTO.is_generated(id) or current and current.id == id then
+		return current and current.id == id and u32(MAPID + 0x424) == 0 and current.nav or nil
+	end
+	local name = nav_asset_name()
 	if not name then return nil end
+	local entry = nav_load_index()[name]
+	if entry and entry.variant and (not active_nav.ready or active_nav.name ~= name) then return nil end
 	if nav and nav.name == name then return nav end
 	nav_cache = nav_cache or {}
-	if nav_cache[name] then nav = nav_cache[name] return nav end
-	local n = nav_build(name)
+	if nav_cache[name] then
+		nav = nav_cache[name]
+		nav.scene_revision = active_nav.scene and active_nav.scene.revision
+		return nav
+	end
+	local n = nav_build(name, active_nav.scene)
 	if not n then return nil end
+	n.scene_revision = active_nav.scene and active_nav.scene.revision
 	nav = n
 	nav_cache[name] = n
 	return n
@@ -6572,8 +7852,15 @@ end
 -- the walls of a map you have just arrived in, read in the background
 nav_job = nil
 function nav_prefetch()
+	local id = u16(MAPID)
+	grotto_nav_tick(id)
+	local generated = DQ9_GROTTO.current
+	if DQ9_GROTTO.is_generated(id) or generated and generated.id == id then nav_job = nil return end
+	if nav_job and (pending or nav_job.name ~= nav_asset_name()) then nav_job = nil end
+	if pending or in_battle() or fading() or not navigation_controls_ready() then return end
+	if nav_job and nav_cache and nav_cache[nav_job.name] then nav_job = nil end
 	if nav_job then
-		local ok, n = coroutine.resume(nav_job.co)
+		local ok, n = plan_resume(nav_job.co)
 		if not ok then nav_job = nil return end
 		if coroutine.status(nav_job.co) == "dead" then
 			nav_cache = nav_cache or {}
@@ -6583,11 +7870,15 @@ function nav_prefetch()
 		end
 		return
 	end
-	local name = nav_name()
+	local name = nav_asset_name()
 	if name and not (nav_cache and nav_cache[name]) and name ~= nav_failed then
+		local entry = nav_load_index()[name]
+		if entry and entry.variant and (not active_nav.ready or active_nav.name ~= name) then return end
+		local scene = active_nav.scene
 		nav_failed = name
-		nav_job = { name = name, co = coroutine.create(function() return nav_build(name) end) }
+		nav_job = { name = name, co = coroutine.create(function() return nav_build(name, scene) end) }
 	end
+end
 end
 -- you walked from one spot to the next, at your own height: any wall of the map in between,
 -- at that height, is not really there; forget it, and remember that for next time
@@ -6598,7 +7889,7 @@ function learn_walls_tick()
 	WALL_LEARN = nil
 	if not x then return end
 	local n = nav_ready()
-	if not n or in_battle() or fading() or frame - last_dialogue_frame < 30 then return end
+	if not n or n.generated or n.variant or in_battle() or fading() or frame - last_dialogue_frame < 30 then return end
 	local key = n.name .. "|" .. u16(MAPID)
 	WALL_LEARN = { x = x, y = y, z = z, key = key }
 	if not prev or prev.key ~= key then return end
@@ -6624,8 +7915,11 @@ function learn_walls_tick()
 	if not next(gone) then return end
 	local f = io.open(WALLS_FILE, "a")
 	for w in pairs(gone) do
-		for k, b in pairs(n.wb) do
-			for i = #b, 1, -1 do if b[i] == w then table.remove(b, i) end end
+		for x = math.floor((math.min(w[1], w[3]) - 0.8) / NB), math.floor((math.max(w[1], w[3]) + 0.8) / NB) do
+			for z = math.floor((math.min(w[2], w[4]) - 0.8) / NB), math.floor((math.max(w[2], w[4]) + 0.8) / NB) do
+				local bucket = n.wb[x * 100000 + z] or {}
+				for i = #bucket, 1, -1 do if bucket[i] == w then table.remove(bucket, i) end end
+			end
 		end
 		WALLS_PASS[n.name] = WALLS_PASS[n.name] or {}
 		local t = WALLS_PASS[n.name]
@@ -6635,542 +7929,36 @@ function learn_walls_tick()
 	end
 	if f then f:close() end
 	-- (what can be walked to has changed)
-	REACH, REACH_SHUT = nil, nil
+	REACH, REACH_SHUT, NAV_REACH_JOBS, LADDER_LOOKUP = nil, nil, {}, nil
 	LADDER_OK_CACHE = {}
 	if REACH_BIG then REACH_BIG.n, REACH_BIG.R, REACH_BIG.co = nil, nil, nil end
 end
 function nav_ready()
-	local name = nav_name()
+	local id = u16(MAPID)
+	local generated = DQ9_GROTTO.current
+	if DQ9_GROTTO.is_generated(id) or generated and generated.id == id then return nav_for() end
+	local name = nav_asset_name()
 	return name and nav_cache and nav_cache[name] and nav_for() or nil
 end
 
-local function seg_dist2(px, pz, ax, az, bx, bz)
-	local abx, abz = bx - ax, bz - az
-	local l = abx * abx + abz * abz
-	local t = l > 0 and ((px - ax) * abx + (pz - az) * abz) / l or 0
-	if t < 0 then t = 0 elseif t > 1 then t = 1 end
-	local dx, dz = px - (ax + t * abx), pz - (az + t * abz)
-	return dx * dx + dz * dz
-end
-local function cross(ox, oz, px, pz, qx, qz) return (px - ox) * (qz - oz) - (pz - oz) * (qx - ox) end
-local function seg_cross(ax, az, bx, bz, cx, cz, dx, dz)
-	local d1, d2 = cross(cx, cz, dx, dz, ax, az), cross(cx, cz, dx, dz, bx, bz)
-	local d3, d4 = cross(ax, az, bx, bz, cx, cz), cross(ax, az, bx, bz, dx, dz)
-	return ((d1 > 0) ~= (d2 > 0)) and ((d3 > 0) ~= (d4 > 0))
-end
-local function has_floor(n, x, z)
-	if n.nfloors == 0 then return true end
-	local b = n.fb[math.floor(x / NB) * 100000 + math.floor(z / NB)]
-	if not b then return false end
-	for _, t in ipairs(b) do
-		local x1, z1, x2, z2, x3, z3 = t[1], t[2], t[3], t[4], t[5], t[6]
-		local d = (z2 - z3) * (x1 - x3) + (x3 - x2) * (z1 - z3)
-		if d ~= 0 then
-			local l1 = ((z2 - z3) * (x - x3) + (x3 - x2) * (z - z3)) / d
-			local l2 = ((z3 - z1) * (x - x3) + (x1 - x3) * (z - z3)) / d
-			if l1 >= -0.001 and l2 >= -0.001 and l1 + l2 <= 1.001 then return true end
-		end
-	end
-	return false
-end
--- can you stand here with this much room around you?
-local function clear_at(n, x, z, clear, floors)
-	if floors and not has_floor(n, x, z) then return false end
-	local k = math.floor(x / NB) * 100000 + math.floor(z / NB)
-	local bl = n.bb[k]
-	if bl then
-		for _, o in ipairs(bl) do
-			if (x - o[1]) ^ 2 + (z - o[2]) ^ 2 < (o[3] + clear) ^ 2 then return false end
-		end
-	end
-	local b = n.wb[k]
-	if not b then return true end
-	local c2 = clear * clear
-	local py = n.py
-	for _, w in ipairs(b) do
-		if not (py and (w[6] < py - 0.4 or w[5] > py + 2.2)) then
-			if seg_dist2(x, z, w[1], w[2], w[3], w[4]) < c2 then return false end
-		end
-	end
-	return true
-end
--- things the walls do not show (trees, barrels, people) are learned when you bump into them
-local function nav_block(n, x, z, r)
-	bucket_add(n.bb, x - r - 1, z - r - 1, x + r + 1, z + r + 1, { x, z, r })
-end
--- (walls wholly below your feet, or high above your head, are on another level)
-local function wall_between(n, x0, z0, x1, z1)
-	local py = n.py
-	local b = n.wb[math.floor(x1 / NB) * 100000 + math.floor(z1 / NB)]
-	if b then for _, w in ipairs(b) do
-		if not (py and (w[6] < py - 0.4 or w[5] > py + 2.2)) and seg_cross(x0, z0, x1, z1, w[1], w[2], w[3], w[4]) then return true end
-	end end
-	b = n.wb[math.floor(x0 / NB) * 100000 + math.floor(z0 / NB)]
-	if b then for _, w in ipairs(b) do
-		if not (py and (w[6] < py - 0.4 or w[5] > py + 2.2)) and seg_cross(x0, z0, x1, z1, w[1], w[2], w[3], w[4]) then return true end
-	end end
-	return false
-end
--- a straight line you can walk along
-local function line_ok(n, x0, z0, x1, z1, clear, avoid)
-	local d = math.sqrt((x1 - x0) ^ 2 + (z1 - z0) ^ 2)
-	local steps = math.max(1, math.ceil(d / 0.3))
-	local lx, lz = x0, z0
-	for i = 1, steps do
-		local x, z = x0 + (x1 - x0) * i / steps, z0 + (z1 - z0) * i / steps
-		if not clear_at(n, x, z, clear, false) or wall_between(n, lx, lz, x, z) then return false end
-		if avoid then
-			for _, b in ipairs(avoid) do
-				if x > b.x0 - 0.5 and x < b.x1 + 0.5 and z > b.z0 - 0.5 and z < b.z1 + 0.5 then return false end
-			end
-		end
-		lx, lz = x, z
-	end
-	return true
-end
-
--- A* over a half-step grid. Runs a little each frame (it is a coroutine) so the game never stalls:
--- at most about 5 milliseconds of planning per frame.
-PLAN_SLICE = 0.004
-plan_clock = nil
+-- Navigation jobs are cooperatively scheduled on the host Lua thread. The same
+-- quota covers directions, walking, beacons, reachability and geometry preparation.
+do
+local plan_frame, plan_spent, plan_deadline, plan_thread
 function plan_resume(co)
-	plan_clock = os.clock and os.clock() or nil
-	return coroutine.resume(co)
+	if plan_frame ~= frame then plan_frame, plan_spent = frame, 0 end
+	local slice = 0.002
+	if plan_spent >= slice then return true end
+	local started = os.clock()
+	plan_deadline, plan_thread = started + (slice - plan_spent), co
+	local ok, a, b, c = coroutine.resume(co)
+	plan_deadline, plan_thread = nil, nil
+	plan_spent = plan_spent + os.clock() - started
+	return ok, a, b, c
 end
-NEIGH = { { 1, 0, 1 }, { -1, 0, 1 }, { 0, 1, 1 }, { 0, -1, 1 }, { 1, 1, 1.4142 }, { 1, -1, 1.4142 }, { -1, 1, 1.4142 }, { -1, -1, 1.4142 } }
-local function find_path(n, sx, sz, gx, gz, clear, floors, budget, avoid)
-	local C = NCELL
-	local si, sj = math.floor(sx / C + 0.5), math.floor(sz / C + 0.5)
-	local gi, gj = math.floor(gx / C + 0.5), math.floor(gz / C + 0.5)
-	local function key(i, j) return (i + 20000) * 40000 + (j + 20000) end
-	local function h(i, j) local a, b = math.abs(i - gi), math.abs(j - gj) return math.max(a, b) + 0.4142 * math.min(a, b) end
-	local ok = {}
-	local function passable(i, j)
-		local k = key(i, j)
-		local v = ok[k]
-		if v == nil then
-			local x, z = i * C, j * C
-			v = clear_at(n, x, z, clear, floors)
-			if v and avoid then
-				-- keep out of doorways and exits you are not going to
-				for _, b in ipairs(avoid) do
-					local pd = b.pad or 0.6
-					if x > b.x0 - pd and x < b.x1 + pd and z > b.z0 - pd and z < b.z1 + pd then v = false break end
-				end
-			end
-			ok[k] = v
-		end
-		return v
-	end
-	-- binary heap
-	local heap, hn = {}, 0
-	local function push(f, k, i, j)
-		hn = hn + 1
-		local e = { f, k, i, j }
-		local c = hn
-		heap[c] = e
-		while c > 1 do
-			local p = c // 2
-			if heap[p][1] <= f then break end
-			heap[c], heap[p] = heap[p], heap[c]
-			c = p
-		end
-	end
-	local function pop()
-		local top = heap[1]
-		heap[1] = heap[hn] heap[hn] = nil hn = hn - 1
-		local c = 1
-		while true do
-			local l, r, m = c * 2, c * 2 + 1, c
-			if l <= hn and heap[l][1] < heap[m][1] then m = l end
-			if r <= hn and heap[r][1] < heap[m][1] then m = r end
-			if m == c then break end
-			heap[c], heap[m] = heap[m], heap[c]
-			c = m
-		end
-		return top
-	end
-	local g, came = {}, {}
-	local sk = key(si, sj)
-	g[sk] = 0
-	push(h(si, sj), sk, si, sj)
-	local best, bestk, bi, bj = h(si, sj), sk, si, sj
-	local count = 0
-	while hn > 0 do
-		local e = pop()
-		local k, i, j = e[2], e[3], e[4]
-		local gc = g[k]
-		if e[1] - h(i, j) <= gc + 0.0001 then
-			local hd = h(i, j)
-			if hd < best then best, bestk, bi, bj = hd, k, i, j end
-			-- (a goal right against a wall or the edge can never be stood on exactly: once the
-			-- search has gone on a while, a step or so short of it will do)
-			if hd < 1 or (hd < 3 and count > 1500) then break end
-			count = count + 1
-			if count > 60000 then break end
-			if count % budget == 0 or (count % 24 == 0 and plan_clock and os.clock() - plan_clock > PLAN_SLICE) then
-				coroutine.yield()
-				plan_clock = os.clock and os.clock()
-			end
-			for _, d in ipairs(NEIGH) do
-				local ni, nj = i + d[1], j + d[2]
-				if passable(ni, nj) and not wall_between(n, i * C, j * C, ni * C, nj * C) then
-					local nk = key(ni, nj)
-					local ng = gc + d[3]
-					if ng < (g[nk] or 1e18) then
-						g[nk] = ng came[nk] = { k, i, j }
-						push(ng + h(ni, nj), nk, ni, nj)
-					end
-				end
-			end
-		end
-	end
-	-- walk back from the closest point reached
-	local pts = {}
-	local k, i, j = bestk, bi, bj
-	while k do
-		table.insert(pts, 1, { i * C, j * C })
-		local c = came[k]
-		if not c then break end
-		k, i, j = c[1], c[2], c[3]
-	end
-	-- straighten it: from each point jump to the farthest point you can walk to in a line
-	local out = {}
-	local a = 1
-	while a < #pts do
-		local b = math.min(#pts, a + 40)
-		while b > a + 1 and not line_ok(n, pts[a][1], pts[a][2], pts[b][1], pts[b][2], clear * 0.8, avoid) do b = b - 1 end
-		out[#out + 1] = pts[b]
-		a = b
-	end
-	return out, best * C
+function nav_checkpoint()
+	if plan_thread and coroutine.running() == plan_thread and os.clock() >= plan_deadline then coroutine.yield() end
 end
-
--- The same, but knowing about levels: a bridge over a hall, a balcony, stairs between them.
--- Every half step it keeps the height of the floor you would be standing on; you can only step
--- onto floor near that height, and only walls at the height of your body are in the way.
-function floor_heights(n, x, z)
-	local b = n.fb[math.floor(x / NB) * 100000 + math.floor(z / NB)]
-	local out = {}
-	if not b then return out end
-	for _, t in ipairs(b) do
-		local x1, z1, x2, z2, x3, z3 = t[1], t[2], t[3], t[4], t[5], t[6]
-		local d = (z2 - z3) * (x1 - x3) + (x3 - x2) * (z1 - z3)
-		if d ~= 0 and t[7] then
-			local l1 = ((z2 - z3) * (x - x3) + (x3 - x2) * (z - z3)) / d
-			local l2 = ((z3 - z1) * (x - x3) + (x1 - x3) * (z - z3)) / d
-			if l1 >= -0.001 and l2 >= -0.001 and l1 + l2 <= 1.001 then
-				out[#out + 1] = l1 * t[7] + l2 * t[8] + (1 - l1 - l2) * t[9]
-			end
-		end
-	end
-	-- a floor with another one just above it has no room to stand: the lava lake under the
-	-- Magmaroo's walkways is floor in the map file a step below them
-	if #out > 1 then
-		local keep = {}
-		for _, y in ipairs(out) do
-			local room = true
-			for _, y2 in ipairs(out) do if y2 - y > 0.45 and y2 - y < 1.2 then room = false end end
-			if room then keep[#keep + 1] = y end
-		end
-		out = keep
-	end
-	return out
-end
-function floor_near(n, x, z, h, reach)
-	local best, bd = nil, reach
-	for _, y in ipairs(floor_heights(n, x, z)) do
-		local d = math.abs(y - h)
-		if d <= bd then best, bd = y, d end
-	end
-	return best
-end
--- how high a wall reaches at the point along it nearest to (x, z)
-function wall_span_at(w, x, z)
-	if not w[7] then return w[5], w[6] end
-	local ax, az = w[3] - w[1], w[4] - w[2]
-	local l = ax * ax + az * az
-	local t = l > 0 and ((x - w[1]) * ax + (z - w[2]) * az) / l or 0
-	if t < 0 then t = 0 elseif t > 1 then t = 1 end
-	local lo, hi = nil, nil
-	for a = 1, 3 do
-		local b = a % 3 + 1
-		local ta, ya, tb, yb = w[5 + 2 * a], w[6 + 2 * a], w[5 + 2 * b], w[6 + 2 * b]
-		if (ta - t) * (tb - t) <= 0 then
-			local y
-			if math.abs(tb - ta) < 1e-6 then y = math.max(ya, yb)
-				lo, hi = math.min(lo or ya, ya, yb), math.max(hi or ya, ya, yb)
-			else
-				y = ya + (yb - ya) * (t - ta) / (tb - ta)
-				lo, hi = math.min(lo or y, y), math.max(hi or y, y)
-			end
-		end
-	end
-	if not lo then return w[5], w[6] end
-	return lo, hi
-end
--- (a wall that starts a little above your head is not in the way: the Bad Cave's walls along the
--- ledge above you start just under where the band used to end, and the archway under the stone
--- bridge in the Plumbed Depths has its top 1.14 above the floor, which you walk under)
-WALL_BAND_TOP = 1.1
-function wall_in_band(w, h, x, z)
-	if w[5] >= h + WALL_BAND_TOP or w[6] <= h + 0.3 then return false end
-	if not x then return true end
-	local lo, hi = wall_span_at(w, x, z)
-	return lo < h + WALL_BAND_TOP and hi > h + 0.3
-end
-function clear_at3(n, x, z, h, clear)
-	local k = math.floor(x / NB) * 100000 + math.floor(z / NB)
-	local bl = n.bb[k]
-	if bl then
-		for _, o in ipairs(bl) do
-			if (x - o[1]) ^ 2 + (z - o[2]) ^ 2 < (o[3] + clear) ^ 2 then return false end
-		end
-	end
-	local b = n.wb[k]
-	if not b then return true end
-	local c2 = clear * clear
-	for _, w in ipairs(b) do
-		if seg_dist2(x, z, w[1], w[2], w[3], w[4]) < c2 and wall_in_band(w, h, x, z) then return false end
-	end
-	return true
-end
--- Which way you go in at a door, as the way out toward you: the game's walls round a door are
--- the sides of a short passage in through it (Marion's door: two walls two steps long, straight
--- back from it), so the long walls starting within a step of the door, averaged as lines.
-function door_wall_normal(n, x, z, h, px, pz)
-	if not n or not h then return nil end
-	local c, s, seen = 0, 0, {}
-	for i = -1, 1 do for j = -1, 1 do
-		local b = n.wb[(math.floor(x / NB) + i) * 100000 + math.floor(z / NB) + j]
-		for _, w in ipairs(b or {}) do
-			if not seen[w] then
-				seen[w] = true
-				local ax, az = w[3] - w[1], w[4] - w[2]
-				local l = math.sqrt(ax * ax + az * az)
-				local near = math.min((w[1] - x) ^ 2 + (w[2] - z) ^ 2, (w[3] - x) ^ 2 + (w[4] - z) ^ 2)
-				if l > 1.2 and l < 4 and near < 1.0 and wall_in_band(w, h, x, z) then
-					local a = (math.atan2 or math.atan)(az, ax)
-					c, s = c + l * math.cos(2 * a), s + l * math.sin(2 * a)
-				end
-			end
-		end
-	end end
-	if c * c + s * s < 1 then return nil end
-	local a = (math.atan2 or math.atan)(s, c) / 2
-	local nx, nz = math.cos(a), math.sin(a)
-	if (px - x) * nx + (pz - z) * nz < 0 then nx, nz = -nx, -nz end
-	return nx, nz
-end
-function wall_between3(n, x0, z0, x1, z1, h)
-	for _, k in ipairs({ math.floor(x1 / NB) * 100000 + math.floor(z1 / NB), math.floor(x0 / NB) * 100000 + math.floor(z0 / NB) }) do
-		local b = n.wb[k]
-		if b then for _, w in ipairs(b) do
-			if seg_cross(x0, z0, x1, z1, w[1], w[2], w[3], w[4]) and wall_in_band(w, h, (x0 + x1) / 2, (z0 + z1) / 2) then return true end
-		end end
-	end
-	return false
-end
-function in_avoid(avoid, x, z, h, pad)
-	if not avoid then return false end
-	for _, b in ipairs(avoid) do
-		local pad = b.pad or pad
-		if x > b.x0 - pad and x < b.x1 + pad and z > b.z0 - pad and z < b.z1 + pad
-			and (not b.y0 or (h > b.y0 - 0.5 and h < b.y1 + 0.5)) then return true end
-	end
-	return false
-end
-STEP_RISE = 0.6
--- Whether a step between floors at heights h and nh goes under a floor: the lower of the two
--- spots (its floors in lof) has another floor over it, above the lower but no higher than a step
--- above the upper: a ramp's surface over the ground beneath it. You can't step off a ramp onto
--- the floor under it (the way into the Realm of the Mighty's L1: the ramp up to the east
--- terrace, said to lead down under itself to the ground beyond), nor off a terrace onto a lower
--- floor that runs on under its edge.
-function step_under(lof, h, nh)
-	local lo, hi = math.min(h, nh), math.max(h, nh)
-	if hi - lo < 0.35 then return false end
-	for _, f in ipairs(lof) do
-		if f > lo + 0.7 and f <= hi + STEP_RISE then return true end
-	end
-	return false
-end
--- Whether the floor goes on from height h to nh between two spots: within a step, or a steep
--- slope that runs on smoothly between them (the floor halfway is halfway up), not a ledge. The
--- Realm of the Mighty's Exterior 3: a sloping roof down to a chest, steeper than a step per
--- half pace, that you walk straight down.
-function rise_ok(n, x0, z0, h, x1, z1, nh, d3)
-	local dh = math.abs(nh - h)
-	if dh <= STEP_RISE * d3 then return true end
-	if dh > 0.95 * d3 then return false end
-	local mid = (h + nh) / 2
-	for _, f in ipairs(floor_heights(n, (x0 + x1) / 2, (z0 + z1) / 2)) do
-		if math.abs(f - mid) < 0.12 then return true end
-	end
-	return false
-end
-function line_ok3(n, x0, z0, h0, x1, z1, clear, avoid, h1)
-	local d = math.sqrt((x1 - x0) ^ 2 + (z1 - z0) ^ 2)
-	local steps = math.max(1, math.ceil(d / 0.3))
-	local lx, lz, h = x0, z0, h0
-	for i = 1, steps do
-		local x, z = x0 + (x1 - x0) * i / steps, z0 + (z1 - z0) * i / steps
-		-- keep to the floor the route is on (not a floor above or below it)
-		local want = h1 and (h0 + (h1 - h0) * i / steps) or h
-		local nh = floor_near(n, x, z, want, h1 and 0.45 or STEP_RISE * 0.6)
-		if nh and math.abs(nh - h) > STEP_RISE then nh = nil end
-		if not nh or not clear_at3(n, x, z, nh, clear) or wall_between3(n, lx, lz, x, z, math.max(h, nh))
-			or in_avoid(avoid, x, z, nh, 0.5) then return false end
-		lx, lz, h = x, z, nh
-	end
-	return true
-end
-function find_path3(n, sx, sy, sz, gx, gz, gy, clear, budget, avoid)
-	local C = NCELL
-	local si, sj = math.floor(sx / C + 0.5), math.floor(sz / C + 0.5)
-	local gi, gj = math.floor(gx / C + 0.5), math.floor(gz / C + 0.5)
-	local sh = floor_near(n, sx, sz, sy, 1.5) or sy
-	local function key(i, j, h) return ((i + 20000) * 40000 + (j + 20000)) * 64 + (math.floor(h * 2 + 0.5) % 64) end
-	local function hd(i, j, h)
-		local a, b = math.abs(i - gi), math.abs(j - gj)
-		local v = math.max(a, b) + 0.4142 * math.min(a, b)
-		if gy then v = v + math.max(0, math.abs(h - gy) - 1.2) * 2 end
-		return v
-	end
-	local heap, hn = {}, 0
-	local function push(f, e)
-		hn = hn + 1
-		local c = hn
-		heap[c] = { f, e }
-		while c > 1 do
-			local p = c // 2
-			if heap[p][1] <= f then break end
-			heap[c], heap[p] = heap[p], heap[c]
-			c = p
-		end
-	end
-	local function pop()
-		local top = heap[1]
-		heap[1] = heap[hn] heap[hn] = nil hn = hn - 1
-		local c = 1
-		while true do
-			local l, r, m = c * 2, c * 2 + 1, c
-			if l <= hn and heap[l][1] < heap[m][1] then m = l end
-			if r <= hn and heap[r][1] < heap[m][1] then m = r end
-			if m == c then break end
-			heap[c], heap[m] = heap[m], heap[c]
-			c = m
-		end
-		return top[2]
-	end
-	local g, came = {}, {}
-	local fh_memo, clear_memo = {}, {}
-	local s0 = { si, sj, sh, key(si, sj, sh) }
-	g[s0[4]] = 0
-	push(hd(si, sj, sh), s0)
-	-- (just stepped off a ladder onto the lip of a ledge, the cell you are in can be hemmed in by
-	-- the edge: start from the spots round you too, a step away)
-	local no_floor = not floor_near(n, sx, sz, sy, 1.5)
-	if not no_floor and sy then
-		for _, L in ipairs(ladder_list()) do
-			if (L.x - sx) ^ 2 + (L.z - sz) ^ 2 < 2.25 and (math.abs(L.top - sy) < 0.6 or math.abs(L.bot - sy) < 0.6) then no_floor = true end
-		end
-	end
-	for di = -2, 2 do for dj = -2, 2 do
-		if di ~= 0 or dj ~= 0 then
-			local x, z = (si + di) * C, (sj + dj) * C
-			for _, h in ipairs(floor_heights(n, x, z)) do
-				-- (at the very top of a ladder, or with no floor under you at all: the ledge's own
-				-- edge counts as a wall between you and it, so do not look for walls)
-				-- (and only spots you can get to in a straight line: not one past a person beside you)
-				if math.abs(h - sh) < 0.7 and clear_at3(n, x, z, h, clear) and (no_floor or not wall_between3(n, sx, sz, x, z, math.max(h, sh)))
-					and not in_avoid(avoid, x, z, h, 0.6) and (no_floor or line_ok3(n, sx, sz, sh, x, z, 0.2, avoid, h)) then
-					local k = key(si + di, sj + dj, h)
-					local gc = math.sqrt(di * di + dj * dj)
-					if gc < (g[k] or 1e18) then
-						g[k] = gc
-						push(gc + hd(si + di, sj + dj, h), { si + di, sj + dj, h, k })
-					end
-				end
-			end
-		end
-	end end
-	local best, bestn = hd(si, sj, sh), s0
-	local count = 0
-	while hn > 0 do
-		local e = pop()
-		local i, j, h, k = e[1], e[2], e[3], e[4]
-		local gc = g[k]
-		if not e.done then
-			e.done = true
-			local dd = hd(i, j, h)
-			if dd < best then best, bestn = dd, e end
-			if dd < 1 or (dd < 3 and count > 1500) then break end
-			count = count + 1
-			if count > 60000 then break end
-			if count % budget == 0 or (count % 24 == 0 and plan_clock and os.clock() - plan_clock > PLAN_SLICE) then
-				coroutine.yield()
-				plan_clock = os.clock and os.clock()
-			end
-			local sck = (i + 20000) * 40000 + (j + 20000)
-			local src_fhs = fh_memo[sck]
-			if not src_fhs then src_fhs = floor_heights(n, i * C, j * C) fh_memo[sck] = src_fhs end
-			for _, d in ipairs(NEIGH) do
-				local ni, nj = i + d[1], j + d[2]
-				local x, z = ni * C, nj * C
-				-- every floor within a step's reach is a way on (a ramp over a floor: both)
-				local ck = (ni + 20000) * 40000 + (nj + 20000)
-				local fhs = fh_memo[ck]
-				if not fhs then fhs = floor_heights(n, x, z) fh_memo[ck] = fhs end
-				for _, nh in ipairs(fhs) do
-					local ok_here = clear_memo[ck * 64 + (math.floor(nh * 2 + 0.5) % 64)]
-					if ok_here == nil then
-						ok_here = clear_at3(n, x, z, nh, clear)
-						clear_memo[ck * 64 + (math.floor(nh * 2 + 0.5) % 64)] = ok_here
-					end
-					if ok_here and rise_ok(n, i * C, j * C, h, x, z, nh, d[3])
-						and not step_under(nh < h and fhs or src_fhs, h, nh)
-						and not wall_between3(n, i * C, j * C, x, z, math.max(h, nh))
-						and not in_avoid(avoid, x, z, nh, 0.6) then
-						local nk = key(ni, nj, nh)
-						local ng = gc + d[3]
-						if ng < (g[nk] or 1e18) then
-							g[nk] = ng
-							local ne = { ni, nj, nh, nk }
-							came[nk] = e
-							push(ng + hd(ni, nj, nh), ne)
-						end
-					end
-				end
-			end
-		end
-	end
-	local pts = {}
-	local e = bestn
-	while e do
-		table.insert(pts, 1, { e[1] * C, e[2] * C, e[3] })
-		e = came[e[4]]
-	end
-	local out = {}
-	local a = 1
-	while a < #pts do
-		local b = math.min(#pts, a + 40)
-		while b > a + 1 and not line_ok3(n, pts[a][1], pts[a][2], pts[a][3], pts[b][1], pts[b][2], clear * 0.8, avoid, pts[b][3]) do b = b - 1 end
-		out[#out + 1] = pts[b]
-		a = b
-	end
-	-- The route starts from the middle of a square near you, not where you stand: when the
-	-- straight line from you to its first turn is blocked (you are tucked in beside the end of
-	-- a ramp's wall, Bloomingdale's steps up to Marion's gate), go to that square first.
-	if out[1] and #pts >= 2 and sh then
-		local fx, fz = out[1][1], out[1][2]
-		if not line_ok3(n, sx, sz, sh, fx, fz, math.min(clear, 0.3) * 0.8, avoid, out[1][3]) then
-			local first = pts[1]
-			if (first[1] - sx) ^ 2 + (first[2] - sz) ^ 2 < 0.04 and pts[2] ~= out[1] then first = pts[2] end
-			if first ~= out[1] then table.insert(out, 1, first) end
-		end
-	end
-	return out, best * C
 end
 -- Exits at the top or bottom of a flight of stairs: the floor inside the exit's box climbs.
 -- Call them "stairs up to ..." or "stairs down to ..." (from the height you are at now).
@@ -7183,6 +7971,7 @@ function stairs_mark(list)
 			local lo, hi, sum, n = math.huge, -math.huge, 0, 0
 			for i = 0, 4 do for j = 0, 4 do
 				local x, z = d.x0 + (d.x1 - d.x0) * i / 4, d.z0 + (d.z1 - d.z0) * j / 4
+				x, z = warp_coordinates(d, x, z)
 				for _, h in ipairs(floor_heights(nv, x, z)) do
 					if h >= d.y0 - 0.5 and h <= d.y1 + 0.5 then
 						lo, hi, sum, n = math.min(lo, h), math.max(hi, h), sum + h, n + 1
@@ -7193,9 +7982,6 @@ function stairs_mark(list)
 				local name = (d.label:gsub("^exit to ", ""))
 				if name == "exit" or name == "passage" then name = nil end
 				if name == "exit outside" then name = "the outside" end      -- not "stairs up to exit outside"
-				-- (not "stairs to exit inside, to the next room")
-				local inside = name and name:match("^exit inside, to (.+)$")
-				if inside then name = inside end
 				local mid = sum / n
 				local way = ""
 				if py and mid > py + 1 then way = " up" elseif py and mid < py - 1 then way = " down" end
@@ -7205,14 +7991,6 @@ function stairs_mark(list)
 	end
 end
 -- the planner to use: with levels when the map has floors with heights
-function plan_path(n, sx, sy, sz, gx, gz, gy, clear, floors, budget, avoid)
-	if floors and sy and n.nfloors > 0 then
-		local p, rem = find_path3(n, sx, sy, sz, gx, gz, gy, clear, budget, avoid)
-		return p, rem
-	end
-	return find_path(n, sx, sz, gx, gz, clear, floors, budget, avoid)
-end
-
 DIRS = { { Up = true }, { Up = true, Right = true }, { Right = true }, { Down = true, Right = true },
                { Down = true }, { Down = true, Left = true }, { Left = true }, { Up = true, Left = true } }
 local function dir_toward(dx, dz)
@@ -7223,111 +8001,214 @@ local function dir_toward(dx, dz)
 end
 -- Doorways and exits a route keeps out of: all but the one you are going to and the one you are
 -- standing in (the planner knows their heights, so one on another level is no obstacle)
--- a door inside the map that is locked now: by the game's rules for it, or because the game said
--- so when you walked into it (LOCKED_SEEN, for this session)
-LOCKED_SEEN = {}
-function gdoor_key(d) return u16(MAPID) .. ":" .. math.floor(d.x * 4 + 0.5) .. ":" .. math.floor(d.z * 4 + 0.5) end
-function gdoor_locked(d)
-	if LOCKED_SEEN[gdoor_key(d)] then return true end
-	local ok, l = pcall(door_lock, u16(MAPID), door_gids_at(d.x, d.z, 0.6))
-	return ok and l or false
+-- Reachability snapshots include door obstacles. Discard them when the
+-- native story or a fresh dialogue event changes inside the current room.
+function invalidate_navigation_reach()
+	REACH, REACH_SHUT, NAV_REACH_JOBS, LADDER_LOOKUP = nil, nil, {}, nil
+	LADDER_OK_CACHE = {}
+	if REACH_BIG then REACH_BIG.n, REACH_BIG.R, REACH_BIG.co = nil, nil, nil end
 end
--- the game just said a door is locked: the one inside the map you are next to
-LOCK_SEEN_FRAME = -1000
+NAV_GATE = {}
+function navigation_gate_tick()
+	if pending or in_battle() or fading() or not navigation_controls_ready() then return end
+	local state, story, message = NAV_GATE, story_now(), msg_serial
+	local changed = state.room ~= code_changed_frame or state.story ~= story or state.message ~= message
+	if changed or (state.lock and frame >= state.lock.expires) then
+		state.room, state.story, state.message, state.lock = code_changed_frame, story, message, nil
+		invalidate_navigation_reach()
+	end
+end
+function gdoor_key(d)
+	return string.format("%d:%.2f:%.2f:%.2f", d.id or 0, d.x, d.z, d.fy or d.y0 or 0)
+end
+function live_door_lock(d)
+	local mapid = u16(MAPID)
+	local gids = d.gids
+	if not gids and DOOR_LOCKS and DOOR_LOCKS[mapid] then
+		gids = door_gids_at(d.wx or d.x, d.wz or d.z, d.gdoor and 0.6 or 2.6, d.id)
+		d.gids = gids
+	end
+	local locked, key, known = door_lock(mapid, gids)
+	local observed = NAV_GATE.lock
+	if not known then locked = (observed and d.gdoor and observed.key == gdoor_key(d)) or nil end
+	-- A selected door can outlive its entry in the nearby list. Read the
+	-- original marker before applying a stale authored or observed lock.
+	local flags = locked and same_room_door_flags(d)
+	if flags and (flags & 0x10 ~= 0
+		or native_same_room_gate_open(nav_ready(), d)) then return end
+	if known then return locked, key, locked and not key and door_opens_inside(mapid, gids) end
+	return locked
+end
+function gdoor_locked(d)
+	return d.kind == 1 and live_door_lock(d)
+end
+function refresh_route_gate(it)
+	if it.kind ~= 1 then return end
+	it.locked, it.lock_key, it.inside_lock = live_door_lock(it)
+end
+-- Only a fresh native message supplies a short-lived fallback for an
+-- unclassified door. The matching door must be on the player's own floor.
 function learn_locked_tick()
-	if frame - LOCK_SEEN_FRAME < 90 or not door_locked_text() then return end
-	LOCK_SEEN_FRAME = frame
-	local px, _, pz = player_pos()
+	if DLG_SPOKEN_FRAME ~= frame or pending or in_battle() or fading() or not dlg_last_text:find("is locked", 1, true) then return end
+	local px, py, pz = player_pos()
 	if not px then return end
 	local best, bd = nil, 1.6
 	for _, d in ipairs(town_doors()) do
 		local dd = math.sqrt((d.x - px) ^ 2 + (d.z - pz) ^ 2)
-		if dd < bd then best, bd = d, dd end
+		if dd < bd and math.abs(d.fy - py) < 1.2 then best, bd = d, dd end
 	end
-	if best and not LOCKED_SEEN[gdoor_key(best)] then
-		LOCKED_SEEN[gdoor_key(best)] = true
-		REACH, REACH_SHUT = nil, nil
-		if REACH_BIG then REACH_BIG.n, REACH_BIG.R, REACH_BIG.co = nil, nil, nil end
+	if best then
+		NAV_GATE.room, NAV_GATE.story, NAV_GATE.message = code_changed_frame, story_now(), msg_serial
+		NAV_GATE.lock = { key = gdoor_key(best), expires = frame + 600 }
+		invalidate_navigation_reach()
 	end
 end
-function avoid_list(tx, tz, px, pz)
-	local py = select(2, player_pos())
+function generated_chest_goal(selected)
+	local base, count = field_chests()
+	if not base or count > 6 or not live_chest(selected, base, count) or u8(selected + 0x17) ~= 2 then return end
+	local chests = {}
+	for chest = base, base + (count - 1) * 0x24, 0x24 do
+		chests[#chests + 1] = {x = s32(chest) / 4096, y = s32(chest + 4) / 4096,
+			z = s32(chest + 8) / 4096, state = u8(chest + 0x16)}
+	end
+	local index = (selected - base) // 0x24 + 1
+	local c = chests[index]
+	return {x0 = c.x - 1.2, x1 = c.x + 1.2, z0 = c.z - 1.2, z1 = c.z + 1.2,
+		y0 = c.y - 0.6, y1 = c.y + 0.6, chest = index, chests = chests,
+		precise_clearance = true, subgrid = true}
+end
+function append_chest_obstacles(avoid, px, pz, selected, generated)
+	local base, count = field_chests()
+	if not base or generated and count > 6 then return end
+	for chest = base, base + (count - 1) * 0x24, 0x24 do
+		local state, kind = u8(chest + 0x16), u8(chest + 0x17)
+		local collidable = generated and kind == 2 and (state == 1 or state == 8)
+			or not generated and (kind == 0 or kind == 1) and state == 8
+		if chest ~= selected and collidable then
+			local x, y, z = s32(chest) / 4096, s32(chest + 4) / 4096, s32(chest + 8) / 4096
+			-- A saved-open ordinary chest is absent from the interactible list
+			-- but its live model still blocks movement. Leave room to step away.
+			local distance = generated and math.sqrt((x - px)^2 + (z - pz)^2) or math.max(math.abs(x - px), math.abs(z - pz))
+			local r = math.min((generated or kind == 1) and 0.83 or 0.55, math.max(0.18, distance - 0.045))
+			avoid[#avoid + 1] = {x0 = x - r, x1 = x + r, z0 = z - r, z1 = z + r,
+				y0 = y - 0.2, y1 = y + 1, pad = 0, round = generated or nil, grotto_chest = generated and chest or nil}
+		end
+	end
+end
+function avoid_list(tx, tz, px, pz, destination_id, origin_y, measured_door, selected_chest)
+	local py = origin_y or select(2, player_pos())
 	local avoid = {}
+	local generated = DQ9_GROTTO and DQ9_GROTTO.is_generated(u16(MAPID))
+	local function exclude_door_volume(d)
+		local volume = d.door_volume
+		if not volume or d.same_room_door or tx and math.abs(d.x - tx) < 0.1 and math.abs(d.z - tz) < 0.1
+			and (not destination_id or d.id == destination_id) then return end
+		local depth = box_depth(volume, px, pz)
+		local on_level = not py or py >= volume.y0 and py <= volume.y1
+		if depth > 0 and on_level then return end
+		if on_level and depth > -0.6 then
+			-- A native arrival can stand just outside its door. Keep the
+			-- activation box excluded while leaving room to step away.
+			local nearby = {}
+			for key, value in pairs(volume) do nearby[key] = value end
+			nearby.pad = math.max(0, -depth - 0.05)
+			volume = nearby
+		end
+		avoid[#avoid + 1] = volume
+	end
+	-- Door volumes change rooms. Walk-on story event zones are a separate
+	-- native list and remain traversable when the terrain connects.
 	for _, d in ipairs(doors()) do
+		exclude_door_volume(d)
 		local mine = tx and math.abs(d.x - tx) < 0.1 and math.abs(d.z - tz) < 0.1
-		local here = px > d.x0 and px < d.x1 and pz > d.z0 and pz < d.z1
-		-- right next to one (just arrived up a stairway): keep out of the box itself only, so
-		-- there is a way to step away from it
-		local near = px > d.x0 - 0.8 and px < d.x1 + 0.8 and pz > d.z0 - 0.8 and pz < d.z1 + 0.8
+			and (not destination_id or d.id == destination_id) and not gdoor_locked(d)
+		local depth = box_depth(d, px, pz)
+		-- A drop is dangerous on the standing floor above the warp as
+		-- well as inside its activation box. Only its final leg enters it.
+		-- The Palace chest-room trigger also projects over its supported
+		-- upper floor. Leave that floor to the original collision mesh.
+		if d.motion and not (d.motion[1].level_walk or d.motion[1].lift or d.palace_treasure_drop)
+			and depth <= 0 then
+			local height = d.motion[1].y
+			avoid[#avoid + 1] = {x0 = d.x0, x1 = d.x1, z0 = d.z0, z1 = d.z1,
+				y0 = height - 0.1, y1 = height + 0.1, sine = d.sine, cosine = d.cosine, pad = 0.1}
+		end
+		local here = depth > 0 and (not d.y0 or not py or py >= d.y0 - 0.45 and py <= d.y1 + 0.45)
+		-- Leave room to step away from a nearby exit.
+		local near = depth > -0.8
+		-- The roof object is reached beside the church warp. Keep the
+		-- original warp excluded without padding over the verified stance.
+		local roof_object = tx and py and py > 1.5 and py < 2.1 and u16(MAPID) == 1900
+			and d.kind == 0 and d.id == 1903 and math.abs(d.x - 8.196) < 0.02
+			and math.abs(d.z - 11.206) < 0.02
+			and (math.abs(tx - 7.97) < 0.04 and math.abs(tz - 10.08) < 0.04
+				or math.abs(tx - 9.06) < 0.04 and math.abs(tz - 11.40) < 0.04)
 		if not mine and not here then
-			if near then
+			if near or roof_object then
 				local y1 = d.y1
 				if d.kind == 1 and d.facing and d.y0 then y1 = math.min(d.y1, d.y0 + 2.0) end
-				avoid[#avoid + 1] = { x0 = d.x0, x1 = d.x1, z0 = d.z0, z1 = d.z1, y0 = d.y0, y1 = y1, pad = 0.05 }
+				local margin = generated and d.kind == 0 and 0.25 or 0.05
+				avoid[#avoid + 1] = {x0 = d.x0, x1 = d.x1, z0 = d.z0, z1 = d.z1, y0 = d.y0, y1 = y1,
+					sine = d.sine, cosine = d.cosine, pad = math.min(margin, math.max(0, -depth - 0.02))}
 			elseif d.kind == 1 and d.facing then
 				-- the box behind a real door: you only go in by opening the door, so walking past
 				-- it is fine (Brigadoom's walkway runs right past the northern tower's door)
 				-- (and only at the door's own floor: a roof walk just over the door is not in it)
-				avoid[#avoid + 1] = { x0 = d.x0, x1 = d.x1, z0 = d.z0, z1 = d.z1, y0 = d.y0, y1 = d.y0 and math.min(d.y1, d.y0 + 2.0), pad = 0.15 }
+				avoid[#avoid + 1] = { x0 = d.x0, x1 = d.x1, z0 = d.z0, z1 = d.z1, y0 = d.y0,
+					y1 = d.y0 and math.min(d.y1, d.y0 + 2.0), sine = d.sine, cosine = d.cosine, pad = 0.15 }
 			else
 				avoid[#avoid + 1] = d
 			end
 		end
 	end
-	-- a locked door or gate inside the map (the ship's hold: the barred gate to the room with two
-	-- chests): the map's walls have a gap there, so keep out of the doorway itself, unless it is
-	-- where you are going
+	-- The static mesh leaves gaps for operable doors. Keep the locked gap
+	-- closed even when the requested endpoint is in front of that door.
 	for _, d in ipairs(town_doors()) do
-		local mine = tx and math.abs(d.x - tx) < 0.3 and math.abs(d.z - tz) < 0.3
-		if not mine and gdoor_locked(d) then
+		exclude_door_volume(d)
+		-- The original movement verified the endpoint of this measured action.
+		-- Keep the real collider and other doors, and omit this synthetic pad.
+		local measured_action = measured_door and d.id == measured_door.id and d.x == measured_door.x
+			and d.fy == measured_door.fy and d.z == measured_door.z
+		if not measured_action and gdoor_locked(d) then
 			local dd = math.sqrt((d.x - px) ^ 2 + (d.z - pz) ^ 2)
 			local r = math.min(0.55, math.max(0.15, dd - 0.1))
 			avoid[#avoid + 1] = { x0 = d.x - r, x1 = d.x + r, z0 = d.z - r, z1 = d.z + r,
 			                      y0 = d.fy and d.fy - 0.5, y1 = d.fy and d.fy + 2.0, pad = 0.05 }
 		end
 	end
-	-- a door that takes you to another map, standing in an open doorway with no box of its own
-	-- (the Realm of the Mighty's left door into L1, with a chest just behind it in the map):
-	-- walking through it takes you away, so keep out of the doorway unless it is where you are
-	-- going
-	-- (only there: elsewhere a door at the end of a narrow way, Exterior 3's door back into Disc
-	-- 5 at the end of the roof, came out unreachable, its own box filling the way to it)
-	local here_id = u16(MAPID)
-	for _, d in ipairs(here_id == 4400 and town_doors() or {}) do
-		local mine = tx and math.abs(d.x - tx) < 0.3 and math.abs(d.z - tz) < 0.3
-		if not mine and d.id and d.id ~= here_id and MAPIDS[d.id] then
-			local dd = math.sqrt((d.x - px) ^ 2 + (d.z - pz) ^ 2)
-			local rx, rz = math.max(0.9, math.min(2.5, d.sx or 0)), math.max(0.9, math.min(2.5, d.sz or 0))
-			if dd > math.max(rx, rz) + 0.4 then
-				avoid[#avoid + 1] = { x0 = d.x - rx, x1 = d.x + rx, z0 = d.z - rz, z1 = d.z + rz,
-				                      y0 = d.fy and d.fy - 0.5, y1 = d.fy and d.fy + 2.0, pad = 0.05 }
-			end
-		end
-	end
-	for _, b in ipairs(sea_avoid(px, pz)) do avoid[#avoid + 1] = b end
 	-- on the way to something: the other chests, pots and barrels are in the way too (the map's
 	-- walls do not have them). A chest next to the one you want, in a row, was walked into.
 	if tx then
-		for _, b in ipairs(things_in_way(tx, tz, px, pz)) do avoid[#avoid + 1] = b end
+		local key_action = measured_door and measured_door.route_key_gate
+		-- The original west-cell door action has a measured approach past
+		-- intact pottery. The wider estimate would close that proven lane.
+		local west_cell_action = key_action and key_action.flag == 252
+		for _, b in ipairs(things_in_way(tx, tz, px, pz, west_cell_action)) do avoid[#avoid + 1] = b end
 	end
+	append_chest_obstacles(avoid, px, pz, selected_chest, generated)
 	return avoid
 end
--- pots and barrels auto walk smashed on the way (this visit to this map): no longer in the way
-SMASHED, SMASHED_MAP = {}, nil
-function smashed_key(x, z) return math.floor(x * 4 + 0.5) .. ":" .. math.floor(z * 4 + 0.5) end
-function things_in_way(tx, tz, px, pz)
+function things_in_way(tx, tz, px, pz, west_cell_action)
 	local out = {}
-	if SMASHED_MAP ~= u16(MAPID) then SMASHED, SMASHED_MAP = {}, u16(MAPID) end
 	local py = select(2, player_pos())
+	local room = u16(MAPID)
+	local generated = DQ9_GROTTO and DQ9_GROTTO.is_generated(room)
 	for _, it in ipairs(map_items()) do
 		-- (one on another level is no obstacle; the straight line check does not look at heights)
 		-- (nor a ladder: it is walked onto)
 		local level = (not (it.fy and py) or math.abs(it.fy - py) < 1.5) and it.gkind ~= 9
+			and not (generated and it.chest)
 		local mine = not level or tx and math.abs(it.x - tx) < 0.3 and math.abs(it.z - tz) < 0.3
-		local here = math.abs(it.x - px) < 0.6 and math.abs(it.z - pz) < 0.6
-		if not mine and not here and not SMASHED[smashed_key(it.x, it.z)] then
-			out[#out + 1] = { x0 = it.x - 0.4, x1 = it.x + 0.4, z0 = it.z - 0.4, z1 = it.z + 0.4,
-				y0 = it.fy, y1 = it.fy and (it.fy + 1.0), pad = 0.15, thing = true, cx = it.x, cz = it.z, label = it.label }
+		local distance = math.max(math.abs(it.x - px), math.abs(it.z - pz))
+		-- The tower's barrels and the lower prison breakables need extra
+		-- clearance on their floor. Leave room to step away from either.
+		local wide_breakable = it.container and (room == 9001 or room == 5707 and not west_cell_action)
+		local here = distance < (wide_breakable and 0.3 or 0.6)
+		if not mine and not here then
+			local radius = wide_breakable and math.min(0.91, distance - 0.045) or 0.4
+			local base = wide_breakable and it.fy - 0.2 or it.fy
+			out[#out + 1] = { x0 = it.x - radius, x1 = it.x + radius, z0 = it.z - radius, z1 = it.z + radius,
+				y0 = base, y1 = it.fy and (it.fy + 1.0), pad = wide_breakable and 0 or 0.15, thing = true }
 		end
 	end
 	-- and people standing close by: the walls do not show them, and two of them either side of you
@@ -7360,10 +8241,9 @@ function things_in_way(tx, tz, px, pz)
 		-- (only doors out to somewhere else: a door between two rooms of the same place, leading
 		-- nowhere of its own (Alltrades Abbey's), is the way through and must stay open)
 		local leads_out = d.id and d.id ~= 0 and d.id ~= u16(MAPID)
-		if not mine and level and leads_out then
-			-- (a door's box is 1.2 by 2 steps, turned whichever way the door faces; standing in
-			-- that, just out of the door, only the door itself, so you can step away from it but
-			-- the route does not go back in)
+		-- avoid_list already protects a door's native interaction volume.
+		-- Estimating it again can close the walkable lane beside the door.
+		if not mine and level and leads_out and not d.door_volume then
 			local r = (math.abs(d.x - px) < 1.3 and math.abs(d.z - pz) < 1.3) and 0.4 or 1.2
 			out[#out + 1] = { x0 = d.x - r, x1 = d.x + r, z0 = d.z - r, z1 = d.z + r,
 				y0 = d.fy and (d.fy - 0.6), y1 = d.fy and (d.fy + 2.0), pad = 0.1, tdoor = true, door_id = d.id, door_label = d.label }
@@ -7378,97 +8258,28 @@ REACH = nil
 REACH_CELL = 0.5
 REACH_MAX = 20000
 function reach_key(i, j) return (i + 20000) * 40000 + (j + 20000) end
-function reach_region(n, px, py, pz, shut)
+NAV_REACH_JOBS = {}
+function reach_region(n, px, py, pz, shut, calculate)
 	local C = REACH_CELL
 	local si, sj = math.floor(px / C + 0.5), math.floor(pz / C + 0.5)
-	local R = REACH
-	if shut then R = REACH_SHUT end
-	-- (kept for a while only: one worked out as you arrived at the Magmaroo's summit, mid-scene,
-	-- had the rest of the summit cut off, and kept saying "no way there" after it)
-	-- (nor one worked out in the first three seconds in a place: you are still standing in the
-	-- way in, and the Gortress' people all came out "no way there" until it was worked out again)
-	reach_map_tick()
+	local R = shut and REACH_SHUT or REACH
 	if R and R.n == n and math.abs((R.py or 0) - (py or 0)) < 1.5 then
-		local inside = R.truncated and (px - R.x) ^ 2 + (pz - R.z) ^ 2 < 64
 		for di = -1, 1 do for dj = -1, 1 do
-			if R.cells[reach_key(si + di, sj + dj)] then inside = true end
+			if R.cells[reach_key(si + di, sj + dj)] then return R end
 		end end
-		if inside then
-			local arriving = frame - (REACH_MAP_FRAME or 0) <= 180
-			local early = (R.at or 0) - (REACH_MAP_FRAME or 0) <= 180
-			-- (while you are still arriving, one worked out a moment ago is kept)
-			if arriving and frame - (R.at or 0) < 30 then return R end
-			-- (an old one is kept while a fresh one is worked out a little each frame, so the
-			-- lists don't stall the game)
-			if not arriving and not early then
-				if frame - (R.at or 0) >= 900 then reach_refresh(n, px, py, pz, shut) end
-				return R
-			end
+		if R.truncated and (px - R.x) ^ 2 + (pz - R.z) ^ 2 < 64 then return R end
+	end
+	if not calculate then
+		local slot = shut and 2 or 1
+		if not NAV_REACH_JOBS[slot] or NAV_REACH_JOBS[slot].n ~= n then
+			NAV_REACH_JOBS[slot] = { n = n, code = here_code(), grotto = DQ9_GROTTO.current,
+				co = coroutine.create(function() reach_region(n, px, py, pz, shut, true) end) }
 		end
+		return nil
 	end
-	return reach_compute(n, px, py, pz, shut)
-end
--- the map you are on, and when you came to it
-function reach_map_tick()
-	-- (not in a battle or a fade: the battle's own map in between is not arriving somewhere new,
-	-- and the way you can walk would be worked out again after every fight)
-	if in_battle() or fading() then return end
-	local mid = u16(MAPID)
-	if mid ~= REACH_MAPID then
-		REACH_MAPID, REACH_MAP_FRAME = mid, frame
-		REACH_JOB = nil
-	end
-end
--- working out where you can walk again, a little each frame
-REACH_JOB = nil
-function reach_refresh(n, px, py, pz, shut)
-	if REACH_JOB then return end
-	REACH_JOB = { n = n, map = REACH_MAPID, co = coroutine.create(function() return reach_compute(n, px, py, pz, shut) end) }
-end
-REACH_PRE_AT = -1000
-function reach_job_step()
-	local J = REACH_JOB
-	if not J then
-		-- worked out ahead, a few seconds after you arrive (or when you have walked out of the
-		-- part worked out), so the lists don't have to stop and work it out
-		if frame % 10 ~= 0 or frame - REACH_PRE_AT < 300 then return end
-		if frame - (REACH_MAP_FRAME or 0) <= 190 or frame - code_changed_frame < 150 or fading() or in_battle() or (walk_g and walk_g()) then return end
-		local n = nav_ready()
-		if not n or n.reach_big then return end
-		local px, py, pz = player_pos()
-		if not px then return end
-		local R = REACH
-		if R and R.n == n and (R.at or 0) - (REACH_MAP_FRAME or 0) > 180 and math.abs((R.py or 0) - py) < 1.5 then
-			if R.truncated then return end
-			local C = REACH_CELL
-			local si, sj = math.floor(px / C + 0.5), math.floor(pz / C + 0.5)
-			for di = -1, 1 do for dj = -1, 1 do
-				if R.cells[reach_key(si + di, sj + dj)] then return end
-			end end
-		end
-		REACH_PRE_AT = frame
-		reach_refresh(n, px, py, pz, false)
-		REACH_JOB.pre = true
-		return
-	end
-	if J.map ~= REACH_MAPID or nav_ready() ~= J.n then REACH_JOB = nil return end
-	plan_clock = os.clock and os.clock() or nil
-	REACH_IN_JOB = true
-	local ok = coroutine.resume(J.co)
-	REACH_IN_JOB = false
-	if not ok or coroutine.status(J.co) == "dead" then
-		REACH_JOB = nil
-		-- (too big to work out in one go: a field, worked out the other way)
-		if ok and J.pre and REACH and REACH.truncated and REACH.n == J.n then
-			J.n.reach_big = true
-			local px, py, pz = player_pos()
-			if px then pcall(reach_big_get, J.n, px, py, pz) end
-		end
-	end
-end
-function reach_compute(n, px, py, pz, shut)
-	local C = REACH_CELL
-	n.py = py
+	-- 2-D queries need the start height even if another job changes the map's current height.
+	local map = n
+	n = { wb = n.wb, fb = n.fb, bb = n.bb, nfloors = n.nfloors, py = py }
 	local avoid = avoid_list(nil, nil, px, pz)
 	if shut then
 		-- every door of the map closed: which room you are in
@@ -7486,9 +8297,9 @@ function reach_compute(n, px, py, pz, shut)
 		end
 	end
 	if n.nfloors > 0 and py then
-		local keep = REACH
-		local r = reach_region3(n, px, py, pz, avoid)
-		if shut then REACH_SHUT, REACH = r, keep end
+		local r = reach_region3(n, px, py, pz, avoid, REACH_MAX)
+		if r then r.n = map end
+		if shut then REACH_SHUT = r else REACH = r end
 		return r
 	end
 	local cells, q, qh = {}, {}, 1
@@ -7497,7 +8308,7 @@ function reach_compute(n, px, py, pz, shut)
 		if not clear_at(n, x, z, 0.25, true) then return false end
 		for _, b in ipairs(avoid) do
 			local pd = b.pad or 0.6
-			if x > b.x0 - pd and x < b.x1 + pd and z > b.z0 - pd and z < b.z1 + pd then return false end
+			if box_depth(b, x, z) > -pd then return false end
 		end
 		return true
 	end
@@ -7526,12 +8337,10 @@ function reach_compute(n, px, py, pz, shut)
 				end
 			end
 		end
+		if qh % 16 == 0 then nav_checkpoint() end
 		if count > REACH_MAX then truncated = true break end
-		if REACH_IN_JOB and count % 32 == 0 and plan_clock and os.clock() - plan_clock > PLAN_SLICE and coroutine.isyieldable() then
-			coroutine.yield()
-		end
 	end
-	local res = { n = n, cells = cells, py = py, x = px, z = pz, truncated = truncated, count = count, at = frame }
+	local res = { n = map, cells = cells, py = py, x = px, z = pz, truncated = truncated, count = count }
 	if shut then REACH_SHUT = res else REACH = res end
 	return res
 end
@@ -7540,6 +8349,7 @@ end
 function box_key(b) return string.format("%.1f,%.1f,%.1f,%.1f", b.x0, b.x1, b.z0, b.z1) end
 function reach_region3(n, px, py, pz, avoid, maxc, room)
 	local C = REACH_CELL
+	local avoid_bins = index_avoid(avoid)
 	room = room or 0.25
 	local MAXC = maxc or REACH_MAX
 	local si, sj = math.floor(px / C + 0.5), math.floor(pz / C + 0.5)
@@ -7547,7 +8357,7 @@ function reach_region3(n, px, py, pz, avoid, maxc, room)
 	local function k3(i, j, h) return reach_key(i, j) * 64 + (math.floor(h * 2 + 0.5) % 64) end
 	local cells, seen, q, qh = {}, {}, {}, 1
 	local touched = {}
-	local fh_memo = {}
+	local fh_memo, passable = {}, {}
 	local function fhs_at(i, j)
 		local ck = reach_key(i, j)
 		local f = fh_memo[ck]
@@ -7555,21 +8365,16 @@ function reach_region3(n, px, py, pz, avoid, maxc, room)
 		return f
 	end
 	local start = nil
-	-- (first a spot on your side of any wall: at the foot of the Old School library's ladder,
-	-- right against the wall it hangs on, the nearest spot of the grid is the far side of it)
-	for pass = 1, 2 do
-		for r = 0, 2 do
-			for di = -r, r do for dj = -r, r do
-				if not start then
-					for _, h in ipairs(fhs_at(si + di, sj + dj)) do
-						if not start and math.abs(h - sh) < 1.0 and clear_at3(n, (si + di) * C, (sj + dj) * C, h, room)
-							and (pass == 2 or not wall_between3(n, px, pz, (si + di) * C, (sj + dj) * C, math.max(h, sh))) then start = { si + di, sj + dj, h } end
-					end
+	for r = 0, 2 do
+		for di = -r, r do for dj = -r, r do
+			if not start then
+				for _, h in ipairs(fhs_at(si + di, sj + dj)) do
+					if not start and math.abs(h - sh) < 1.0 and clear_at3(n, (si + di) * C, (sj + dj) * C, h, room) then start = { si + di, sj + dj, h } end
 				end
-			end end
-		end
+			end
+		end end
 	end
-	if not start then REACH = nil return nil end
+	if not start then return nil end
 	seen[k3(start[1], start[2], start[3])] = true
 	cells[reach_key(start[1], start[2])] = true
 	q[1] = start
@@ -7582,19 +8387,27 @@ function reach_region3(n, px, py, pz, avoid, maxc, room)
 			local x, z = ni * C, nj * C
 			for _, nh in ipairs(fhs_at(ni, nj)) do
 				local k = k3(ni, nj, nh)
-				if not seen[k] and rise_ok(n, i * C, j * C, h, x, z, nh, d[3])
-					and not step_under(nh < h and fhs_at(ni, nj) or fhs_at(i, j), h, nh) then
-					if clear_at3(n, x, z, nh, room) and not wall_between3(n, i * C, j * C, x, z, math.max(h, nh)) then
-						if not in_avoid(avoid, x, z, nh, 0.6) then
+				if not seen[k] and math.abs(nh - h) <= STEP_RISE * d[3] then
+					local cell = reach_key(ni, nj)
+					local heights = passable[cell]
+					if not heights then heights = {} passable[cell] = heights end
+					local clear = heights[nh]
+					if clear == nil then
+						clear = clear_at3(n, x, z, nh, room)
+						heights[nh] = clear
+					end
+					if clear and not wall_between3(n, i * C, j * C, x, z, math.max(h, nh)) then
+						local boxes = avoid_at(avoid_bins, avoid, x, z)
+						if not in_avoid(boxes, x, z, nh, 0.6) then
 							seen[k] = true
 							cells[reach_key(ni, nj)] = true
 							count = count + 1
 							q[#q + 1] = { ni, nj, nh }
 						else
 							-- walked right up to an exit's box: that exit can be reached
-							for _, b in ipairs(avoid) do
+							for _, b in ipairs(boxes) do
 								local pad = b.pad or 0.6
-								if x > b.x0 - pad and x < b.x1 + pad and z > b.z0 - pad and z < b.z1 + pad
+								if box_depth(b, x, z) > -pad
 									and (not b.y0 or (nh > b.y0 - 0.5 and nh < b.y1 + 0.5)) then touched[box_key(b)] = true end
 							end
 						end
@@ -7603,13 +8416,9 @@ function reach_region3(n, px, py, pz, avoid, maxc, room)
 			end
 		end
 		if count > MAXC then truncated = true break end
-		-- (the whole of a big field, worked out a little each frame)
-		if (maxc or REACH_IN_JOB) and count % 32 == 0 and plan_clock and os.clock() - plan_clock > PLAN_SLICE and coroutine.isyieldable() then
-			coroutine.yield()
-		end
+		if qh % 16 == 0 then nav_checkpoint() end
 	end
-	local res = { n = n, cells = cells, cells3 = seen, k3 = k3, py = py, x = px, z = pz, truncated = truncated, count = count, touched = touched, at = frame }
-	if not maxc then REACH = res end
+	local res = { n = n, cells = cells, cells3 = seen, k3 = k3, py = py, x = px, z = pz, truncated = truncated, count = count, touched = touched }
 	return res
 end
 -- A big open map (a field) is too big to work out in one go: work out once, over a few frames,
@@ -7627,11 +8436,28 @@ function reach_big_get(n, px, py, pz)
 	return nil
 end
 function reach_big_step()
+	if pending or in_battle() or fading() then
+		NAV_REACH_JOBS = {}
+		REACH_BIG.co = nil
+		return
+	end
+	if not navigation_controls_ready() or WALK_PREPARE or walk or ROUTE_PREPARE or route then return end
+	for slot = 1, 2 do
+		local job = NAV_REACH_JOBS[slot]
+		if job then
+			if job.code ~= here_code() or job.grotto ~= DQ9_GROTTO.current or job.n ~= nav_ready() then
+				NAV_REACH_JOBS[slot] = nil
+			else
+				local ok = plan_resume(job.co)
+				if not ok or coroutine.status(job.co) == "dead" then NAV_REACH_JOBS[slot] = nil end
+				return
+			end
+		end
+	end
 	local B = REACH_BIG
 	if not B.co then return end
 	if nav_ready() ~= B.n then B.co, B.n = nil, nil return end
-	plan_clock = os.clock and os.clock() or nil
-	local ok, R = coroutine.resume(B.co)
+	local ok, R = plan_resume(B.co)
 	if coroutine.status(B.co) == "dead" then
 		B.co = nil
 		if ok and R and not R.truncated then B.R = R end
@@ -7639,12 +8465,9 @@ function reach_big_step()
 end
 -- with floors at different heights: can you get near this spot at the height it is at (a chest
 -- on top of a tower stands over ground you can walk on)? nil when it cannot be told
--- (strict, for a chest or pot you open from right beside it: a spot you can reach more than a
--- step and a half away only counts with no wall between it and the thing. The chest in the
--- Old School library's sunken bay, under the bridges, is a wall away from the floor behind it)
-function reach_near3(R, n, x, z, y, strict, tol)
+function reach_near3(R, n, x, z, y)
 	if not R.cells3 or not y then return nil end
-	local fh, fd = nil, tol or 1.5
+	local fh, fd = nil, 1.5
 	for _, h in ipairs(floor_heights(n, x, z)) do
 		if math.abs(h - y) < fd then fh, fd = h, math.abs(h - y) end
 	end
@@ -7653,107 +8476,258 @@ function reach_near3(R, n, x, z, y, strict, tol)
 	local ci, cj = math.floor(x / C + 0.5), math.floor(z / C + 0.5)
 	for di = -5, 5 do for dj = -5, 5 do
 		for dh = -1, 1 do
-			if R.cells3[R.k3(ci + di, cj + dj, fh + dh * 0.5)] then
-				if not strict or di * di + dj * dj <= 9 then return true end
-				if not wall_between3(n, (ci + di) * C, (cj + dj) * C, x, z, fh) then return true end
-			end
+			if R.cells3[R.k3(ci + di, cj + dj, fh + dh * 0.5)] then return true end
 		end
 	end end
 	return false
 end
 -- can you get within talking distance of this spot (across a counter is fine)?
--- Things out of reach that the map of walls says can be walked to, found by trying (map code,
--- then the thing's place, as the item notes)
-FORCE_UNREACH = { ["X04M00|0.0|-24.1"] = true }
-FORCE_REACH = { ["X04M22|0.0|-50.0"] = true }
--- the Realm of the Mighty's walled garden at the foot of the long vine: out of reach unless you
--- are in it (down the vine, or out of the room off it)
--- from the garden, something down at the front: the way is through the room off the garden and
--- out by its door, the shortcut
-function x04_garden_via(it)
-	if not it.unreachable or (here_map_code() or ""):sub(1, 6) ~= "X04M00" or not x04_in_garden(player_pos()) then return false end
-	if it.kind == 0 and it.id == 4412 then return false end
-	-- (not the chest behind the building with the two doors: no way to it from the front either)
-	if FORCE_UNREACH[(here_map_code() or ""):sub(1, 6) .. "|" .. string.format("%.1f", it.x) .. "|" .. string.format("%.1f", it.z)] then return false end
-	local ty = it.y0 or it.fy or 0
-	local tin = it.x > 12 and it.x < 32 and it.z > -22.5 and it.z < -8 and ty < 1.5
-	return not tin and ty < 4
-end
-function x04_in_garden(px, py, pz)
-	return px and px > 12 and px < 32 and pz > -22.5 and pz < -8 and py < 1.5 and py > -1
-		and not (px < 14.5 and pz < -17)
-end
-for _, k in ipairs({ "X04M00|13.2|-11.0", "X04M00|17.5|-14.3", "X04M00|31.1|-20.9" }) do
-	-- (or up at the top, where the long vine starts down: after L5)
-	FORCE_UNREACH[k] = function(px, py, pz) return not x04_in_garden(px, py, pz) and not (py and py > 20) end
-end
--- Whether some spot you can walk to, within maxd of (x, z), has no wall between it and there
--- (true), all of them have one (false), or none is that near (nil)
-function reach_clear_near(R, n, x, z, h, maxd)
-	local C = REACH_CELL
-	local ci, cj = math.floor(x / C + 0.5), math.floor(z / C + 0.5)
-	local w = math.ceil(maxd / C) + 1
-	local cand = {}
-	for di = -w, w do for dj = -w, w do
-		if R.cells[reach_key(ci + di, cj + dj)] then
-			local cx, cz = (ci + di) * C, (cj + dj) * C
-			local dd = (cx - x) ^ 2 + (cz - z) ^ 2
-			if dd <= maxd * maxd then cand[#cand + 1] = { cx, cz, dd } end
-		end
-	end end
-	if #cand == 0 then return nil end
-	table.sort(cand, function(a, b) return a[3] < b[3] end)
-	for k = 1, math.min(#cand, 16) do
-		local c = cand[k]
-		-- (to just short of the thing itself, which can be solid; a chest is about a step wide, and
-		-- one can sit right up against a wall, its middle on the wall's line: the Realm of the
-		-- Mighty's L5, the blue chest at the tip of the walled path)
-		local dx, dz = x - c[1], z - c[2]
-		local L = math.sqrt(c[3])
-		local ex, ez = x, z
-		if L > 0.8 then ex, ez = x - dx / L * 0.7, z - dz / L * 0.7 end
-		if L <= 0.8 or not wall_between3(n, c[1], c[2], ex, ez, h + 0.5) then return true end
-	end
-	return false
-end
-function reach_near(R, x, z, cells)
-	-- (asked again and again for the same spots as the lists are read: remembered)
-	local memo = nil
-	if not cells then
-		R.near_memo = R.near_memo or {}
-		memo = R.near_memo[x]
-		if memo and memo[z] then return memo[z] end
-	end
+function reach_near(R, x, z)
 	local C = REACH_CELL
 	local ci, cj = math.floor(x / C + 0.5), math.floor(z / C + 0.5)
 	local best = 1e9
-	local w = cells or 6
-	local rc = R.cells
-	-- (ring by ring outwards: once one is found, a ring further out cannot be nearer)
-	for r = 0, w do
-		for di = -r, r do
-			local edge = di == -r or di == r
-			local step = edge and 1 or 2 * r
-			for dj = -r, r, (step > 0 and step or 1) do
-				if rc[reach_key(ci + di, cj + dj)] then
-					local dd = ((ci + di) * C - x) ^ 2 + ((cj + dj) * C - z) ^ 2
-					if dd < best then best = dd end
-				end
-			end
+	for di = -6, 6 do for dj = -6, 6 do
+		if R.cells[reach_key(ci + di, cj + dj)] then
+			local dd = ((ci + di) * C - x) ^ 2 + ((cj + dj) * C - z) ^ 2
+			if dd < best then best = dd end
 		end
-		if best <= ((r + 0.5) * C) ^ 2 then break end
-	end
-	local d = math.sqrt(best)
-	if not cells then
-		if not memo then memo = {} R.near_memo[x] = memo end
-		memo[z] = d
-	end
-	return d
+	end end
+	return math.sqrt(best)
 end
 REACH_TALK = 2.2
 REACH_DOOR = 2.2
 -- mark the things in the list you cannot walk to from here, and put them after the rest
-function reach_mark(list)
+-- Use spots where the player can face and use the chest. The native chooser
+-- checks distance and height before it selects a closed chest for A.
+function chest_reachable_from_region(region, n, x, z, y, avoid)
+	local cell = REACH_CELL
+	local i, j = math.floor(x / cell + 0.5), math.floor(z / cell + 0.5)
+	for di = -1, 1 do for dj = -1, 1 do
+		local bx, bz = (i + di) * cell, (j + dj) * cell
+		local by = floor_near(n, bx, bz, y, 0.55)
+		if by and region.cells3[region.k3(i + di, j + dj, by)]
+			and line_ok3(n, bx, bz, by, x, z, 0.2, avoid, y) then return true end
+	end end
+	return false
+end
+-- A well is an action warp. Stand on its rim inside the selected native
+-- box, on the surface at the player's height, and face the center for A.
+function well_approach(n, it, px, py, pz)
+	if not n or not it.x0 or not it.y0 or not it.z0 then return end
+	local wx, wz = (it.x0 + it.x1) / 2, (it.z0 + it.z1) / 2
+	local hw, hd = (it.x1 - it.x0) * 0.5, (it.z1 - it.z0) * 0.5
+	local exclusions = avoid_list(it.x, it.z, px, pz, it.id)
+	local best, best_cost
+	local function try_rim(u, v)
+		local x, z = warp_coordinates(it, wx + u * hw, wz + v * hd)
+		for _, y in ipairs(floor_heights(n, x, z)) do
+			if y > it.y0 and y < it.y1 and box_depth(it, x, z) > 0.2
+				and clear_at3(n, x, z, y, 0.24) and not in_avoid(exclusions, x, z, y, 0.24) then
+				local distance = (x - px)^2 + (z - pz)^2
+				local direct = distance < 100 and math.abs(y - py) < 0.55
+					and line_ok3(n, px, pz, py, x, z, 0.24, exclusions, y)
+				local cost = math.sqrt(distance) + math.abs(y - py) * 2 + (direct and 0 or 10)
+				if not best_cost or cost < best_cost then
+					best, best_cost = { x = x, y = y, z = z, well = it.id, face = { wx, wz } }, cost
+				end
+			end
+		end
+	end
+	if n.name == "M09A0000" and it.id == 1914 and math.abs(wx - 29.115) < 0.01
+		and math.abs(wz + 11.377) < 0.01 then
+		-- Bloomingdale's well is approached from the west side of the rim.
+		try_rim(-0.84, 0.16)
+		if best then return best end
+	end
+	for _, axis in ipairs({{0, -0.72}, {0, 0.72}, {-0.72, 0}, {0.72, 0}}) do
+		try_rim(axis[1], axis[2])
+	end
+	if not best and n.variant then
+		-- When the central lane is occupied by the rim model, look for
+		-- a standing point beside it within the same native action box.
+		for _, side in ipairs({-0.76, 0.76}) do
+			for _, offset in ipairs({-0.6, -0.3, 0, 0.3, 0.6}) do
+				try_rim(side, offset)
+				try_rim(offset, side)
+			end
+		end
+	end
+	return best
+end
+function is_oubliette_far_chest(item, room_model)
+	return room_model == "D17A0200" and item.chest
+		and item.x == 33013 / 4096 and item.fy == 1146 / 4096 and item.z == -7413 / 4096
+end
+function neighbouring_loot_colliders(it, px, pz, room_model, workshop_rear)
+	local obstacles = {}
+	local oubliette_far_chest = is_oubliette_far_chest(it, room_model)
+	for _, other in ipairs(map_items()) do
+		local same_kind = it.container and other.container and other.container ~= it.container
+			or it.chest and other.chest and other.chest ~= it.chest
+		-- Reaching the second-floor barrels from the chest room crosses the
+		-- row of chests, including the ones that have yet to be opened.
+		local crossing_chest_row = room_model == "T01A0200" and it.container and other.chest
+		-- The rear pot's verified final input skirts the front pot. Keep
+		-- the two barrels out of its approach without blocking that input.
+		local workshop_barrel = workshop_rear and (other.container_id == 378 or other.container_id == 379)
+		if (crossing_chest_row or same_kind and (workshop_rear and workshop_barrel
+			or not workshop_rear and (room_model == "T01A0100"
+			or (other.x - it.x)^2 + (other.z - it.z)^2
+				< (oubliette_far_chest and 3.25 or 2.45)^2)))
+			and math.abs(other.fy - it.fy) < 0.55 then
+			-- A nearby model can block movement even after the player
+			-- enters the interaction radius of the selected item.
+			-- Leave a lane away from an adjacent model at the current position.
+			local distance = math.max(math.abs(other.x - px), math.abs(other.z - pz))
+			local r = math.min(other.container and 0.91 or crossing_chest_row and 0.83 or 0.72, math.max(0.18, distance - 0.045))
+			obstacles[#obstacles + 1] = {x0 = other.x - r, x1 = other.x + r, z0 = other.z - r, z1 = other.z + r,
+				y0 = other.fy - 0.2, y1 = other.fy + 0.55, pad = 0}
+		end
+	end
+	return obstacles
+end
+function is_realm_island_west_chest(item)
+	return item.chest and math.abs(item.x + 2.77) < 0.02
+		and math.abs(item.fy - 0.20) < 0.02 and math.abs(item.z - 14.32) < 0.02
+end
+
+function is_realm_high_balcony_chest(item)
+	return item.chest and math.abs(item.x + 11.2) < 0.02
+		and math.abs(item.fy - 49) < 0.02 and math.abs(item.z + 49.6) < 0.02
+end
+
+function is_heights_upper_chest(item)
+	return item.chest and math.abs(item.x + 22.44) <= 0.02 and math.abs(item.fy - 19.10) <= 0.02
+		and math.abs(item.z + 9.65) <= 0.02
+end
+
+-- The chest action uses elevation, distance and facing. The model's
+-- wall can obscure its center while a standing approach still opens it.
+function chest_approach(n, it, px, py, pz, region, avoid)
+	if it.kind == 1 and route_interaction(it) then return well_approach(n, it, px, py, pz) end
+	local height = it.fy
+	if not n or not height then return nil end
+	if not avoid then
+		avoid = avoid_list(nil, nil, px, pz, nil, py, nil, it.chest)
+	elseif it.chest and n.directed_walls then
+		-- Reachability marks share the list. Remove only this chest's box
+		-- when evaluating its own native interaction position.
+		local other = {}
+		for _, box in ipairs(avoid) do
+			if box.grotto_chest ~= it.chest then other[#other + 1] = box end
+		end
+		avoid = other
+	end
+	local workshop_rear = it.container and n.name == "M09A0200" and it.container_id == 76
+		and math.abs(it.x + 0.29) < 0.02 and math.abs(it.z - 4.78) < 0.02
+
+	if n.name == "X04A1100" and is_realm_island_west_chest(it) then
+		-- At the edge of this platform the actual chest action accepts
+		-- a narrower stop than the default angle-selected approach.
+		local x, z = -3.51, 14.79
+		local y = floor_near(n, x, z, height, 0.12)
+		if y and clear_at3(n, x, z, y, 0.2) and not in_avoid(avoid, x, z, y, 0.22) then
+			return {x = x, y = y, z = z}
+		end
+	end
+	local neighbouring
+	-- Nearby intact breakables can block another item's action in these rooms.
+	local clustered_breakable = it.container and (n.name == "T01A0100" or n.name == "T01A0200"
+		or n.name == "M05A0000" or n.name == "M05A0300" or n.name == "M09A0200"
+		or n.name == "S07A0400" or n.name == "S08A0000"
+		or (n.name == "H06A0100" and math.abs(it.x + 3.60) < 0.03 and math.abs(it.z - 0.54) < 0.03)
+		or n.name == "S07A0600" or n.name == "M08A0700" or n.name == "D17A0200"
+		or n.name == "D17A0300" or n.name == "X04A0800" or n.name == "X04A1000" or n.name == "X04A1300" or u16(MAPID) == 5707)
+	if (it.chest or clustered_breakable) and not n.directed_walls then
+		-- The two tower clusters can also block departure when routing to the far side.
+		neighbouring = neighbouring_loot_colliders(it, px, pz, n.name, workshop_rear)
+	end
+	if is_oubliette_far_chest(it, n.name) then
+		-- The game's chest selector accepts this north-side stop after turning.
+		local x, z = 31500 / 4096, -11080 / 4096
+		local y = floor_near(n, x, z, height, 0.2)
+		if y and clear_at3(n, x, z, y, 0.2) and not in_avoid(avoid, x, z, y, 0.5)
+			and not in_avoid(neighbouring, x, z, y, 0)
+			and (not region or chest_reachable_from_region(region, n, x, z, y, avoid)) then
+			return {x = x, y = y, z = z, neighbouring = neighbouring}
+		end
+	end
+	if workshop_rear then
+		-- The original movement reaches this diagonal action from the aisle.
+		local offset = 0.9 / math.sqrt(2)
+		local x, z = it.x + offset, it.z - offset
+		local entry_x, entry_z = 0, 3.5
+		local y = floor_near(n, x, z, height, 0.2)
+		local entry_y = floor_near(n, entry_x, entry_z, height, 0.2)
+		if y and entry_y and clear_at3(n, x, z, y, 0.2)
+			and not in_avoid(neighbouring, x, z, y, 0)
+			and line_ok3(n, entry_x, entry_z, entry_y, x, z, 0.2, avoid, y)
+			and (not region or chest_reachable_from_region(region, n, entry_x, entry_z, entry_y, avoid)) then
+			return { x = x, y = y, z = z, neighbouring = neighbouring,
+				entry = { x = entry_x, y = entry_y, z = entry_z } }
+		end
+	end
+	local best, score, best_priority
+	local center_x, center_z, corner
+	if it.chest and n.directed_walls then
+		local tile = DQ9_GROTTO and DQ9_GROTTO.tile_size or 8
+		center_x, center_z = math.floor(it.x / tile + 0.5) * tile, math.floor(it.z / tile + 0.5) * tile
+		corner = math.abs(it.x - center_x) > tile / 4 and math.abs(it.z - center_z) > tile / 4
+	end
+	local heights_chest = n.name == "D07A0300" and is_heights_upper_chest(it)
+	for _, direction in ipairs(NEIGH) do
+		local nx, nz = direction[1] / direction[3], direction[2] / direction[3]
+		local radius = it.container and 0.9 or 0.85
+		-- The outer side of this ledge needs a wider approach to avoid the rock past the chest.
+		if heights_chest and nx < 0 and nz < 0 then radius = 1.04 end
+		-- This chest's south-facing approach reaches the native collider before the usual stop.
+		if it.chest and n.name == "D06A0200" and math.abs(it.x - 9.68) < 0.04 and math.abs(it.z - 8.09) < 0.04 then
+			radius = 1.10
+		end
+		local x, z = it.x + nx * radius, it.z + nz * radius
+		local y = floor_near(n, x, z, height, 0.65)
+		if y and clear_at3(n, x, z, y, 0.2) and not in_avoid(avoid, x, z, y, 0.5)
+			and not in_avoid(neighbouring, x, z, y, 0)
+			and (it.chest or not wall_between3(n, x, z, it.x, it.z, y))
+			and (not region or chest_reachable_from_region(region, n, x, z, y, avoid)) then
+			local entry, priority, ex, ey, ez = nil, 0, x, y, z
+			if corner and not (py and (x - px)^2 + (z - pz)^2 < 0.3^2 and math.abs(y - py) < 0.2) then
+				-- Align inside the native tile before walking along its edge.
+				-- A diagonal shortcut can stall against a corner contact.
+				priority = 2
+				if direction[3] == 1 then
+					local ax, az = nx ~= 0 and center_x or x, nz ~= 0 and center_z or z
+					local ay = floor_near(n, ax, az, y, 0.25)
+					if (ax - x) * nx + (az - z) * nz > 0 and ay and clear_at3(n, ax, az, ay, 0.24)
+						and not in_avoid(avoid, ax, az, ay, 0.24)
+						and line_ok3(n, ax, az, ay, x, z, 0.24, avoid, y) then
+						entry, priority, ex, ey, ez = {x = ax, y = ay, z = az}, 1, ax, ay, az
+					end
+				end
+			end
+			local distance = (ex - px)^2 + (ez - pz)^2
+			local direct = py and distance <= 100 and math.abs(ey - py) < 0.55
+				and line_ok3(n, px, pz, py, ex, ez, 0.25, avoid, ey)
+			local cost = math.sqrt(distance) + (direct and 0 or 10) + math.abs(ex - x) + math.abs(ez - z)
+			if not best or priority < best_priority or priority == best_priority and cost < score then
+				best, score, best_priority = { x = x, y = y, z = z, entry = entry, neighbouring = neighbouring }, cost, priority
+			end
+		end
+	end
+	return best
+end
+function finish_chest_route(path, remaining, through, target)
+	local entry = target.chest_entry
+	if entry and remaining == 0 and not through then
+		local last = path and path[#path]
+		if not last or not last[3] or math.abs(last[3] - entry.y) > 0.12
+			or (last[1] - entry.x)^2 + (last[2] - entry.z)^2 > 0.12^2 then return {}, math.huge end
+		path[#path + 1] = {target.x, target.z, target.gy}
+	end
+	return path, remaining, through
+end
+function reach_mark(list, calculate)
+	if u16(MAPID) == 10000 then return list end
 	local n = nav_ready()
 	local px, py, pz = player_pos()
 	if not n or not px then return list end
@@ -7766,101 +8740,64 @@ function reach_mark(list)
 		ok, R = pcall(reach_big_get, n, px, py, pz)
 		if not ok or not R then return list end
 	else
-		ok, R = pcall(reach_region, n, px, py, pz)
+		ok, R = pcall(reach_region, n, px, py, pz, false, calculate)
 		if ok and R and R.truncated then n.reach_big = true pcall(reach_big_get, n, px, py, pz) end
 		if not ok or not R or R.truncated then return list end
 		-- a scrap of floor (lying in bed, standing on a table in a scene): no telling yet
 		if (R.count or 0) < 16 then return list end
 	end
+	local interaction_avoid
 	for _, it in ipairs(list) do
+		local sphere_on_level = it.final_sphere and DQ9_REALM_VINE.on_sphere_level(py)
+		if sphere_on_level then
+			-- The sphere's approach is on the upper floor, away from the floating model.
+			it.unreachable, it.away, it.level = nil, 0, nil
+		elseif it.palace_drop or it.chest and (n.grotto_tiles or n.generated) then
+			-- The Palace drop and the grotto worker handle these chest routes.
+			it.chest_spot, it.unreachable, it.away = nil, nil, 0
+		elseif route_interaction(it) and R.cells3 then
+			interaction_avoid = interaction_avoid or avoid_list(nil, nil, px, pz)
+			it.chest_spot = chest_approach(n, it, px, py, pz, R, interaction_avoid)
+			it.unreachable = not it.chest_spot or nil
+			it.away = it.unreachable and math.huge or 0
+		end
 		-- (an exit is a box at the map's edge you walk out through: it only has to be close to
 		-- where you can walk; one across a river is out of reach)
-		if not it.mark then
+		if not it.mark and not it.door_volume and not it.use_volume and not it.sparkle and not it.motion
+			and not it.palace_drop and not sphere_on_level and not (route_interaction(it) and R.cells3) then
 			local d = reach_near(R, it.x, it.z)
-			-- (the ship lies in the water: what matters is the shore by it)
-			if it.vehicle and it.wx then d = reach_near(R, it.wx, it.wz) end
 			-- (a big exit box, 15 steps wide out in a field: what matters is walking up to it, which
 			-- the flood notes when it is stopped at the box's edge; its middle can be far inside)
 			if d > 0.5 and it.kind == 0 and it.x0 and R.touched and R.touched[box_key(it)] then d = 0 end
-			-- (or close to the box's near side: out of Batsureg's cave the floor the map gives stops
-			-- short of the way out, with nothing at all in between)
-			if d > 4.0 and it.kind == 0 and it.x0 and it.x1 and it.z0 and it.z1 then
-				local bx, bz = math.max(it.x0, math.min(px, it.x1)), math.max(it.z0, math.min(pz, it.z1))
-				local d2 = reach_near(R, bx, bz, 8)
-				if d2 < 3.6 and #floor_heights(n, bx, bz) == 0 then d = d2 end
-			end
-			-- (someone behind a counter deeper than talking reach, the nun at Alltrades Abbey's inn
-			-- with a wall for a counter: what matters is the spot to talk from in front of it)
-			if d > REACH_TALK and d < 5 and it.obj and not it.monster and not it.boss and not it.kind then
-				local okc, ap = pcall(counter_approach, n, it.x, it.z, it.y0 or py, it.obj)
-				if okc and ap and reach_near(R, ap.x, ap.z) < 0.8 then d = math.min(d, REACH_TALK) end
-			end
 			it.away = d
 			it.unreachable = d > (it.kind == 0 and 4.0 or it.kind and REACH_DOOR or REACH_TALK) or nil
-			-- (things found out of reach by trying, put in by hand)
-			do
-				local fu = FORCE_UNREACH[(here_map_code() or ""):sub(1, 6) .. "|" .. string.format("%.1f", it.x) .. "|" .. string.format("%.1f", it.z)]
-				if not it.unreachable and fu and (fu == true or fu(px, py, pz)) then it.unreachable = true end
-			end
-			-- (a chest just across a wall from where you can walk, near enough as the crow flies: the
-			-- one in the walled garden under the Realm of the Mighty's ladder. Some spot you can walk
-			-- to near it, with no wall in between.)
-			if not it.unreachable and it.item and not it.kind and d > 0.05 then
-				local okc, clear = pcall(reach_clear_near, R, n, it.x, it.z, it.fy or py, REACH_TALK)
-				if okc and clear == false then it.unreachable = true end
+			-- A reachable tile under the prison staircase cannot enter its raised trigger.
+			if n.name == "C04A0600" and it.kind == 0 and it.id == 407
+				and math.abs(it.x - 1.598) < 0.02 and math.abs(it.z + 18.982) < 0.02
+				and not (R.touched and R.touched[box_key(it)])
+				and reach_near3(R, n, it.x, it.z, it.y0) == false then
+				it.unreachable = true
 			end
 			local iy = it.y0 and it.y1 and (it.y0 + it.y1) / 2 or it.fy
 			-- (not for exits: a stairway's exit box sits up at the top of its steps, above the floor
 			-- you walk up from)
-			if not it.unreachable and iy and it.kind ~= 0 and reach_near3(R, n, it.x, it.z, iy, it.item and it.gkind ~= 9) == false then it.unreachable = true end
+			if not it.unreachable and iy and it.kind ~= 0 and reach_near3(R, n, it.x, it.z, iy) == false then it.unreachable = true end
 			-- (but an exit far below or above where you stand, more than a flight of steps, as the cave
 			-- mouth under the ledge outside Tywll Cave's upper floor, is on another level)
 			-- (not one the mod knows a stairway leads to, "stairs down to ...": the flood does not
 			-- follow every flight of steps down)
 			-- (nor one the flood walked right up to: Gleeba's way out to the Djust Desert is down a long
 			-- slope, its box far below the square you start from)
-			-- (nor a hole in the floor, a box whose top comes up to where you stand: the three holes
-			-- you drop through in the Bowhole)
 			if not it.unreachable and it.kind == 0 and it.y0 and math.abs(it.y0 - py) > 4
 				and not (it.x0 and R.touched and R.touched[box_key(it)])
-				and not (it.y1 and it.y0 < py and it.y1 > py - 1.2)
 				and not (it.label or ""):find("^stairs") and not (it.label or ""):find("cave mouth on the ledge")
-				-- (its box can sit nearly two steps below the floor it stands on: the Realm of the
-				-- Mighty's lower way into Interior 3)
-				and reach_near3(R, n, it.x, it.z, it.y0, nil, 2.5) == false then
+				and reach_near3(R, n, it.x, it.z, it.y0) == false then
 				it.unreachable = true
 			end
-			-- (an exit whose box lies wholly below your feet, on the level beneath, with no floor you
-			-- can walk to at its height: Gittingham Palace's rampart passages seen from the raised
-			-- middle above them, said to be a step away)
-			if not it.unreachable and it.kind == 0 and it.y0 and it.y1 and py > it.y1 + 0.6
-				and not (it.x0 and R.touched and R.touched[box_key(it)])
-				and not (it.label or ""):find("^stairs")
-				and reach_near3(R, n, it.x, it.z, it.y0 + 0.5) == false then
-				it.unreachable = true
-			end
-			-- (found walkable by trying, put in by hand: the summit's stairwell down to Disc 7, its
-			-- floor sunk below the steps in front of it, that you walk straight down into)
-			if it.unreachable and FORCE_REACH[(here_map_code() or ""):sub(1, 6) .. "|" .. string.format("%.1f", it.x) .. "|" .. string.format("%.1f", it.z)] then
-				it.unreachable = nil
-				it.straight_in = true
-			end
-			-- (a hole you drop through, its sides walls on the map: Gittingham Palace's North level 2)
-			it.hole = nil
-			if it.unreachable and it.kind == 0 and hole_exit(it, px, py, pz) then it.unreachable, it.hole = nil, true end
 			it.level = it.unreachable and level_word(n, py, it.x, it.z, (it.kind ~= 0 or (it.y0 and math.abs(it.y0 - py) > 4)) and iy or nil) or nil
 		end
 	end
 	return list
-end
--- holes in the floor that you drop through, whose sides the map has as walls: you walk straight
--- off the edge into them (map code, then the exit's middle)
-HOLE_EXITS = { ["C04M05|0.8|5.2"] = true }
-function hole_exit(it, px, py, pz)
-	local c = here_map_code() or map_code() or ""
-	if not HOLE_EXITS[c:sub(1, 6) .. "|" .. string.format("%.1f", it.x) .. "|" .. string.format("%.1f", it.z)] then return false end
-	if not py or (it.y1 and py < it.y1 - 0.3) then return false end
-	return (it.x - px) ^ 2 + (it.z - pz) ^ 2 < 400
 end
 -- out of reach on a different level (from a castle's wall walk, the courtyard below): "lower down"
 -- or "higher up", when nothing at that spot is at about your height
@@ -7887,30 +8824,8 @@ end
 -- said when a thing on the list cannot be walked to from here
 -- How to get to something you cannot walk to, where that is known: the Heights of Loneliness'
 -- kitty litter chest is on a ledge reached only through the caves
--- Gittingham Palace's North part: the six chests are walled in, in the middle, open only on
--- the east side
-CHESTS_404 = "walled in, in the middle of the North part, and open only on its east side: the way in is from the East part, through its North door, or drop down to them through the hole in the floor of North level 2, up the stairs here"
-RAMPART_PASSAGE = "on the inner rampart, by the palace's raised middle, reached from the palace grounds' walkway in the middle; the outer rampart along the palace wall, where North level 2's door comes out, does not reach it, and nor do the ground or the raised middle. Another way into level 2's north side: from the ground, the passage into the west room off the palace grounds, then the stairs up to level 2 by the healing light"
-CHESTS_405 = "down in the hole in the middle, in the North part below: drop through the hole in the floor, in the exits list, to land among them"
-BOOK_405 = "across the hole from this west side, on the east side, and no way leads round: drop through the hole in the floor (exits list), land among the six chests below, walk out of their square on its east side, and take the stairs up to North level 2's east side; the book is beside the top"
 ITEM_NOTES = {
 	["D07M03|-16.5|-5.5"] = "reached through the first hole, into a cave, in the exits list",
-	["C04M05|5.3|0.1"] = BOOK_405,
-	["X04M04|27.8|-25.7"] = "on the walkway behind the railing, east: you reach it from L1's upper part, coming down the stairs from L2: down the ramp to the east, south to the ladder, up it, and south along the walkway",
-	["X04M00|0.0|-24.1"] = "behind the building with the two doors, on the far side of its back wall: the doorway behind the left door is only a small alcove that takes you into L1, and no way round reached it from this side when tried; it may be reached later, from behind",
-	["X04M00|13.2|-11.0"] = "in the walled garden at the foot of the long vine: climb down the long vine from the top, after L5",
-	["X04M00|31.1|-20.9"] = "the bottom of the long vine, in the walled garden: climb down it from the top, after L5",
-	["X04M00|17.5|-14.3"] = "in the walled garden at the bottom of the long vine (the ladder in the list): climb down it from the top, after L5; it holds a seed of life",
-	["C04M00|-11.4|-4.5"] = RAMPART_PASSAGE, ["C04M00|11.4|-4.5"] = RAMPART_PASSAGE,
-	["C04M07|0.0|-6.3"] = "on level 2's north side, which this middle walkway does not reach: out by the door out south onto the palace grounds' walkway, and from there along to the passage up on the east or west rampart, into level 2; that brings you onto the north side",
-	-- (North level 2's west door: the outer west rampart, which reaches only the roof chest)
-	["C04M05|-1.9|3.5"] = CHESTS_405, ["C04M05|-1.9|7.0"] = CHESTS_405, ["C04M05|0.0|5.7"] = CHESTS_405, ["C04M05|1.8|4.8"] = CHESTS_405,
-	["C04M04|-2.0|3.0"] = CHESTS_404,
-	["C04M04|-2.0|5.5"] = CHESTS_404,
-	["C04M04|0.0|3.0"] = CHESTS_404,
-	["C04M04|0.0|5.5"] = CHESTS_404,
-	["C04M04|2.0|3.0"] = CHESTS_404,
-	["C04M04|2.0|5.5"] = CHESTS_404,
 }
 function item_note(it)
 	local c = here_map_code() or map_code() or ""
@@ -7925,17 +8840,26 @@ function ladder_route_known(it)
 	if not px then return false end
 	local ty = it.y0 or it.fy
 	if not ty then return false end
-	-- (an exit's box starts below the floor at its door: Exterior 2's ways back into L6, their
-	-- floor a step and a half up from the bottom of the box)
-	if it.kind == 0 and it.y0 and it.y1 then ty = exit_floor_y(it) end
 	local k = string.format("%s|%.1f|%.1f|%d|%d|%d", here_code() or "", it.x, it.z, math.floor(px), math.floor(py), math.floor(pz))
-	if LADDER_OK_CACHE[k] == nil then
-		local ok, l = pcall(ladder_chain, ladders, it, ty, px, py, pz, on_ladder(px, py, pz))
-		LADDER_OK_CACHE[k] = (ok and l) and true or false
+	if LADDER_OK_CACHE[k] == nil and not (LADDER_LOOKUP and LADDER_LOOKUP.key == k) then
+		local mid = on_ladder(px, py, pz)
+		LADDER_LOOKUP = { key = k, item = it, code = here_code(), grotto = DQ9_GROTTO.current,
+			co = coroutine.create(function() return ladder_chain(ladders, it, ty, px, py, pz, mid) end) }
 	end
 	return LADDER_OK_CACHE[k]
 end
 -- a locked door inside the map close to something you cannot get to: it is most likely behind it
+function ladder_lookup_step()
+	local job = LADDER_LOOKUP
+	if not job then return end
+	if pending or fading() or in_battle() or job.code ~= here_code() or job.grotto ~= DQ9_GROTTO.current
+		or job.item ~= sel_item then LADDER_LOOKUP = nil return end
+	local ok, result = plan_resume(job.co)
+	if not ok or coroutine.status(job.co) == "dead" then
+		LADDER_LOOKUP = nil
+		LADDER_OK_CACHE[job.key] = ok and result ~= nil
+	end
+end
 function locked_door_by(it)
 	for _, d in ipairs(town_doors()) do
 		if (d.x - it.x) ^ 2 + (d.z - it.z) ^ 2 < 4.5 ^ 2 and gdoor_locked(d) then return d end
@@ -7969,21 +8893,700 @@ function reach_test_g()
 	return list, REACH, px, py, pz
 end
 
+-- Check geometry from the current position, from each learned landing to its
+-- outgoing warp, and from the return landing to the selected destination.
+function room_leg_reaches(n, x, y, z, gx, gy, gz, avoid)
+	if not n or n.nfloors == 0 or not y then return false end
+	local path, remaining = route_probe(n, x, y, z, gx, gz, gy, 0.3, true, avoid)
+	local last = path and path[#path]
+	if last then
+		return remaining <= 1.0 and (not gy or math.abs(last[3] - gy) <= 1.6)
+	end
+	return remaining <= 0.5 and (not gy or math.abs(y - gy) <= 1.6)
+end
+function room_exit_matches(exit, link)
+	local volume = exit.door_volume or exit
+	local y = volume.y0 and (volume.y0 + volume.y1) / 2 or exit.fy
+	return exit.id == link.id and (link.kind == nil or exit.kind == link.kind)
+		and y and math.abs(y - link.y) < 0.02
+		and math.abs(volume.x - link.x) < 0.02 and math.abs(volume.z - link.z) < 0.02
+end
+function room_live_warp(link, approach_only)
+	if link.from_room then
+		if u16(MAPID) ~= link.from_room then return end
+		for _, list in ipairs({doors(), town_doors()}) do
+			for _, d in ipairs(list) do
+				if room_exit_matches(d, link) and (approach_only or not gdoor_locked(d)) then return d end
+			end
+		end
+		-- The early cell escape changes rooms before the adjacent walk warp.
+		if link.from_room == 5701 and link.id == 5707 then
+			for _, region in ipairs(event_spots()) do
+				if region.prison_transfer and room_exit_matches(region, link) then return region end
+			end
+		end
+		return
+	end
+	if here_code() ~= link.from then return nil end
+	for _, d in ipairs(doors()) do
+		if d.id == link.id and math.abs(d.x - link.x) < 0.25 and math.abs(d.z - link.z) < 0.25
+			and not gdoor_locked(d) then return d end
+	end
+end
+function room_plan_link(plan, stage)
+	if plan.legs then return plan.legs[stage] end
+	if stage == 1 then return plan.first end
+	if stage == 2 then return plan.second end
+end
+function room_plan_in_destination(link)
+	return link and (link.from_room and u16(MAPID) == link.id or not link.from_room and here_code() == link.to)
+end
+function room_plan_arrived(link)
+	if not room_plan_in_destination(link) then return false end
+	local landing = link.landing
+	if not landing then return true end
+	local x, y, z = player_pos()
+	if not x then return nil end
+	local first = (x - landing.x)^2 + (z - landing.z)^2 <= 0.5^2
+	local alternate = landing.alternate
+	local second = alternate and (x - alternate.x)^2 + (z - alternate.z)^2 <= 0.5^2
+	if not first and not second then return false end
+	-- A door can spawn the hero above the measured standing surface.
+	-- Let the original field step settle the landing before continuing.
+	local actor = u32(PLAYER_PTR)
+	if inram(actor, 0xAE) and u16(actor + 0xAC) ~= 0 then return nil end
+	return first and math.abs(y - landing.y) <= 0.25 or second and math.abs(y - alternate.y) <= 0.25 or false
+end
+function room_plan_goal(plan)
+	local goal = plan.goal
+	if not plan.legs then return goal end
+	if plan.terminal then
+		local terminal = plan.terminal
+		-- The courtyard detour reaches the original key door after loading
+		-- the lower passage. Keep its verified stationary approach selectable.
+		local key_approach = terminal.from_room == 5707 and terminal.kind == 1
+		local current = room_live_warp(terminal, key_approach)
+		if not current then return end
+		if key_approach then
+			refresh_route_gate(current)
+			if current.locked and current.lock_key ~= 3 then return end
+		end
+		current.code = here_code()
+		return current
+	end
+	local furniture = goal.use_volume and (goal.gkind == 5 or goal.gkind == 8)
+	if goal.chest or goal.container or furniture then
+		if plan.palace_treasure then
+			-- The lower display copies and the six actual chest actions use
+			-- the same positions in the grid, with different floor heights.
+			local found
+			for _, item in ipairs(map_items()) do
+				if item.chest and math.abs(item.fy - 0.28) < 0.02
+					and math.abs(item.x - goal.x) < 0.22 and math.abs(item.z - goal.z) < 0.22 then
+					if found then return end
+					found = item
+				end
+			end
+			if found then found.code = here_code() end
+			return found
+		end
+		-- Returning to a room allocates fresh item records. Resolve the
+		-- same live prop by its native class and precise standing position.
+		local current
+		for _, item in ipairs(map_items()) do
+			if (goal.chest and item.chest or goal.container and item.container or furniture and item.use_volume)
+				and item.gkind == goal.gkind and (not goal.container or item.container_id == goal.container_id)
+				and item.x == goal.x and item.z == goal.z and item.fy == goal.fy then
+				if current then return end
+				current = item
+			end
+		end
+		if current then current.code = goal.code end
+		return current
+	end
+	if goal.kind ~= nil then
+		local volume = goal.door_volume or goal
+		local y = volume.y0 and (volume.y0 + volume.y1) / 2 or goal.fy
+		local current = y and room_live_warp({from_room = u16(MAPID), id = goal.id, x = volume.x, y = y, z = volume.z}, true)
+		if current then current.code = goal.code end
+		return current
+	end
+	if not goal.key then return end
+	for _, actor in ipairs(characters()) do
+		if actor.key == goal.key then
+			actor.code = goal.code
+			return actor
+		end
+	end
+end
+do
+local itinerary_catalog, gate_catalog, breakable_catalog
+local function valid_room(id)
+	return id and id > 0 and id <= 65535
+end
+local function valid_position(x, y, z)
+	return math.max(math.abs(x), math.abs(y), math.abs(z)) < 4096000
+end
+local function itinerary_legs(values, first, from)
+	local legs = {}
+	for at = first, #values, 4 do
+		local to, x, y, z = table.unpack(values, at, at + 3)
+		if to == from or not valid_room(to) or not valid_position(x, y, z) then return end
+		legs[#legs + 1] = {from_room = from, id = to, x = x / 4096, y = y / 4096, z = z / 4096}
+		from = to
+	end
+	return legs, from
+end
+local itinerary_locks = {}
+function native_room_itineraries(id)
+	if not itinerary_catalog then
+		itinerary_catalog, gate_catalog, breakable_catalog = {}, {}, {}
+		local file = io.open(DIR .. "dq9-access-room-routes.txt", "rb")
+		if not file then return end
+		local data = file:read(65537)
+		file:close()
+		local version = data and #data <= 65536 and data:match("^DQ9%-ROOM%-ROUTES ([12])[\r\n]")
+		if not version then return end
+		local landings = {}
+		for line in data:gmatch("[\r\n]+([^\r\n]+)") do
+			local linked = version == "2" and line:sub(1, 2) == "X "
+			-- A conditioned return ends at a verified landing for a local action.
+			local chest_return = version == "2" and line:sub(1, 2) == "C "
+			local returning = chest_return or version == "2" and line:sub(1, 2) == "T "
+			local record, open_flag, open_part, request = line, nil, nil, nil
+			if linked then
+				-- A verified alternate entry can reach the same room from
+				-- another side. Match the request separately from that entry.
+				local route, kind, x, y, z = record:match("^(X .+) !([01]) (%-?%d+) (%-?%d+) (%-?%d+)$")
+				if route and valid_position(tonumber(x), tonumber(y), tonumber(z)) then
+					record = route
+					request = {kind = tonumber(kind), x = tonumber(x) / 4096,
+						y = tonumber(y) / 4096, z = tonumber(z) / 4096}
+				end
+				end
+			if linked or returning then
+				local body, flag, part = record:match("^([XTC] .+) @(%d+)/(%d+)$")
+				if not body then body, flag = record:match("^([XTC] .+) @(%d+)$") end
+				if body then record, open_flag = body, math.tointeger(flag) or math.huge end
+				if part then open_part = math.tointeger(part) or math.huge end
+			end
+			local gate = version == "2" and line:sub(1, 2) == "G "
+			local actor_gate = version == "2" and line:sub(1, 2) == "P "
+			local lock = version == "2" and line:sub(1, 2) == "K "
+			local breakable = version == "2" and line:sub(1, 2) == "L "
+			local landing = version == "2" and line:sub(1, 2) == "J "
+			local values = {}
+			for value in ((linked or returning or gate or actor_gate or breakable or landing or lock) and record:sub(3) or record):gmatch("%S+") do
+				local prop = gate and #values == 2 and (value == "chest" or value == "cupboard" or value == "container")
+				local revision = breakable and #values == 1
+				local clearance = breakable and #values == 10 and (value == "warp" or value == "chest")
+				values[#values + 1] = (prop or revision or clearance) and value or math.tointeger(value) or math.huge
+			end
+			local room = values[1]
+			local head = linked and 8 or returning and 5 or 4
+			if landing and (#values == 8 or #values == 11) and valid_room(room) then
+				local to, x, y, z, ax, ay, az, bx, by, bz = table.unpack(values, 2)
+				if valid_room(to) and valid_position(x, y, z) and valid_position(ax, ay, az)
+					and (not bx or valid_position(bx, by, bz)) then
+					local key = table.concat(values, ":", 1, 5)
+					if landings[key] == nil then
+						-- A pair of original door actions can share one destination
+						-- room and still enter at independently verified positions.
+						landings[key] = {x = ax / 4096, y = ay / 4096, z = az / 4096,
+							alternate = bx and {x = bx / 4096, y = by / 4096, z = bz / 4096} or nil}
+					else landings[key] = false end
+				end
+			elseif lock and #values == 11 and valid_room(room) then
+				local story, flag, to, key, dx, dy, dz, wx, wy, wz = table.unpack(values, 2)
+				if story >= 101 and story < 3100 and flag >= 0 and flag < 1024 and key >= 1 and key <= #KEY_NAMES
+					and valid_room(to) and room ~= to and valid_position(dx, dy, dz) and valid_position(wx, wy, wz) then
+					local rules = itinerary_locks[room] or {}
+					rules[#rules + 1] = {story = story, flag = flag, key = key,
+						door = {from_room = room, id = to, kind = 1, x = dx / 4096, y = dy / 4096, z = dz / 4096},
+						warp = {x = wx / 4096, y = wy / 4096, z = wz / 4096}}
+					itinerary_locks[room] = rules
+				end
+			elseif breakable and (#values == 10 or #values == 11 and values[11] == "warp"
+				or #values == 15 and values[11] == "chest") and valid_room(room) then
+				local revision, id, x, y, z, blocker, bx, by, bz = table.unpack(values, 2, 10)
+				local alternate, ax, ay, az = table.unpack(values, 12)
+				if #revision % 28 == 0 and #revision <= 128 * 28 and revision:match("^%x+$")
+					and id >= 0 and id <= 65535 and blocker >= 0 and blocker <= 65535
+					and valid_position(x, y, z) and valid_position(bx, by, bz)
+					and (x ~= bx or y ~= by or z ~= bz) and (not alternate or alternate >= 0 and alternate <= 65535
+						and valid_position(ax, ay, az) and (ax ~= bx or ay ~= by or az ~= bz)) then
+					local rules = breakable_catalog[room] or {}
+					rules[#rules + 1] = {
+						revision = (revision:gsub("%x%x", function(pair) return string.char(tonumber(pair, 16)) end)),
+						target = #values == 10 and {id, x / 4096, y / 4096, z / 4096} or nil,
+						warp = #values == 11 and {id = id, kind = 0, x = x / 4096, y = y / 4096, z = z / 4096} or nil,
+						blocker = {blocker, bx / 4096, by / 4096, bz / 4096},
+						chest = alternate and {x = x / 4096, y = y / 4096, z = z / 4096} or nil,
+						alternate = alternate and {alternate, ax / 4096, ay / 4096, az / 4096} or nil,
+					}
+					breakable_catalog[room] = rules
+				end
+			elseif actor_gate and (#values == 7 or #values == 9) and valid_room(room) then
+				local part, to, x, y, z, actor, switch, complete = table.unpack(values, 2)
+				if valid_room(part) and valid_room(to) and valid_position(x, y, z)
+					and actor >= 1 and actor <= 255
+					and (not switch or switch >= 0 and switch < 1024 and complete >= 0 and complete < 1024) then
+					local rules = gate_catalog[room] or {}
+					rules[#rules + 1] = {part = part, use_actor = actor, switch = switch, complete = complete,
+						target = {id = to, kind = 0, x = x / 4096, y = y / 4096, z = z / 4096}}
+					gate_catalog[room] = rules
+				end
+			elseif gate and #values == 9 and valid_room(room) then
+				local part, to, x, y, z, dx, dy, dz = table.unpack(values, 2)
+				local chest = to == "chest"
+				local cupboard = to == "cupboard"
+				local container = to == "container"
+				local actor = type(to) == "number" and to < 0 and to >= -255
+				if valid_room(part) and (actor or chest or cupboard or container or valid_room(to))
+					and valid_position(x, y, z) and valid_position(dx, dy, dz) then
+					local rules = gate_catalog[room] or {}
+					rules[#rules + 1] = {part = part, actor = actor and -to or nil,
+						chest = chest, cupboard = cupboard, container = container,
+						target = {id = to, kind = 0, x = x / 4096, y = y / 4096, z = z / 4096},
+						door = {from_room = room, id = 0, kind = 1, x = dx / 4096, y = dy / 4096, z = dz / 4096}}
+					gate_catalog[room] = rules
+				end
+			elseif not gate and not actor_gate and not breakable and not landing and not lock
+				and #values >= 12 and (#values - head) % 4 == 0 and valid_room(room) then
+				-- A linked route can use one intermediate room before its terminal.
+				local trip, stop
+				local legs, last = itinerary_legs(values, head + 1, room)
+				if linked then
+					local terminal, story, to, kind, x, y, z = table.unpack(values, 2, 8)
+					if valid_room(terminal) and story >= 101 and story < 3100 and (not open_flag or open_flag < 1024)
+						and (not open_part or valid_room(open_part))
+						and valid_room(to) and (kind == 0 or kind == 1) and valid_position(x, y, z) then
+						stop = terminal
+						-- The last leg reaches the room with the verified exit.
+						-- It can return to a different landing in this same room.
+						if request then request.id = to end
+						trip = {story = story, open_flag = open_flag, open_part = open_part, request = request,
+								terminal = {from_room = terminal, id = to, kind = kind,
+							x = x / 4096, y = y / 4096, z = z / 4096}}
+					end
+				else
+					local story = returning and values[2]
+					local x, y, z = table.unpack(values, head - 2, head)
+					if valid_position(x, y, z) and (not story or story >= 101 and story < 3100)
+						and (not open_flag or open_flag < 1024) and (not open_part or valid_room(open_part)) then
+						stop, trip = room, {ax = x / 4096, ay = y / 4096, az = z / 4096,
+							story = story or nil, open_flag = open_flag, open_part = open_part, chest = chest_return or nil}
+					end
+				end
+				if legs and trip and last == stop then
+					local list = itinerary_catalog[room] or {}
+					trip.legs = legs
+					list[#list + 1] = trip
+					itinerary_catalog[room] = list
+				end
+			end
+		end
+		for _, trips in pairs(itinerary_catalog) do
+			for _, trip in ipairs(trips) do
+				for _, leg in ipairs(trip.legs) do
+					local key = table.concat({leg.from_room, leg.id, math.tointeger(leg.x * 4096),
+						math.tointeger(leg.y * 4096), math.tointeger(leg.z * 4096)}, ":")
+					leg.landing = landings[key] or nil
+				end
+			end
+		end
+	end
+	return itinerary_catalog[id]
+end
+local function scene_has_gate_part(n, part)
+	for i = 1, #n.scene_revision, 14 do
+		if string.unpack("<I2", n.scene_revision, i) == part then return true end
+	end
+end
+local function room_itinerary_story_matches(room, authored, current)
+	if authored == current then return true end
+	-- The Dourbridge shops keep the same entrances and original key flag.
+	-- Each leg still uses the live door and checks the current collision.
+	if authored == 801 and (room == 1800 or room == 1805) then return current >= 801 and current <= 1909 end
+	-- The Heights route through the Mountain Hut uses the original
+	-- outdoor transitions. Both legs must exist on the current board.
+	if authored == 801 and room == 20012 then return current >= 801 and current < 2000 end
+	-- The Realm basement keeps the same three stair landings on later boards.
+	if authored == 1701 and room == 4405 then return current >= 1701 and current < 2000 end
+	-- The same upper summit links and arrival poses passed on these three
+	-- original boards. Keep one route row per verified connection.
+	if authored == 1702 and (room == 4422 or room == 4423) then
+		return current == 1703 or current == 1902
+	end
+	if authored ~= 1406 then return false end
+	-- These courtyard boards use the same original shield-off placements.
+	-- The individual trips still require their saved flag and clear opening.
+	if room == 5700 then return current == 1501 or current == 1901 or current == 1902 end
+	-- The prison retains its saved-open doors and Ultimate Key actions after the rescue.
+	return (room == 5701 or room == 5707) and current > authored and current < 2000
+end
+-- The right workshop door lands in a yard separated from the street.
+-- For the well, cross the workshop and resume from its left street exit.
+function bloomingdale_well_itinerary(n, goal)
+	if n.name ~= "M09A0000" or u16(MAPID) ~= 1900
+		or not room_exit_matches(goal, {id = 1914, kind = 1, x = 29.115, y = 0, z = -11.377}) then return end
+	return {ax = -4.92, ay = -1.36, az = 12.28, legs = {
+		{from_room = 1900, id = 1902, kind = 1, x = -0.429, y = -0.846, z = 8.748,
+			landing = {x = 4.87, y = 0.065, z = -1}},
+		{from_room = 1902, id = 1900, kind = 0, x = -7.623, y = -0.196, z = -1.168,
+			landing = {x = -4.92, y = -1.287, z = 12.28}},
+	}}
+end
+-- Both lower passages start on the courtyard below the exterior terrace.
+-- Reuse the verified first three legs of the Palace exterior chest circuit.
+function palace_lower_passage_itinerary(n, goal)
+	if n.name ~= "C04A0000" or goal.kind ~= 0 or goal.id ~= 406 or not goal.y0 or not goal.y1 then return end
+	local story = story_now()
+	for _, trip in ipairs(native_room_itineraries(400) or {}) do
+		if trip.chest and trip.story == story then
+			local terrace, descent, courtyard = table.unpack(trip.legs, 1, 3)
+			if terrace.id == 407 and terrace.x > 10 and descent and descent.id == 406
+				and courtyard and courtyard.id == 400 and courtyard.x < 0
+				and terrace.landing and descent.landing and courtyard.landing then
+				return {story = story, legs = {terrace, descent, courtyard},
+					terminal = {from_room = 400, id = goal.id, kind = 0,
+						x = goal.x, y = (goal.y0 + goal.y1) / 2, z = goal.z}}
+			end
+		end
+	end
+end
+function room_itinerary_available(trip, n, goal)
+	local terminal = trip.terminal
+	return (not trip.chest or goal.chest)
+		and (not terminal or not goal.locked and room_exit_matches(goal, trip.request or terminal))
+		and (not trip.story or room_itinerary_story_matches(trip.legs[1].from_room, trip.story, story_now()))
+		and (not trip.open_flag or flag_bit(STORY_BASE + 0x8C, trip.open_flag))
+		and (not trip.open_part or n.scene_revision and not scene_has_gate_part(n, trip.open_part))
+end
+-- A missing story flag can be resolved only at its exact verified door.
+-- The walk-on record designates the same opening when it shares a native landing.
+function room_itinerary_unlock(trip, n, goal)
+	if not trip.open_flag or goal.locked or trip.chest and not goal.chest
+		or trip.terminal and not room_exit_matches(goal, trip.request or trip.terminal)
+		or not room_itinerary_story_matches(trip.legs[1].from_room, trip.story, story_now())
+		or flag_bit(STORY_BASE + 0x8C, trip.open_flag)
+		or trip.open_part and (not n.scene_revision or scene_has_gate_part(n, trip.open_part)) then return end
+	local stage, rule
+	for i, leg in ipairs(trip.legs) do
+		for _, entry in ipairs(itinerary_locks[leg.from_room] or {}) do
+			local door, warp = entry.door, entry.warp
+			if entry.story == trip.story and entry.flag == trip.open_flag and door.id == leg.id
+				and (door.x == leg.x and door.y == leg.y and door.z == leg.z
+					or warp.x == leg.x and warp.y == leg.y and warp.z == leg.z) then
+				if rule then return end
+				stage, rule = i, entry
+			end
+		end
+	end
+	return stage, rule
+end
+local function room_key_action(rule)
+	local door = room_live_warp(rule.door, true)
+	if not door then return end
+	refresh_route_gate(door)
+	if not door.locked or door.lock_key ~= rule.key or not door.door_volume then return end
+	local _, paths = motion_links_for(u16(MAPID), door.id, door.door_volume.marker, true, true)
+	if not paths then return end
+	local action, volume = {}, {}
+	for key, value in pairs(door) do action[key] = value end
+	for key, value in pairs(door.door_volume) do volume[key] = value end
+	volume.verified_walks, action.door_volume, action.route_key_gate = paths, volume, rule
+	if u16(MAPID) == 1800 and door.id == 1805 then
+		-- The measured route begins beside the lower shop exit. Other
+		-- town approaches can safely join the verified walkway farther on.
+		volume.join_measured_suffix = true
+	end
+	return action
+end
+function room_itinerary_door(plan, stage)
+	local leg = room_plan_link(plan, stage)
+	if not leg then return end
+	local rule = plan.unlock_stage == stage and plan.unlock
+	if rule and not flag_bit(STORY_BASE + 0x8C, rule.flag) then return room_key_action(rule) end
+	return room_live_warp(leg)
+end
+function room_selected_key_action(item)
+	if not item.locked or item.route_key_gate then return end
+	local room = u16(MAPID)
+	native_room_itineraries(room)
+	for _, rule in ipairs(itinerary_locks[room] or {}) do
+		local warp = rule.warp
+		if room_itinerary_story_matches(room, rule.story, story_now()) and item.id == rule.door.id
+			and (room_exit_matches(item, rule.door) or not item.door_volume and room_exit_matches(item,
+				{id = item.id, x = warp.x, y = warp.y, z = warp.z}))
+			and not flag_bit(STORY_BASE + 0x8C, rule.flag) then
+			return room_key_action(rule)
+		end
+	end
+end
+function native_same_room_gate_open(n, door, components)
+	if not n or not n.scene_revision or not door.same_room_door or not door.fy then return false end
+	local room = u16(MAPID)
+	native_room_itineraries(room)
+	local known
+	for _, rule in ipairs(gate_catalog[room] or {}) do
+		local marker = rule.door
+		if marker and math.abs(marker.x - door.x) < 0.002 and math.abs(marker.y - door.fy) < 0.002
+			and math.abs(marker.z - door.z) < 0.002 then
+			-- Two action records can share one physical panel. An
+			-- opposite-side marker can retain its old lock after opening.
+			if components and components[rule.part] or not components and scene_has_gate_part(n, rule.part) then
+				return false, true
+			end
+			known = true
+		end
+	end
+	return known or false, known
+end
+local function matches_breakable(item, pose)
+	return item.container and item.container_id == pose[1]
+		and item.x == pose[2] and item.fy == pose[3] and item.z == pose[4]
+end
+function navigation_breakable_prerequisite(n, item)
+	if not n or not (item.container or item.chest or item.kind == 0) then return end
+	local room = u16(MAPID)
+	-- These two rooms have fixed terrain. Match the room and the exact
+	-- live container records before choosing the native action.
+	if room == 4417 and n.name == "X04A1700" and matches_breakable(item, {527, 5980 / 4096, 409 / 4096, -41492 / 4096}) then
+		local _, y = player_pos()
+		-- Descend to the pot floor before replacing the requested target with
+		-- its blocker, so continuing the ladder leg keeps the original target.
+		if y and y > 1.35 then return end
+		if selected_container(item.container) then return end
+		for _, option in ipairs(map_items()) do
+			if matches_breakable(option, {528, 5980 / 4096, 409 / 4096, -39034 / 4096}) then return option end
+		end
+		return
+	end
+	if room == 4421 and n.name == "X04A2100" and matches_breakable(item, {533, 14622 / 4096, 327 / 4096, 19415 / 4096}) then
+		if selected_container(item.container) then return end
+		for _, option in ipairs(map_items()) do
+			if matches_breakable(option, {532, 12165 / 4096, 327 / 4096, 21053 / 4096}) then return option end
+		end
+		return
+	end
+	if room == 4418 and n.name == "X04A1800" and item.container then
+		local west_pot = {529, 19537 / 4096, 409 / 4096, -38830 / 4096}
+		local back_pot = {530, 22814 / 4096, 409 / 4096, -40427 / 4096}
+		local front_pot = {531, 22814 / 4096, 409 / 4096, -38010 / 4096}
+		if matches_breakable(item, back_pot) or matches_breakable(item, front_pot) then
+			if selected_container(item.container) then return end
+			local x, y, z = player_pos()
+			-- Landing from the ladder reaches the west side. The native pot
+			-- selection there remains usable from the west pot's opening stop.
+			local west = x and z < -9.05 and (y > 1.2 or x < 4.18)
+			local blocker = west and west_pot or matches_breakable(item, back_pot) and front_pot
+			if not blocker then return end
+			for _, option in ipairs(map_items()) do
+				if matches_breakable(option, blocker) then return option end
+			end
+			return
+		end
+	end
+	if not n.scene_revision then return end
+	native_room_itineraries(room)
+
+	if room == 4413 and matches_breakable(item, {524, -32808 / 4096, 16793 / 4096, -185794 / 4096})
+		and not scene_has_gate_part(n, 7) then
+		-- Once the east panel opens, either surviving neighbor still
+		-- blocks the middle pot's original action approach.
+		local side
+		for _, option in ipairs(map_items()) do
+			if matches_breakable(option, {526, -31989 / 4096, 16793 / 4096, -182108 / 4096}) then return option end
+			if matches_breakable(option, {525, -29532 / 4096, 16793 / 4096, -185794 / 4096}) then side = option end
+		end
+		return side
+	end
+	local choices = breakable_catalog[room]
+	if not choices then return end
+	local visible
+	for _, rule in ipairs(choices) do
+		local chest = rule.chest
+		if n.scene_revision == rule.revision and (rule.warp and room_exit_matches(item, rule.warp)
+			or rule.target and matches_breakable(item, rule.target)
+			or chest and item.chest and item.x == chest.x and item.fy == chest.y and item.z == chest.z) then
+			if item.container and selected_container(item.container) then return end
+			-- A solved or unspawned object is absent from the intact records.
+			-- The pose and ID distinguish nearby copies of the same model.
+			visible = visible or map_items()
+			local blocker, alternate
+			for _, option in ipairs(visible) do
+				if matches_breakable(option, rule.blocker) then
+					if not rule.alternate then return option end
+					blocker = option
+				elseif rule.alternate and matches_breakable(option, rule.alternate) then
+					alternate = option
+				end
+			end
+			-- Either of the two original actions opens an approach.
+			-- Ask for the first pot only while both colliders remain.
+			if blocker and alternate then return blocker end
+		end
+	end
+end
+function breakable_prerequisite_message(item)
+	return "Break the " .. item.label .. " first."
+end
+function native_actor_prerequisite(n, item)
+	if not n or not n.scene_revision or item.kind ~= 0 then return end
+	local room = u16(MAPID)
+	if room == 2300 and (story_now() ~= 1401
+		or not door_cond(0x40000) or door_cond(0x40001)) then return end
+	-- This encounter advances the story. A later native phase opens the summit.
+	if room == 8612 and story_now() ~= 1401 then return end
+	native_room_itineraries(room)
+	-- These routes use an authored action to remove a physical collider.
+	-- Automatic story event volumes stay traversable.
+	for _, rule in ipairs(gate_catalog[room] or {}) do
+		if rule.use_actor and room_exit_matches(item, rule.target) and scene_has_gate_part(n, rule.part)
+			and (not rule.switch or not (flag_bit(STORY_BASE + 0x8C, rule.switch)
+				or flag_bit(STORY_BASE + 0x8C, rule.complete))) then
+			for _, actor in ipairs(characters()) do
+				if actor.obj and actor.thing == (rule.switch ~= nil) and actor.fy then
+					local descriptor = u32(actor.obj + 0x0C)
+					if inram(descriptor, 0x1C) and u8(descriptor) == rule.use_actor then return actor end
+				end
+			end
+		end
+	end
+end
+function route_actor_prerequisite_message(actor)
+	if actor.thing then return "Examine the " .. actor.label .. " to continue." end
+	if u16(MAPID) == 8612 then return "Talk to " .. actor.label .. " to continue." end
+	return "Talk to " .. actor.label .. " to open the way."
+end
+function native_route_gate(n, item, try_door)
+	local cupboard = item.gkind == 5 and item.use_volume
+	if not n or not n.scene_revision or item.kind ~= 0 and (item.kind ~= nil
+		or not (item.obj or item.chest or item.container or cupboard) or item.monster) then return end
+	local room = u16(MAPID)
+	native_room_itineraries(room)
+	for _, rule in ipairs(gate_catalog[room] or {}) do
+		local matches
+		local target = rule.target
+		if rule.container then
+			matches = item.container and item.x == target.x and item.fy == target.y and item.z == target.z
+		elseif rule.chest then
+			matches = item.chest and item.fy and math.abs(item.fy - target.y) < 0.12
+				and math.abs(item.x - target.x) < 0.12 and math.abs(item.z - target.z) < 0.12
+		elseif rule.cupboard then
+			-- Cupboards use a live interaction volume. Match its authored centre
+			-- and height before routing to the physical blocking door.
+			matches = cupboard and item.fy and math.abs(item.fy - target.y) < 0.002
+				and math.abs(cupboard.x - target.x) < 0.002 and math.abs(cupboard.z - target.z) < 0.002
+		elseif rule.actor and item.obj then
+			local descriptor = u32(item.obj + 0x0C)
+			matches = inram(descriptor, 0x1C) and u8(descriptor) == rule.actor
+				and math.abs(s32(descriptor + 0x14) / 4096 - target.y) < 0.12
+				and math.abs(item.x - target.x) < 0.12 and math.abs(item.z - target.z) < 0.12
+		elseif not rule.actor and item.kind == 0 then
+			matches = room_exit_matches(item, rule.target)
+		end
+		if rule.door and matches and scene_has_gate_part(n, rule.part) then
+			local door = room_live_warp(rule.door, true)
+			if door and door.same_room_door then
+				if not try_door then return door end
+				local path = try_door(door, rule.part)
+				if path then return path end
+			end
+		end
+	end
+end
+end
+-- A closed panel can hide the only usable chest position. Let the planner
+-- find the known door approach even when the exact loot terminal is blocked.
+function allow_gate_approach(n, item, target)
+	if not target.approach_missing and (not route_interaction(item) or target.search_height or target.chest_search or target.hold_door) then return end
+	if native_route_gate(n, item) then target.gate_first = true end
+end
+
+function route_gate_message(gate)
+	local key = gate.lock_key and KEY_NAMES[gate.lock_key]
+	if key then return "The door opens with " .. key .. "." end
+	if gate.same_room_door and gate.id == 0 and u16(MAPID) == 5701 and story_now() >= 1406
+		and math.abs(gate.x + 15.861) < 0.02 and math.abs(gate.z - 10.2) < 0.02 then
+		return "The west door leads to the lower prison passage. Take the central door back to the prison, then use the main stairs to the courtyard."
+	end
+	if key then return "The door opens with " .. key .. "." end
+	if gate.locked then return "The way is blocked by a locked door." end
+	return "Open the door to continue."
+end
+do
+local regional_links
+function regional_links_here(id)
+	if not regional_links then
+		regional_links = {}
+		local file = io.open(DIR .. "dq9-access-regional-links.txt", "rb")
+		if not file then return end
+		local data = file:read(4097)
+		file:close()
+		if not data or #data > 4096 or not data:match("^DQ9%-REGIONAL%-LINKS 1[\r\n]") then return end
+		for line in data:gmatch("[\r\n]+([^\r\n]+)") do
+			local values = {}
+			for value in line:gmatch("%S+") do values[#values + 1] = tonumber(value) or math.huge end
+			local origin, via, x, z, next_x, next_z, ax, ay, az = table.unpack(values)
+			if #values == 9 and origin ~= via and origin % 1 == 0 and via % 1 == 0
+				and origin >= 20000 and origin < 20100 and via >= 20000 and via < 20100
+				and math.max(math.abs(x), math.abs(z), math.abs(next_x), math.abs(next_z),
+					math.abs(ax), math.abs(ay), math.abs(az)) < 2000 then
+				local a, b = ("F%02dM0000#%d"):format(origin - 20000, origin), ("F%02dM0000#%d"):format(via - 20000, via)
+				local list = regional_links[origin] or {}
+				regional_links[origin] = list
+				list[#list + 1] = { first = {from = a, to = b, id = via, x = x, z = z},
+					second = {from = b, to = a, id = origin, x = next_x, z = next_z}, ax = ax, ay = ay, az = az }
+			end
+		end
+	end
+	return regional_links[id]
+end
+end
+function room_detour(it, x, y, z)
+	local links = ROOM_WARPS
+	local code = here_code()
+	local n = nav_ready()
+	if not links or not n or n.generated or not y or it.obj or it.chest or it.container or it.locked or it.not_yet
+		or not code or not it.code or code:sub(1, 3) ~= it.code:sub(1, 3) then return nil end
+	local tested = 0
+	for i = #links, 1, -1 do
+		local a = links[i]
+		if a.from == code then
+			local door = room_live_warp(a)
+			for j = #links, 1, -1 do
+				local b = links[j]
+				if door and a.to == b.from and b.to == it.code and a.asset and b.asset then
+					tested = tested + 1
+					if tested > 6 then return nil end
+					local detour = nav_cache and nav_cache[a.asset] or nav_build(a.asset)
+					local arrival = nav_cache and nav_cache[b.asset] or nav_build(b.asset)
+					if room_leg_reaches(n, x, y, z, door.x, door.y0, door.z, avoid_list(door.x, door.z, x, z))
+						and room_leg_reaches(detour, a.ax, a.ay, a.az, b.x, nil, b.z)
+						and room_leg_reaches(arrival, b.ax, b.ay, b.az, it.x, it.y0 or it.fy, it.z) then
+						return door, { first = a, second = b, goal = it, stage = 1, started = frame }
+					end
+				end
+			end
+		end
+	end
+end
 local walk = nil
 function walk_g() return walk end
-local function stop_walk(msg)
-	-- (stuck just as a battle starts: the screen freezes for the battle and the walk thinks it is
-	-- stuck. If a battle does come in the next moment, carry on after it.)
-	if msg and msg:find("^As close") and walk and walk.item and not walk.monster and (frame - walk.start) > 60 then
-		walk_resume = { it = walk.item, code = walk.code, frame = frame }
+local function stop_walk(msg, room_transition)
+	if msg == "Stopped." then walk_resume = nil end
+	if msg and FOLLOW_PLAYER then
+		if msg == "Stopped." then msg = "Stopped following " .. FOLLOW_PLAYER.player.label .. "." end
+		FOLLOW_PLAYER = nil
 	end
-	walk = nil
-	if msg and (msg:find("^Arrived") or msg:find("^In front of")) and sound and not FOLLOW then pcall(sound.play, "chime", 0, 0, -0.5, 0.8) end
+	walk, WALK_PREPARE = nil, nil
+	if not room_transition then ROOM_WALK = nil end
+	if msg and (msg:find("^Arrived") or msg:find("^In front of")) and sound then play_cue("chime", cue_level("arrival"), 0, 0, -0.5, 0.8) end
 	if msg then say(msg, true) end
 end
 dq9_debug = function() return walk end
-STOP_WALK = stop_walk
-WALK_ITEM_KEY = function() return walk and walk.item and walk.item.key end
 -- Shopkeepers and innkeepers stand behind a counter: a raised top between two walls. Walking
 -- up behind them is the wrong side ("check in over the counter"), so for a person with a counter
 -- right next to them, go to the other side of it and face them across it. Of the two sides the
@@ -7993,6 +9596,28 @@ WALK_ITEM_KEY = function() return walk and walk.item and walk.item.key end
 -- 0x50, then the box's far x, far z, near x, near z). Its middle, or the nearest clear spot in it.
 function zone_box(o)
 	local r = u32(o + 0x0C)
+	if inram(r, 0x44) then
+		-- The native action selector follows these live records when it
+		-- resolves a marked place to talk or examine from.
+		local node = u32(r + 0x40)
+		local x, z = s32(o + 0x24) / 4096, s32(o + 0x2C) / 4096
+		local best, distance
+		for _ = 1, 32 do
+			if not inram(node, 0x18) then break end
+			local x1, z1 = s32(node + 4) / 4096, s32(node + 8) / 4096
+			local x0, z0 = s32(node + 0x0C) / 4096, s32(node + 0x10) / 4096
+			if x1 > x0 and z1 > z0 and x1 - x0 < 8 and z1 - z0 < 8 then
+				local dx = x - math.max(x0, math.min(x, x1))
+				local dz = z - math.max(z0, math.min(z, z1))
+				local gap = dx * dx + dz * dz
+				if gap < 9 and (not distance or gap < distance) then
+					best, distance = {x0, z0, x1, z1}, gap
+				end
+			end
+			node = u32(node + 0x14)
+		end
+		if best then return table.unpack(best) end
+	end
 	if not inram(r - 0x20, 0x40) or u32(r - 0x18) ~= 0x50 then return nil end
 	local x1, z1, x0, z0 = s32(r - 0x14) / 4096, s32(r - 0x10) / 4096, s32(r - 0x0C) / 4096, s32(r - 0x08) / 4096
 	if not (x1 > x0 and z1 > z0 and x1 - x0 < 8 and z1 - z0 < 8) then return nil end
@@ -8012,32 +9637,40 @@ TALK_ZONES = {[100]={{-1.72,4.36,-0.82,5.46}}, [104]={{-3.94,-0.2,-2.84,1},{-3.5
 -- scripts, <SHOP=..>, <INN>, <CHURCH>, <BANK>), at the spots they stand on (map id -> {x, z, what}).
 SERVICE_SPOTS = {[100]={{-11.13,4.95,"armour shop"}}, [104]={{-3.63,-1.35,"weapon shop"}}, [105]={{-1.62,-0.87,"armour shop"},{-1.86,0.38,"armour shop"}}, [107]={{0.99,3.03,"armour shop"},{1.02,3.61,"armour shop"},{1.67,4.49,"armour shop"}}, [108]={{1.02,-0.16,"item shop"}}, [109]={{0.17,-3.54,"church services"}}, [200]={{11.7,20.72,"armour shop"},{7.98,16.99,"weapon shop"},{1.9,10.4,"item shop"}}, [211]={{-3.08,-1.19,"inn"}}, [216]={{0,-2.15,"church services"}}, [219]={{4.35,3.68,"church services"}}, [406]={{1.73,-17.36,"church services"}}, [1102]={{-1.66,-1.81,"inn"}}, [1103]={{1.46,0.78,"weapon shop"}}, [1105]={{-1.04,-1.63,"inn"}}, [1106]={{0,-4.6,"church services"},{0,-3.47,"church services"}}, [1200]={{-10.39,-7.38,"shop"}}, [1202]={{0,-1.36,"church services"}}, [1203]={{2.06,4.19,"shop"},{-3.7,-0.02,"inn"}}, [1300]={{16.38,-7.96,"item shop"}}, [1301]={{5.95,4.34,"inn"}}, [1306]={{1.91,2.04,"armour shop"},{-1.89,2.04,"weapon shop"}}, [1307]={{0,-3.3,"church services"}}, [1500]={{11.35,16.33,"item shop"}}, [1501]={{1.54,5.47,"inn"},{-1.95,-3.57,"inn"},{-1.79,-0.94,"inn"},{-1.5,1.45,"inn"},{1.65,0.71,"inn"},{-0.4,1.84,"inn"}}, [1503]={{-1.14,-2.72,"item shop"}}, [1504]={{-0.26,-2.56,"weapon and armour shop"}}, [1506]={{0.04,-2.32,"church services"}}, [1800]={{-11.08,-9.93,"weapon and armour shop"},{-4.79,-13.48,"church services"},{11.5,21.31,"item shop"},{10.4,21.31,"item shop"}}, [1806]={{1.88,4.12,"inn"}}, [1808]={{-0.02,-1.4,"shop"}}, [1900]={{26.95,17.3,"item shop"},{-8.03,1.9,"weapon shop"},{-15.8,16.19,"armour shop"}}, [1902]={{3.09,-2.98,"armour shop"}}, [1903]={{0,-5.35,"church services"}}, [2001]={{7.82,0.43,"weapon shop"},{-8.85,-0.08,"armour shop"}}, [2002]={{4.17,3.66,"inn"}}, [2005]={{-0.09,-4.34,"church services"},{-3.65,0.3,"item shop"}}, [2100]={{3.93,26.9,"shop"}}, [2104]={{0.01,-27.78,"church services"}}, [2202]={{-0.62,3.53,"armour shop"},{-1.44,-4.28,"weapon shop"}}, [2203]={{0.69,-2.73,"item shop"}}, [2205]={{0,-4,"church services"}}, [2305]={{-0.05,-3.7,"item shop"}}, [2306]={{-2.67,-2.16,"weapon shop"}}, [2307]={{-1.76,-1.76,"armour shop"}}, [2309]={{0.03,-1.22,"church services"}}, [4106]={{0.07,-19.33,"church services"}}, [4201]={{-12.33,-0.57,"church services"}}, [4202]={{-2.98,-1.09,"inn"},{-0.56,17.85,"shop"},{1.91,7.41,"shop"}}, [4506]={{0,-19.5,"church services"}}, [5700]={{-6.21,7.06,"church services"},{-9.93,2.15,"item shop"}}, [5800]={{6.91,-2.16,"shop"}}, [5801]={{-3.87,-0.56,"shop"},{3.03,-1.72,"church services"},{0.19,1.66,"inn"}}, [15800]={{5.81,-4.7,"item shop"}}, [50101]={{5.63,5.4,"bank"}}, [50201]={{5.63,5.4,"bank"}}, [50301]={{5.63,5.4,"bank"}}, [50401]={{5.63,5.4,"bank"}}}
 function zone_from_table(o)
-	local list = TALK_ZONES[u16(MAPID)]
+	local map = u16(MAPID)
+	local list = TALK_ZONES[map]
 	if not list then return nil end
+	-- These rooms have overlapping interaction areas for objects and nearby
+	-- characters. Keep the authored actor ID attached to each area.
+	local owners = map == 7101 and {201, 202, 202} or map == 7105 and {10}
+	local identity = owners and u32(o + 0x0C)
+	if owners and not inram(identity, 1) then return nil end
+	local actor = identity and u8(identity)
 	local ox, oz = s32(o + 0x24) / 4096, s32(o + 0x2C) / 4096
-	-- (the talk box by a shop or inn counter is the shopkeeper's or innkeeper's, not that of
-	-- someone else near it: Glitzy, sitting in a booth in Porth Llaffan's inn, was given the
-	-- innkeeper's box over the way and walked to the wrong side of the room)
-	local spots = SERVICE_SPOTS[u16(MAPID)] or {}
-	local serves = false
-	for _, sp in ipairs(spots) do
-		if (sp[1] - ox) ^ 2 + (sp[2] - oz) ^ 2 < 1.0 then serves = true end
-	end
-	local function owned(b)
-		for _, sp in ipairs(spots) do
-			local nx, nz = math.max(b[1], math.min(sp[1], b[3])), math.max(b[2], math.min(sp[2], b[4]))
-			if (sp[1] - nx) ^ 2 + (sp[2] - nz) ^ 2 < 1.5 ^ 2 then return true end
-		end
-		return false
-	end
 	local best, bd = nil, 3.0 ^ 2
-	for _, b in ipairs(list) do
+	for index, b in ipairs(list) do
 		local nx, nz = math.max(b[1], math.min(ox, b[3])), math.max(b[2], math.min(oz, b[4]))
 		local d = (ox - nx) ^ 2 + (oz - nz) ^ 2
-		if d <= bd and (serves or d < 0.01 or not owned(b)) then best, bd = b, d end
+		if d <= bd and (not owners or owners[index] == actor) then best, bd = b, d end
 	end
-	if best then return best[1], best[2], best[3], best[4] end
-	return nil
+	if not best then return nil end
+	-- Old room data has boxes without actor IDs. A nearby actor must
+	-- never inherit a box the live selector publishes on someone else.
+	local owner = u32(o + 0x0C)
+	local height = s32(o + 0x28)
+	local count = u32(OBJ_COUNT)
+	for i = 0, (count <= 64 and count or 0) - 1 do
+		local peer = u32(OBJ_TABLE + 4 * i)
+		if peer ~= o and inram(peer, 0x30) and math.abs(s32(peer + 0x28) - height) < 2048 then
+			local descriptor = u32(peer + 0x0C)
+			if inram(descriptor, 1) and (not inram(owner, 1) or u8(descriptor) ~= u8(owner)) then
+				local x0, z0, x1, z1 = zone_box(peer)
+				if x0 and math.abs(x0 - best[1]) < 0.03 and math.abs(z0 - best[2]) < 0.03
+					and math.abs(x1 - best[3]) < 0.03 and math.abs(z1 - best[4]) < 0.03 then return nil end
+			end
+		end
+	end
+	return table.unpack(best)
 end
 function counter_zone(n, o, y)
 	if not o or not inram(o, 0x30) then return nil end
@@ -8045,12 +9678,16 @@ function counter_zone(n, o, y)
 	if not x0 then
 		-- each person is two objects in the same spot; the box can be on the other one
 		local ox, oz = s32(o + 0x24), s32(o + 0x2C)
+		local owner = u32(o + 0x0C)
 		local cnt = u32(OBJ_COUNT)
-		for i = 0, (cnt <= 64 and cnt or 0) - 1 do
+		for i = 0, (cnt <= 64 and inram(owner, 1) and cnt or 0) - 1 do
 			local q = u32(OBJ_TABLE + 4 * i)
 			if q ~= o and inram(q, 0x30) and math.abs(s32(q + 0x24) - ox) < 64 and math.abs(s32(q + 0x2C) - oz) < 64 then
-				x0, z0, x1, z1 = zone_box(q)
-				if x0 then break end
+				local descriptor = u32(q + 0x0C)
+				if inram(descriptor, 1) and u8(descriptor) == u8(owner) then
+					x0, z0, x1, z1 = zone_box(q)
+					if x0 then break end
+				end
 			end
 		end
 	end
@@ -8060,9 +9697,7 @@ function counter_zone(n, o, y)
 	-- the royal guard in Alltrades Abbey, not the far side of a counter: walk to them as usual)
 	do
 		local ox, oz = s32(o + 0x24) / 4096, s32(o + 0x2C) / 4096
-		-- (well inside it only: Bloomingdale's armour stall keeper stands on the very edge of
-		-- her box, which reaches out from her side of the stall; she sells from there)
-		if ox >= math.min(x0, x1) + 0.3 and ox <= math.max(x0, x1) - 0.3 and oz >= math.min(z0, z1) + 0.3 and oz <= math.max(z0, z1) - 0.3 then return nil end
+		if ox >= math.min(x0, x1) - 0.1 and ox <= math.max(x0, x1) + 0.1 and oz >= math.min(z0, z1) - 0.1 and oz <= math.max(z0, z1) + 0.1 then return nil end
 	end
 	local cx, cz = (x0 + x1) / 2, (z0 + z1) / 2
 	if not n then return { x = cx, z = cz } end
@@ -8074,9 +9709,9 @@ function counter_zone(n, o, y)
 	end end
 	return best or { x = cx, z = cz }
 end
-function counter_approach(n, x, z, y, o)
+function counter_approach(n, x, z, y, o, action)
 	if not n then return nil end
-	local zb = counter_zone(n, o, y)
+	local zb = counter_zone(n, action or o, y)
 	-- (a talk zone behind someone, the way they do not face, is the wrong side: Pavo, at the
 	-- end of the Quester's Rest counter, only says "......" from behind it; talk to him from
 	-- the front, the way he faces)
@@ -8090,6 +9725,7 @@ function counter_approach(n, x, z, y, o)
 			end
 		end
 	end
+	if zb then return zb end
 	local function level(px, pz, h)
 		for _, f in ipairs(floor_heights(n, px, pz)) do if math.abs(f - h) < 0.25 then return true end end
 		return false
@@ -8128,68 +9764,8 @@ function counter_approach(n, x, z, y, o)
 			end
 		end
 	end
-	-- (a talk zone with no counter between it and the person is in their room behind the
-	-- counter: the Upover innkeeper's zone lay among the beds behind him, and you stood at his
-	-- back. Then the counter found straight out from them is the right side.)
-	if zb then
-		local across = false
-		local dx, dz = zb.x - x, zb.z - z
-		local L = math.sqrt(dx * dx + dz * dz)
-		for k = 1, 12 do
-			local t = k / 13
-			if raised(x + dx * t, z + dz * t, y) or wall_between3(n, x, z, x + dx * t, z + dz * t, y + 0.3) then across = true break end
-		end
-		if across or not best or L < 0.8 then return zb end
-	end
 	if best then return best end
-	-- (no counter found: the spot straight out the way they face, on their own floor; the
-	-- Upover innkeeper, below the raised floor with the beds, was talked to from up there,
-	-- at his back)
-	local ffx, ffz = person_facing(o, x, z)
-	if ffx then
-		-- (a counter that is a wall, not a raised floor: go out past it to the first clear spot
-		-- beyond; the person's own place is given a step above their floor)
-		local first, blocked = nil, false
-		for t = 0.5, 3.2, 0.1 do
-			local fx, fz = x + ffx * t, z + ffz * t
-			local okl = false
-			for _, f in ipairs(floor_heights(n, fx, fz)) do if f <= y + 0.3 and f >= y - 1.6 then okl = true end end
-			local c = okl and clear_at3(n, fx, fz, y, 0.3)
-			if not c then
-				-- (a counter is right in front of them; something further off, with clear floor
-				-- between, is not one: Sterling in the Starflight Express' cab, with a pillar
-				-- two steps off, was walked to from behind the pillar)
-				-- (but a counter further off still is one when the floor between is theirs, not
-				-- yours: Upover's weapon shop keeper stands two steps back from his counter)
-				if t > 0.6 and t <= 1.7 then blocked = true
-				elseif not blocked then
-					if t <= 0.6 or (first and spot_reachable(n, first.x, first.z)) then break end
-					blocked = true
-				end
-			elseif blocked then
-				local gx, gz = x + ffx * (t + 0.3), z + ffz * (t + 0.3)
-				if clear_at3(n, gx, gz, y, 0.3) then return { x = gx, z = gz } end
-				return { x = fx, z = fz }
-			elseif not first and t >= 0.9 then
-				first = { x = fx, z = fz }
-			end
-		end
-		if first and not blocked then return first end
-	end
 	return talk_across(n, x, z, y, o)
-end
--- can you walk to that spot from where you are?
-function spot_reachable(n, ax, az)
-	local px, py, pz = player_pos()
-	if not px or not reach_region then return false end
-	local ok, R = pcall(reach_region, n, px, py, pz)
-	if not ok or not R or not R.cells then return false end
-	local C = REACH_CELL
-	local si, sj = math.floor(ax / C + 0.5), math.floor(az / C + 0.5)
-	for di = -1, 1 do for dj = -1, 1 do
-		if R.cells[reach_key(si + di, sj + dj)] then return true end
-	end end
-	return false
 end
 -- Which way a person faces: their turn is 4.12 fixed point radians, 0x10 bytes after their place
 -- (0 faces down the map, +z; a quarter turn faces +x). Shopkeepers face the side you talk to
@@ -8303,8 +9879,7 @@ function talk_across(n, x, z, y, o)
 		local cx, cz = math.cos(ang), math.sin(ang)
 		local facing_dot = ffx and (cx * ffx + cz * ffz) or 0
 		local t = 0.8
-		-- (out to 3: Upover's weapon shop keeper stands well back from his counter)
-		while t <= 3.0 do
+		while t <= 2.4 do
 			local ax, az = x + cx * t, z + cz * t
 			if clear_at3(n, ax, az, y, 0.3) and reachable(ax, az, 0) then
 				if facing_dot > 0.5 or crossing(ax, az) then
@@ -8460,10 +10035,2995 @@ function sign_front(n, it)
 	end
 	return nil
 end
-local function start_walk()
-	local it = sel_item
+-- These Observatory warps overlap lower floors. Target the stair surface
+-- measured at the native trigger and the approach at the foot of its ramp.
+function observatory_tree_stairs(n, it)
+	if it.kind ~= 0 then return nil end
+	if n.name == "X01A0100" and it.id == 4103 and math.abs(it.x + 8.226) < 0.4 and math.abs(it.z - 16.379) < 0.4 then
+		-- The trigger centre is on the edge of the walkable surface.
+		-- This point is on the ramp and inside the same native trigger.
+		local x, z = -8, 16
+		local h = floor_near(n, x, z, 13.88, 0.4)
+		if h and h >= it.y0 and h <= it.y1 then return x, z, h end
+	end
+	if n.name == "X01A0300" and it.id == 4104 and math.abs(it.x) < 0.4 and math.abs(it.z - 9.5) < 0.4 then
+		local z = it.z + 1.8
+		local h = floor_near(n, it.x, z, 10.15, 0.4)
+		if h then return it.x, z, h, true end
+	end
+end
+-- A selected route can use cached reachability to find a known detour. It
+-- starts its point search without waiting for a new full-map flood.
+function navigation_reach(it, n, x, y, z)
+	if not n then return end
+	it.unreachable, it.away, it.level = nil, nil, nil
+	if it.door_volume or it.use_volume or it.sparkle or it.motion or it.sea then return end -- the centre does not classify the approach
+	if observatory_tree_stairs(n, it) then return end
+	if route_interaction(it) then
+		it.chest_spot = nil
+		reach_mark({ it }, false)
+		return
+	end
+	local h = it.y0 or it.fy
+	if y and n.nfloors > 0 and (it.x - x)^2 + (it.z - z)^2 < 100
+		and (not h or math.abs(h - y) < 0.6)
+		and line_ok3(n, x, z, y, it.x, it.z, 0.45, avoid_list(it.x, it.z, x, z)) then
+		it.unreachable = nil
+		return
+	end
+	reach_mark({ it }, false)
+end
+
+-- Prepare the identical floor, collision and live-exclusion inputs for either route owner.
+function listed_interaction_point(it)
+	local nv = nav_ready()
+	local x, y, z = player_pos()
+	if not nv or not x then return end
+	local target = { x = it.x, z = it.z }
+	navigation_approach(nv, it, x, y, z, target)
+	return (target.search_height or target.chest_search) and target or nil
+end
+-- Only the mailbox remains on the field thread when the PC worker is active.
+do
+local tickets = {}
+local generations = setmetatable({}, { __mode = "k" })
+local waiting = setmetatable({}, { __mode = "k" })
+local field_generation, recent_route
+function nav_worker_context(ready)
+	if not access_routes then return end
+	local previous = field_generation
+	field_generation = access_routes.gate(ready)
+	if field_generation ~= previous then recent_route = nil end
+	for co, ticket in pairs(tickets) do
+		local live = (route and route.co == co) or (walk and walk.co == co)
+			or (BEACON and BEACON.co == co) or (ROUTE_PREPARE and ROUTE_PREPARE.co == co)
+			or (WALK_PREPARE and WALK_PREPARE.co == co)
+		if not field_generation or generations[co] ~= field_generation or not live then
+			access_routes.cancel(ticket)
+			tickets[co] = nil
+		end
+	end
+end
+function navigation_generation() return field_generation end
+function observe_nav_layout()
+	if not cur_code or pending or in_battle() or fading() or not navigation_controls_ready()
+		or access_routes and not navigation_generation() then return end
+	if refresh_nav_scene(true, true) and access_routes then
+		nav_worker_context(false)
+		nav_worker_context(true)
+	end
+end
+function navigation_coroutine(fn)
+	local co = coroutine.create(fn)
+	if access_routes then generations[co] = field_generation or false end
+	return co
+end
+local function worker_path(n, x, y, z, gx, gz, gy, exact, interaction, avoid, raw, trigger)
+	local co = coroutine.running()
+	local bytes, message = DQ9_NAV_REQUEST.snapshot(n, x, y, z, gx, gz, gy, exact, interaction,
+		avoid or {}, ladder_list(), not n.variant and WALLS_PASS[n.name] or nil, raw, trigger)
+	if not bytes then error(message, 0) end
+	-- Giving directions and then starting a walk from the same state should
+	-- consume the same waypoints. The serialized input includes live exclusions.
+	if not raw and recent_route and recent_route.bytes == bytes and recent_route.bake == n.bake
+		and recent_route.scale == n.bake_scale then
+		return DQ9_NAV_REQUEST.route(recent_route.result)
+	end
+	local ticket = access_routes.submit(bytes, n.bake, n.bake_scale, generations[co])
+	if not ticket then error("Route worker is unavailable or busy.", 0) end
+	tickets[co] = ticket
+	local ok, result = access_routes.poll(ticket)
+	while ok == nil do
+		coroutine.yield()
+		ok, result = access_routes.poll(ticket)
+	end
+	tickets[co] = nil
+	if not ok then error(result, 0) end
+	if not raw then recent_route = { bytes = bytes, bake = n.bake, scale = n.bake_scale, result = result } end
+	return DQ9_NAV_REQUEST.route(result)
+end
+function route_probe(n, x, y, z, gx, gz, gy, clear, floors, avoid, water)
+	if access_routes then
+		return worker_path(n, x, y, z, gx, gz, gy, nil, nil, avoid,
+			{ clear = clear, floors = floors, water = water })
+	end
+	if water then return plan_sailing_path(n, x, z, gx, gz, clear) end
+	return plan_path(n, x, y, z, gx, gz, gy, clear, floors, avoid)
+end
+-- A submitted point search can be polled even if a legacy job used the frame's slice.
+-- Setup coroutines still use the shared budget because they also run field queries.
+function navigation_resume(co, setup)
+	if access_routes then
+		local generation = generations[co]
+		-- A request can arrive between the game returning controls and the
+		-- field owner's next ready callback. Only unstarted setup may take
+		-- this first generation. Its caller still checks room and selection.
+		if setup and generation == false then
+			if not field_generation then
+				if not waiting[co] then
+					waiting[co] = true
+					local reason = access_route_wait_reason and access_route_wait_reason() or "native gate closed"
+					log_route_error(setup .. " waiting for admission", reason)
+				end
+				return true
+			end
+			generations[co] = field_generation
+		elseif not field_generation or generation ~= field_generation then
+			return false, "Route context changed."
+		end
+	end
+	if not setup and tickets[co] then return coroutine.resume(co) end
+	return plan_resume(co)
+end
+function log_route_error(stage, message)
+	local line = "route error, " .. stage .. ", " .. (here_code() or "unknown room") .. ": " .. tostring(message)
+	if sel_item and sel_item.label then line = line .. ", selected " .. sel_item.label end
+	if console and console.log then console.log(line) end
+end
+function navigation_failure(it, label, x, z)
+	-- The Wight Knight's pre-scene placement is visible from both entrances.
+	-- Entering on the lower landing and crossing the small door starts the event.
+	if it and u16(MAPID) == 7306 and story_now() == 306 and it.obj and math.abs(it.z + 1.45) < 0.12
+		and math.abs(it.x) < 0.12 and inram(it.obj, 0x10) then
+		local record = u32(it.obj + 0x0C)
+		if inram(record, 1) and u8(record) == 0 then
+			if z >= 12.39 and z <= 17 and math.abs(x) < 1.1 then
+				return "Walk straight ahead from the lower entrance through the small door to trigger Morag's scene."
+			end
+			return "Use the lower northern tower throne room door, then walk forward through the small door to trigger Morag's scene."
+		end
+	end
+	local px, py, pz = player_pos()
+	if it and it.x and it.z and px and (px - x)^2 + (pz - z)^2 < 0.24^2 then
+		local item = breakable_in_walk_path(it, px, py, pz, it.x - px, it.z - pz)
+		if item then return breakable_in_walk_message(item) end
+	end
+	return "No usable route to " .. label .. "."
+end
+local function measured_walk_tail(points, first, join, avoid)
+	local path = {join}
+	for i = first, #points do
+		local a, b = path[#path], points[i]
+		local samples = math.max(1, math.ceil(math.sqrt((b[1] - a[1])^2 + (b[2] - a[2])^2) / 0.24))
+		for j = 1, samples do
+			nav_checkpoint()
+			local t = j / samples
+			if in_avoid(avoid, a[1] + (b[1] - a[1]) * t, a[2] + (b[2] - a[2]) * t,
+				a[3] + (b[3] - a[3]) * t, 0.06) then return end
+		end
+		path[#path + 1] = b
+	end
+	return path
+end
+function measured_interaction_approach(n, item, px, py, pz)
+	if not n or not n.scene_revision or not item.fy then return end
+	local identity, height = item, item.fy
+	local loot = item.chest or item.container
+	local heights_pot_lane = item.container and n.name == "D07A0200"
+		and (item.container_id == 370 or item.container_id == 371 or item.container_id == 372)
+	if heights_pot_lane and item.container_id == 372 then
+		-- This return begins on the west side after pot 371 is broken.
+		-- Pot 370 still blocks the direct input to the front pot.
+		if px >= -14.30 then return end
+		local inner_intact, west_intact = false, false
+		for _, other in ipairs(map_items()) do
+			inner_intact = inner_intact or other.container_id == 370
+			west_intact = west_intact or other.container_id == 371
+		end
+		if not inner_intact or west_intact then return end
+	end
+	if not loot then
+		local action = item.action_obj or item.obj
+		if not inram(action, 0x10) then return end
+		local record = u32(action + 0x0C)
+		if not inram(record, 0x1C) then return end
+		identity = u8(record)
+		if item.thing or item.action_obj then height = s32(record + 0x14) / 4096 end
+	end
+	local _, walks = motion_links_for(u16(MAPID), identity)
+	local nearest, best, joinable, join_distance
+	-- The west cell wall blocks the apparent shortcut to this actor.
+	local west_cell_actor = identity == 246 and u16(MAPID) == 5701
+	local suite_guest = not loot and n.name and n.name:match("^R0[2-4]A0500$")
+	local summit_dragon = n.name == "D16A1200" and identity == 101
+	for _, walk in ipairs(walks or {}) do
+		local pose = walk.pose
+		if walk.layouts[n.scene_revision] and (not pose or math.abs(pose[1] - item.x) < 0.12
+			and math.abs(pose[2] - height) < 0.24 and math.abs(pose[3] - item.z) < 0.12) then
+			local start = walk.points[1]
+			local horizontal = (start[1] - px)^2 + (start[2] - pz)^2
+			-- A measured departure may be valid only from its original lane.
+			-- Keep the ordinary approach eligible elsewhere in the room.
+			local distance = horizontal + (start[3] - py)^2
+			-- Keep Greygnarl's measured approaches tied to their starting
+			-- lanes. Elsewhere use the current floor and the live talk area.
+			local radius = summit_dragon and 0.75 or walk.origin_radius
+			if not radius or horizontal <= radius^2 and math.abs(start[3] - py) < 0.24 then
+				if not nearest or distance < nearest then best, nearest = walk, distance end
+			elseif (suite_guest or west_cell_actor or heights_pot_lane) and (not join_distance or distance < join_distance) then
+				joinable, join_distance = walk, distance
+			end
+		end
+	end
+	best = best or joinable
+	if best then
+		local x, z, y = table.unpack(best.points[#best.points])
+		-- Match the narrow interaction landing qualified by the native loot
+		-- selector. The ordinary waypoint radius can stop on its far edge.
+		local margin = heights_pot_lane and item.container_id == 372 and 0.055 or loot and 0.10 or 0.24
+		return {x0 = x - margin, x1 = x + margin, z0 = z - margin, z1 = z + margin,
+			y0 = y - 0.16, y1 = y + 0.26, verified_walks = {best}, measured_item = item,
+			join_measured_start = not nearest, needs_measured_lane = west_cell_actor or heights_pot_lane}
+	end
+end
+-- These walks are measured with the game's movement solver and bound to the
+-- exact live warp and collision revision. A verified approach takes precedence
+-- because an ordinary geometric path can still fail in the native mover.
+function measured_warp_path(nv, x, y, z, trigger, avoid, connect)
+	local revision = trigger and trigger.key_action_scene == nv.scene_revision and trigger.key_action_revision
+		or nv.scene_revision
+	if not y or not nv.scene_revision then return end
+	local best, nearest, first, join
+	local starts = connect and {}
+	local function consider(points, i, p)
+		local d = (p[1] - x)^2 + (p[2] - z)^2
+		local height = math.abs(p[3] - y)
+		-- The recorded input already verified this footing at the landing.
+		local at_waypoint = d < 0.04^2 and height < 0.12 and not in_avoid(avoid, p[1], p[2], p[3], 0.06)
+		if d < (nearest or 0.24^2) and height < 0.24
+			and (at_waypoint or line_ok3(nv, x, z, y, p[1], p[2], 0.18, avoid, p[3])) then
+			best, nearest, first, join = points, d, i, p
+		end
+	end
+	if not starts and trigger.kind == 0 then
+		-- A qualified departure from this lane takes precedence over a
+		-- geometric shortcut to another approach's endpoint.
+		for _, walk in ipairs(trigger.verified_walks) do
+			local p, radius = walk.points[1], walk.origin_radius
+			if radius and (p[1] - x)^2 + (p[2] - z)^2 <= radius^2 and walk.layouts[revision] then
+				local last = walk.points[#walk.points]
+				if inside_route_trigger(trigger, last[1], last[3], last[2]) then
+					consider(walk.points, 2, p)
+				end
+			end
+		end
+		if best then
+			local path = measured_walk_tail(best, first, join, avoid)
+			if path then return path end
+			best, nearest, first, join = nil, nil, nil, nil
+		end
+	end
+	for _, walk in ipairs(trigger.verified_walks) do
+		local last = walk.points[#walk.points]
+		if walk.layouts[revision] and inside_route_trigger(trigger, last[1], last[3], last[2]) then
+			if walk.origin_radius then
+				-- This approach has native input proof from the opening
+				-- lane. A different starting area must use its own route.
+				local first_point = walk.points[1]
+				if starts and trigger.join_measured_start then
+					-- Join the qualified input where its original approach begins.
+					-- The live planner must reach that standing point first.
+					starts[#starts + 1] = {points = walk.points, distance = 0}
+				elseif not starts and (first_point[1] - x)^2 + (first_point[2] - z)^2 <= walk.origin_radius^2 then
+					consider(walk.points, 2, first_point)
+				end
+				goto next_walk
+			end
+			-- A nearby return landing can already reach the measured endpoint.
+			-- Avoid sending it across the map to the start of the recorded walk.
+			if not starts and trigger.kind == 0 and (last[1] - x)^2 + (last[2] - z)^2 < 2^2
+				and math.abs(last[3] - y) < 0.3
+				and line_ok3(nv, x, z, y, last[1], last[2], 0.24, avoid, last[3], nil, 0.12) then
+				return {last}
+			end
+			if starts and trigger.join_measured_suffix then
+				-- Rank the connector and the measured route still to walk.
+				-- Keep the last verified leg into the trigger.
+				local remaining = 0
+				for i = #walk.points - 1, 1, -1 do
+					local p, next_point = walk.points[i], walk.points[i + 1]
+					remaining = remaining + math.sqrt((next_point[1] - p[1])^2 + (next_point[2] - p[2])^2)
+					local distance = math.sqrt((p[1] - x)^2 + (p[2] - z)^2 + (p[3] - y)^2)
+					starts[#starts + 1] = {points = walk.points, index = i, distance = distance + remaining}
+				end
+			elseif starts then
+				local p = walk.points[1]
+				starts[#starts + 1] = {points = walk.points, distance = (p[1] - x)^2 + (p[2] - z)^2 + (p[3] - y)^2}
+			else
+				for i, p in ipairs(walk.points) do
+					nav_checkpoint()
+					consider(walk.points, i + 1, p)
+					local next_point = walk.points[i + 1]
+					if next_point then
+						local dx, dz = next_point[1] - p[1], next_point[2] - p[2]
+						local length2 = dx * dx + dz * dz
+						local t = length2 > 0 and ((x - p[1]) * dx + (z - p[2]) * dz) / length2
+						if t and t > 0 and t < 1 then
+							local hx, hz = p[1] + dx * t, p[2] + dz * t
+							if (hx - x)^2 + (hz - z)^2 < (nearest or 0.24^2) then
+								local h = floor_near(nv, hx, hz, p[3] + (next_point[3] - p[3]) * t, 0.1)
+								if h then consider(walk.points, i + 1, {hx, hz, h}) end
+							end
+						end
+					end
+				end
+			end
+		end
+		::next_walk::
+	end
+	if not starts then
+		return best and measured_walk_tail(best, first, join, avoid)
+	end
+	table.sort(starts, function(a, b) return a.distance < b.distance end)
+	for _, start in ipairs(starts) do
+		local index = start.index or 1
+		local p = start.points[index]
+		local tail = measured_walk_tail(start.points, index + 1, p, avoid)
+		if tail then
+			local path = connect(p)
+			if path then
+				for i = 2, #tail do path[#path + 1] = tail[i] end
+				return path
+			end
+		end
+	end
+end
+function actor_action_floor(n, actor, x, y, z)
+	-- A measured terminal starts with only its verified landing bounds.
+	-- Its final facing check resolves the live actor, after reaching that stop.
+	if not actor or not actor.actors or not y then return end
+	local estimate = y - 409 / 4096
+	if not inside_route_trigger(actor, x, estimate, z) then return end
+	local foot = floor_near(n, x, z, estimate, 0.23)
+	if foot and inside_route_trigger(actor, x, foot, z)
+		and route_actor_selected(actor, x, foot + 409 / 4096, z, route_actor_heading(actor, x, z)) then return foot end
+end
+
+function navigation_job(nv, x, y, z, target, target_x, target_z, detour_goal, following_itinerary)
+	if target.sailing then
+		local avoid = {}
+		return navigation_coroutine(function()
+			local departure = target.sail_start
+			return route_probe(nv, departure and departure.x or x, y, departure and departure.z or z,
+				target.x, target.z, nil, 0.7, false, avoid, true)
+		end), avoid
+	end
+	if target.actor_prerequisite then
+		target_x, target_z = target.actor_prerequisite.x, target.actor_prerequisite.z
+		detour_goal = nil
+	end
+	local view = { name = nv.name, wb = nv.wb, fb = nv.fb, bb = nv.bb, bounds = nv.bounds,
+		nfloors = nv.nfloors, generated = nv.generated, variant = nv.variant, directed_walls = nv.directed_walls,
+		grotto_tiles = nv.grotto_tiles, grotto_stair = nv.grotto_stair, py = y }
+	local interaction = target.interaction or target.grotto_boss
+	local panel = target.hold_door and detour_goal and detour_goal.same_room_door and detour_goal
+	local avoid
+	if target.well then avoid = avoid_list(target_x, target_z, x, z, target.well)
+	elseif interaction or panel then
+		-- Preserve the actual closed panel while allowing a route to its action.
+		local selected = target.chest
+		if target.route_trigger and target.route_trigger.chest then selected = nil end
+		avoid = avoid_list(nil, nil, x, z, nil, y, panel, selected)
+	else
+		local volume = target.route_trigger or target.measured_trigger
+		avoid = avoid_list(target_x, target_z, x, z, volume and volume.id)
+	end
+	for _, obstacle in ipairs(target.chest_neighbours or {}) do avoid[#avoid + 1] = obstacle end
+	for _, corner in ipairs(target.approach_avoid or {}) do
+		if not in_avoid({corner}, x, z, y, 0) then avoid[#avoid + 1] = corner end
+	end
+	local gx, gz = target.x, target.z
+	local gy = target.gy
+	local ladder_point = target.ladder_volume and target.ladder_volume.realm_entry
+		and realm_ladder_short_approach(target.ladder_volume, nv, x, y, z, avoid)
+	if ladder_point then
+		target.x, target.z, target.gy = table.unpack(ladder_point)
+		target.search_height = target.gy
+		return navigation_coroutine(function() return {ladder_point}, 0 end), avoid
+	end
+	if target.at_verified_door_landing then
+		return navigation_coroutine(function() return {{gx, gz, gy}}, 0 end), avoid
+	end
+	local exact = target.search_height or target.front_height or (target.trigger_point and target.approach_height)
+	local function direct_path(sx, sy, sz, ax, az, ay, exclusions, height, action, trigger)
+		if access_routes then
+			return worker_path(nv, sx, sy, sz, ax, az, ay, height, action, exclusions, nil, trigger)
+		end
+		return navigation_path(view, sx, sy, sz, ax, az, ay, exclusions, height, action, trigger)
+	end
+	local volume = detour_goal and detour_goal.door_volume
+	-- A supported westward departure clears the gallows contact before
+	-- the route climbs to this exact watchtower door.
+	local gallows_exit = nv.name == "S07A0000" and volume and detour_goal.id == 5702
+		and math.abs(volume.x + 2.008) < 0.02 and math.abs(volume.z + 25.488) < 0.02
+	-- The balcony's lower ladder releases the hero beside its collision edge.
+	local balcony_stair = nv.name == "X04A0100" and detour_goal
+		and detour_goal.kind == 0 and detour_goal.id == 4413
+	local departure_room = gallows_exit or balcony_stair or nv.name and nv.name:match("^R0[2-4]A0500$")
+	local measured_departure, departure_attempts = nil, 0
+	local function measured_departure_points()
+		if not departure_room or not nv.scene_revision then return end
+		if measured_departure == nil then
+			measured_departure = false
+			local _, walks = motion_links_for(u16(MAPID), "suite_departure")
+			local nearest = math.huge
+			for _, walk in ipairs(walks or {}) do
+				local p, radius = walk.points[1], walk.origin_radius
+				local distance = (p[1] - x)^2 + (p[2] - z)^2
+				if radius and distance <= radius^2 and distance < nearest and math.abs(p[3] - y) < 0.24
+					and walk.layouts[nv.scene_revision] then
+					measured_departure, nearest = walk.points, distance
+				end
+			end
+		end
+		return measured_departure
+	end
+	local function checked_departure(exclusions)
+		local points = measured_departure_points()
+		if not points then return end
+		local p = points[1]
+		if (p[1] - x)^2 + (p[2] - z)^2 > 0.04^2
+			and not line_ok3(nv, x, z, y, p[1], p[2], 0.18, exclusions, p[3]) then return end
+		return measured_walk_tail(points, 2, p, exclusions)
+	end
+	local function join_departure_paths(prefix, onward)
+		for _, p in ipairs(onward) do prefix[#prefix + 1] = p end
+		prefix.measured_departure = true
+		return prefix
+	end
+	local function path_after_departure(ax, az, ay, exclusions, height, action, trigger)
+		if departure_attempts >= 2 then return end
+		local prefix = checked_departure(exclusions)
+		if not prefix then return end
+		departure_attempts = departure_attempts + 1
+		local p = prefix[#prefix]
+		local onward, left, passage = direct_path(p[1], p[3], p[2], ax, az, ay, exclusions, height, action, trigger)
+		if left == 0 and not passage then return join_departure_paths(prefix, onward) end
+	end
+	local function plan(sx, sy, sz, ax, az, ay, exclusions, height, action, trigger)
+		local path, remaining, through = direct_path(sx, sy, sz, ax, az, ay, exclusions, height, action, trigger)
+		if (remaining > 0 or through) and sx == x and sy == y and sz == z then
+			local recovered = path_after_departure(ax, az, ay, exclusions, height, action, trigger)
+			if recovered then return recovered, 0 end
+		end
+		return path, remaining, through
+	end
+	local function measured_approach(goal, exclusions, door, sx, sy, sz, direct_only)
+		local measured = goal.measured_trigger
+		if not measured then return end
+		door = goal.prerequisite or door
+		if door and goal.measured_door then exclusions = avoid_list(door.x, door.z, sx, sz, door.id, sy, door) end
+		local checked = measured_warp_path(nv, sx, sy, sz, measured, exclusions)
+		if not checked and not direct_only then
+			checked = measured_warp_path(nv, sx, sy, sz, measured, exclusions, function(p)
+				local prefix, left = plan(sx, sy, sz, p[1], p[2], p[3], exclusions, p[3], true)
+				local landing = prefix[#prefix]
+				if left == 0 and landing and landing[3] and math.abs(landing[3] - p[3]) < 0.06
+					and (landing[1] - p[1])^2 + (landing[2] - p[2])^2 < 0.06^2 then
+					prefix[#prefix] = p
+					return prefix
+				end
+			end)
+		end
+		if checked and goal.well then
+			-- The verified walk ends at the supported rim. Keep the native
+			-- A-button interaction and its facing check at that stop.
+			local x, z, y = table.unpack(checked[#checked])
+			local distance = (x - goal.face[1])^2 + (z - goal.face[2])^2
+			if distance < 0.5^2 or distance > 1.5^2 then return end
+			goal.x, goal.z, goal.gy = x, z, y
+			goal.search_height, goal.approach_missing, goal.measured_walk = y, nil, true
+			return checked
+		end
+		if checked then
+			goal.route_trigger, goal.trigger_point, goal.measured_walk = measured, measured, true
+			goal.door, goal.stage, goal.front_height, goal.search_height, goal.approach_missing = nil, nil, nil, nil, nil
+			set_route_trigger_endpoint(goal, checked, 0)
+			if goal.measured_door then
+				goal.hold_door, goal.search_height, goal.door_action_volume = true, goal.approach_height, measured
+				goal.route_trigger, goal.trigger_point = nil, nil
+				goal.plan_avoid = exclusions
+			elseif measured.measured_item then
+				local item = measured.measured_item
+				local loot = item.chest or item.container
+				if not loot and nv.name and (nv.name == "D16A1200"
+					or nv.name:match("^R0[2-4]A0500$") or nv.name:match("^R0[1-4]A0300$")) then
+					-- Confirm the live talk action at the edge of the measured stop.
+					local actor = goal.actor_goal
+					local actors, index = actor and actor.actors, actor and actor.actor
+					if not actors then actors, index = field_actor_action_snapshot(item.action_obj or item.obj, measured) end
+					measured.actors, measured.actor, measured.require_selected = actors, index, actors ~= nil
+				end
+				goal.actor_goal, goal.obj, goal.face = not loot and measured or nil, nil, {item.x, item.z}
+				if loot then goal.search_height = goal.approach_height end
+				goal.square, goal.face8 = true, true
+				local action = loot and ". Press A." or item.thing and ". Press A to examine." or ". Press A to talk."
+				goal.face_msg = "In front of " .. item.label .. action
+			elseif goal.measured_portal or measured.kind == 1 and not measured.door_volume then
+				goal.exit, goal.doorlike = true, nil
+			end
+		end
+		return checked
+	end
+	local function measured_after_departure(goal, exclusions, door)
+		if not goal.measured_trigger then return end
+		local prefix = checked_departure(exclusions)
+		if not prefix then return end
+		local join = prefix[#prefix]
+		local original = goal.measured_trigger
+		if original.measured_item then
+			goal.measured_trigger = measured_interaction_approach(nv, original.measured_item, join[1], join[3], join[2]) or original
+		end
+		local onward = measured_approach(goal, exclusions, door, join[1], join[3], join[2], true)
+		if onward then return join_departure_paths(prefix, onward) end
+		goal.measured_trigger = original
+	end
+	local function alternate_door_approach(goal, exclusions)
+		local point = goal.alternate_door
+		if not point then return end
+		local path, left, through = plan(x, y, z, point.x, point.z, point.y, exclusions, point.y, true)
+		if left == 0 and not through then
+			goal.x, goal.z, goal.gy = point.x, point.z, point.y
+			goal.search_height, goal.approach_height = point.y, point.y
+			return path
+		end
+	end
+	local function path_to_gate(goal)
+		-- A preceding gate may need opening before the nearer approach is reachable.
+		return native_route_gate(nv, goal, function(gate, part)
+			local approach = {x = gate.x, z = gate.z, gy = gate.fy, door_action_only = true}
+			refresh_route_gate(gate)
+			navigation_approach(nv, gate, x, y, z, approach)
+			if approach.hold_door or approach.measured_door then
+				local exclusions = avoid_list(nil, nil, x, z, nil, y, gate)
+				local steps, left, diversion = measured_approach(approach, exclusions, gate, x, y, z), 0, nil
+				if not steps then steps = measured_after_departure(approach, exclusions, gate) end
+				if not steps and approach.hold_door and not approach.measured_only then
+					steps, left, diversion = plan(x, y, z, approach.x, approach.z, approach.gy,
+						exclusions, approach.search_height, true)
+					if left > 0 or diversion then
+						local alternate = alternate_door_approach(approach, exclusions)
+						if alternate then steps, left, diversion = alternate, 0, nil end
+					end
+				end
+				if steps and left == 0 and not diversion then
+					target.x, target.z, target.gy = approach.x, approach.z, approach.gy
+					target.search_height, target.approach_height = approach.search_height, approach.approach_height
+					target.door_action_volume, target.hold_door, target.prerequisite = approach.door_action_volume, true, gate
+					target.prerequisite_part = part
+					target.measured_walk, target.approach_missing = approach.measured_walk or steps.measured_departure, nil
+					target.plan_avoid = exclusions
+					target.route_trigger, target.trigger_point, target.door, target.stage, target.exit = nil, nil, nil, nil, nil
+					target.obj, target.person, target.face, target.actor_goal, target.sign_box = nil, nil, nil, nil, nil
+					return steps
+				end
+			end
+		end)
+	end
+	local function search()
+		local has_departure = measured_departure_points()
+		if detour_goal and (target.gate_first or has_departure and native_route_gate(nv, detour_goal)) then
+			local path = path_to_gate(detour_goal)
+			if path or target.gate_first then return path or {}, path and 0 or math.huge end
+		end
+		local actor = target.actor_goal
+		local foot = actor and actor == target.route_trigger and actor_action_floor(nv, actor, x, y, z)
+		if foot then
+			-- Keep the current usable position instead of taking another step.
+			local path = {{x, z, foot}}
+			set_route_trigger_endpoint(target, path, 0)
+			return path, 0
+		end
+		local join_measured = target.measured_trigger and target.measured_trigger.join_measured_start
+		if not join_measured then
+			local checked = measured_approach(target, avoid, detour_goal, x, y, z)
+			if checked then return checked, 0 end
+		end
+		target.measured_walk = nil
+		local path, remaining, through
+		if target.measured_only then
+			path, remaining = {}, math.huge
+		else
+			local entry = target.chest_entry
+			local tx, tz, th, height = gx, gz, gy, exact
+			if entry then tx, tz, th, height = entry.x, entry.z, entry.y, entry.y end
+			path, remaining, through = direct_path(x, y, z, tx, tz, th, avoid, height, interaction, target.route_trigger)
+			if has_departure and (remaining > 0 or through) then
+				local recovered = measured_after_departure(target, avoid, detour_goal)
+					or path_after_departure(tx, tz, th, avoid, height, interaction, target.route_trigger)
+				if recovered then path, remaining, through = recovered, 0, nil end
+			end
+			path, remaining, through = finish_chest_route(path, remaining, through, target)
+		end
+		if remaining > 0 or through then
+			local alternate = alternate_door_approach(target, avoid)
+			if alternate then path, remaining, through = alternate, 0, nil end
+		end
+		local fallback = target.fallback_trigger
+		if fallback and fallback ~= target.route_trigger and (remaining > 0 or through) then
+			-- An outdoor return can intersect walkable ground on the side of
+			-- the box. Try that native volume if its directional lane failed.
+			local alternate, left = plan(x, y, z, fallback.x, fallback.z, nil, avoid, nil, false, fallback)
+			if left == 0 and alternate[#alternate] then
+				path, remaining, through = alternate, left, nil
+				target.route_trigger, target.trigger_point = fallback, fallback
+				target.stage, target.door, target.front_height, target.search_height = nil, nil, nil, nil
+			end
+		end
+		if target.route_trigger then set_route_trigger_endpoint(target, path, remaining) end
+		if target.actor_approach and (remaining > 0 or through) then
+			local box = target.actor_approach
+			local alternate, left = plan(x, y, z, target_x, target_z, nil, avoid, nil, false, box)
+			if left == 0 and alternate[#alternate] then
+				path, remaining, through = alternate, left, nil
+				target.route_trigger, target.trigger_point = box, box
+				target.search_height, target.obj, target.face = nil, nil, {target_x, target_z}
+				target.front_side, target.sign_box = nil, nil
+				target.approach = box.inspect and "front" or "person"
+				target.face_msg = "In front of " .. box.label .. (box.inspect and ". Press A to examine." or ". Press A to talk.")
+				set_route_trigger_endpoint(target, path, remaining)
+			end
+		end
+		if join_measured and (remaining > 0 or through) then
+			local checked = measured_approach(target, avoid, detour_goal, x, y, z)
+			if checked then return checked, 0 end
+		end
+		if nv.scene_revision and detour_goal and (remaining > 0 or through) then
+			local gated_path = path_to_gate(detour_goal)
+			if gated_path then return gated_path, 0 end
+		end
+		local blocked_first
+		if not following_itinerary and detour_goal and (remaining > 0 or through) and (not detour_goal.locked or target.hold_door)
+			and not detour_goal.event and not detour_goal.monster
+			and (detour_goal.chest or detour_goal.container
+				or detour_goal.use_volume and (detour_goal.gkind == 5 or detour_goal.gkind == 8)
+				or not detour_goal.item and (detour_goal.kind ~= nil or detour_goal.obj and detour_goal.key)) then
+			-- The baked itinerary verifies the intermediate rooms. The
+			-- current and return legs must still reach the live door and
+			-- the original destination on the selected scene geometry.
+			local function reaches(it, sx, sy, sz, final)
+				local endpoint = {x = it.x, z = it.z, gy = it.fy or it.y0 and it.y0 + 1}
+				navigation_approach(nv, it, sx, sy, sz, endpoint)
+				if endpoint.approach_missing or endpoint.hold_door and not (final or it.route_key_gate) then return false end
+				if endpoint.at_verified_door_landing then return true end
+				local actor = endpoint.actor_goal
+				if actor and actor == endpoint.route_trigger and actor_action_floor(nv, actor, sx, sy, sz) then return true end
+				local blocked
+				if endpoint.well then
+					blocked = avoid_list(it.x, it.z, sx, sz, endpoint.well, sy)
+				elseif endpoint.interaction or endpoint.hold_door and it.same_room_door then
+					blocked = avoid_list(nil, nil, sx, sz, nil, sy, endpoint.hold_door and it or nil, endpoint.chest)
+				else
+					blocked = avoid_list(it.x, it.z, sx, sz, it.id, sy)
+				end
+				for _, obstacle in ipairs(endpoint.chest_neighbours or {}) do blocked[#blocked + 1] = obstacle end
+				if measured_approach(endpoint, blocked, it, sx, sy, sz) then return true end
+				if endpoint.measured_only then return false end
+				local _, left, diversion = plan(sx, sy, sz, endpoint.x, endpoint.z, endpoint.gy, blocked,
+					endpoint.search_height or endpoint.front_height or endpoint.approach_height,
+					endpoint.interaction, endpoint.route_trigger)
+				if left == 0 and not diversion then return true end
+				if endpoint.actor_approach then
+					_, left = plan(sx, sy, sz, it.x, it.z, nil, blocked, nil, false, endpoint.actor_approach)
+					return left == 0
+				end
+				return false
+			end
+			local tested_first, checked_arrivals, waiting = {}, {}, {}
+			local function try_itinerary(trip, unlock_stage, unlock)
+				local leg = trip.legs[1]
+				local first_key = ("%d:%f:%f:%s:%s"):format(leg.id, leg.x, leg.z, leg.y or "legacy",
+					unlock_stage == 1 and unlock.flag or "open")
+				if tested_first[first_key] then return end
+				local passage = {legs = trip.legs, goal = detour_goal, terminal = trip.terminal,
+					story = trip.story and story_now(),
+					stage = 1, started = frame, unlock_stage = unlock_stage, unlock = unlock}
+				local first = room_itinerary_door(passage, 1)
+				local arrival = trip.terminal and true
+				if first and not arrival then
+					local key = ("%f:%f:%f"):format(trip.ax, trip.ay, trip.az)
+					arrival = checked_arrivals[key]
+					if arrival == nil then
+						arrival = reaches(detour_goal, trip.ax, trip.ay, trip.az, true)
+						checked_arrivals[key] = arrival
+					end
+				end
+				if first and arrival then
+					if reaches(first, x, y, z) then return first, passage end
+					tested_first[first_key] = true
+					if not first.route_key_gate then
+						blocked_first = blocked_first or {}
+						blocked_first[#blocked_first + 1] = first
+					end
+				end
+			end
+			local published_detour = bloomingdale_well_itinerary(nv, detour_goal)
+			if nv.name == "C04A0000" then published_detour = palace_lower_passage_itinerary(nv, detour_goal) end
+			if nv.name == "X04A0900" and realm_interior_three_treasure then
+				published_detour = realm_interior_three_treasure(detour_goal)
+			end
+			if published_detour then
+				local first, passage = try_itinerary(published_detour)
+				if first then return path, remaining, through, first, passage end
+			end
+			if nv.name == "X04A0400" and realm_hall_return_itineraries then
+				for _, trip in ipairs(realm_hall_return_itineraries(detour_goal) or {}) do
+					local first, passage = try_itinerary(trip)
+					if first then return path, remaining, through, first, passage end
+				end
+			end
+			for _, trip in ipairs(native_room_itineraries(u16(MAPID)) or {}) do
+				if room_itinerary_available(trip, nv, detour_goal) then
+					local first, passage = try_itinerary(trip)
+					if first then return path, remaining, through, first, passage end
+				else
+					local stage, unlock = room_itinerary_unlock(trip, nv, detour_goal)
+					if stage then waiting[#waiting + 1] = {trip, stage, unlock} end
+				end
+			end
+			for _, request in ipairs(waiting) do
+				local first, passage = try_itinerary(table.unpack(request))
+				if first then return path, remaining, through, first, passage end
+			end
+		end
+		-- An adjacent region can join two components of the current scene.
+		-- The middle leg is baked. Qualify both local legs in the same route
+		-- worker against the current collision and live exit exclusions.
+		if not following_itinerary and remaining > 1.5 and detour_goal and not detour_goal.monster and not detour_goal.obj and
+			not detour_goal.chest and not detour_goal.container and not detour_goal.event and not detour_goal.locked then
+			for _, link in ipairs(regional_links_here(u16(MAPID)) or {}) do
+				local first = room_live_warp(link.first)
+				if first and first.kind == 0 then
+					local first_avoid = avoid_list(first.x, first.z, x, z, first.id)
+					local _, left = plan(x, y, z, first.x, first.z, nil, first_avoid, nil, nil, first)
+					if left == 0 then
+						local arrival = floor_near(nv, gx, gz, gy or link.ay, 1.2)
+						if arrival or target.route_trigger then
+							_, left = plan(link.ax, link.ay, link.az, gx, gz, arrival, avoid, true, interaction, target.route_trigger)
+							if left == 0 then
+								return path, remaining, through, first, {first = link.first, second = link.second,
+									goal = detour_goal, stage = 1, started = frame, regional = true}
+							end
+						end
+					end
+				end
+			end
+		end
+		if nv.scene_revision and blocked_first then
+			-- Preserve the requested exit. Stop at the verified action that opens its first leg.
+			for _, first in ipairs(blocked_first) do
+				local gated_path = path_to_gate(first)
+				if gated_path then return gated_path, 0 end
+			end
+		end
+		if path.measured_departure and remaining == 0 and not through then
+			target.measured_walk = true
+			if target.actor_goal and target.actor_goal.actors then target.actor_goal.require_selected = true end
+		end
+		return path, remaining, through
+	end
+	return navigation_coroutine(search), avoid
+end
+end
+
+function inside_route_trigger(trigger, x, y, z)
+	return box_depth(trigger, x, z) >= 0
+		and (not trigger.y0 or y >= trigger.y0) and (not trigger.y1 or y <= trigger.y1)
+end
+
+-- Compact exits and story events can span the edge of a wall or a landing.
+-- Sample inside the selected volume only when its centre is not walkable.
+function compact_trigger_approach(n, it, px, py, pz, target)
+	local function standing_point(x, z, avoid)
+		local floor, delta
+		for _, h in ipairs(floor_heights(n, x, z)) do
+			if (not it.y0 or h >= it.y0) and (not it.y1 or h <= it.y1)
+				and clear_at3(n, x, z, h, 0.24) and not in_avoid(avoid, x, z, h, 0.12) then
+				-- A trigger can cover several steps or stacked floors. Its
+				-- height bounds decide which surfaces can activate it.
+				local d = math.abs(h - py)
+				if not delta or d < delta then floor, delta = h, d end
+			end
+		end
+		return floor
+	end
+	if not it.x0 or not it.z0 then
+		local floor = standing_point(target.x, target.z)
+		if floor then target.gy, target.approach_height = floor, floor end
+		return
+	end
+	local w, d = (it.x1 - it.x0) / 2, (it.z1 - it.z0) / 2
+	if w <= 0 or d <= 0 then return end
+	local cx, cz = it.x, it.z
+	local avoid = avoid_list(cx, cz, px, pz, it.id)
+	local best, bx, bz, by
+	for _, i in ipairs({0, -0.4, 0.4, -0.8, 0.8}) do
+		for _, j in ipairs({0, -0.4, 0.4, -0.8, 0.8}) do
+			local x, z = warp_coordinates(it, cx + i * w, cz + j * d)
+			local h = standing_point(x, z, avoid)
+			if h then
+				local score = (x - px)^2 + (z - pz)^2 + (h - py)^2
+				if score < 64 and line_ok3(n, px, pz, py, x, z, 0.25, avoid, h) then score = score - 64 end
+				if not best or score < best then best, bx, bz, by = score, x, z, h end
+			end
+		end
+	end
+	if best then
+		target.x, target.z, target.gy, target.approach_height = bx, bz, by, by
+		target.trigger_point = it
+	end
+end
+
+function gortress_key_action_revision(n, paths)
+	local live = n.scene_revision
+	if n.name ~= "S07A0700" or not paths or paths[1].layouts[live] then return live end
+	-- Each original unlock removes one verified panel and leaves the other
+	-- collision placements intact. Keep the original approach only when
+	-- the current geometry differs solely by those saved-open panels.
+	local panel_flag = {[22]=247, [20]=248, [18]=249, [16]=250, [14]=251,
+		[12]=252, [10]=253, [8]=254, [6]=255, [4]=256}
+	for recorded in pairs(paths[1].layouts) do
+		local at, matches = 1, true
+		for i = 1, #recorded, 14 do
+			if recorded:sub(i, i + 13) == live:sub(at, at + 13) then
+				at = at + 14
+			else
+				local flag = panel_flag[string.unpack("<I2", recorded, i)]
+				if not flag or not door_cond(flag) then matches = false break end
+			end
+		end
+		if matches and at == #live + 1 then return recorded end
+	end
+	return live
+end
+
+function locked_door_approach(n, it, px, py, pz, target)
+	target.hold_door = true
+	target.door, target.stage, target.doorlike = nil, nil, nil
+	if not n then return end
+	local y = it.fy or target.gy or py
+	local nx, nz = it.nx, it.nz
+	if nx then
+		if not it.facing and (px - it.x) * nx + (pz - it.z) * nz < 0 then nx, nz = -nx, -nz end
+	else
+		nx, nz = door_wall_normal(n, it.x, it.z, y, px, pz)
+		if not nx then
+			local dx, dz = px - it.x, pz - it.z
+			local length = math.sqrt(dx * dx + dz * dz)
+			if length < 0.05 then return end
+			nx, nz = dx / length, dz / length
+		end
+	end
+	local avoid = avoid_list(it.x, it.z, px, pz)
+	for _, distance in ipairs({0.75, 0.95, 1.15, 1.4, 1.8}) do
+		local x, z = it.x + nx * distance, it.z + nz * distance
+		local floor = floor_near(n, x, z, y, 0.9)
+		if floor and clear_at3(n, x, z, floor, 0.24)
+			and not in_avoid(avoid, x, z, floor, 0.15) then
+			target.x, target.z, target.gy, target.approach_height = x, z, floor, floor
+			return
+		end
+	end
+end
+
+function portal_inward_direction(volume, x, z)
+	local side = volume.both_sides and (x - volume.x) * volume.nx + (z - volume.z) * volume.nz < 0 and -1 or 1
+	return -side * volume.nx, -side * volume.nz
+end
+
+function door_volume_approach(n, it, px, py, pz, target)
+	local b = it.door_volume
+	target.doorlike, target.door, target.stage = nil, nil, nil
+	target.alternate_door = nil
+	target.approach_missing = true
+	if not n or n.nfloors == 0 then return end
+	-- A verified prerequisite keeps its actual closed collider. Its
+	-- synthetic route exclusion must leave the native exam area usable.
+	local action_only = target.door_action_only or (it.same_room_door and it.locked)
+	local avoid = avoid_list(it.x, it.z, px, pz, it.id, py, action_only and it or nil)
+	local wx, wz = (b.x1 - b.x0) / 2, (b.z1 - b.z0) / 2
+	local lx, lz = b.cosine * b.nx - b.sine * b.nz, b.cosine * b.nz + b.sine * b.nx
+	local depth = math.min(wx / math.max(math.abs(lx), 0.001), wz / math.max(math.abs(lz), 0.001))
+	local width = math.min(wx / math.max(math.abs(lz), 0.001), wz / math.max(math.abs(lx), 0.001))
+	local best, score
+	local standing_sides
+	local function test_lane(x, z, nx, nz, into, front, side)
+		local ex, ez = x + nx * into, z + nz * into
+		if box_depth(b, ex, ez) <= 0.04 then return end
+		local fx, fz = x + nx * front, z + nz * front
+		for _, ey in ipairs(floor_heights(n, ex, ez)) do
+			if inside_route_trigger(b, ex, ey, ez) then
+				local fy = floor_near(n, fx, fz, ey, 0.55)
+				if fy and clear_at3(n, fx, fz, fy, 0.24) and not in_avoid(avoid, fx, fz, fy, 0.15)
+					and (it.locked or line_ok3(n, fx, fz, fy, ex, ez, 0.24, avoid, ey, nil, n.variant and 0.12)) then
+					local cost = (fx - px)^2 + (fz - pz)^2 + (fy - py)^2
+					if cost < 64 and wall_between3(n, px, pz, fx, fz, fy) then cost = cost + 4 end
+					if not score or cost < score then
+						best, score = {x = fx, z = fz, y = fy, nx = nx, nz = nz, entry = {ex, ez, ey}, side = side}, cost
+					end
+					if side and (not standing_sides[side] or cost < standing_sides[side].cost) then
+						standing_sides[side] = {x = fx, z = fz, y = fy, cost = cost}
+					end
+				end
+			end
+		end
+	end
+	if not action_only then
+		for _, side in ipairs(b.both_sides and {1, -1} or {1}) do
+			local nx, nz = side * b.nx, side * b.nz
+			for _, fraction in ipairs({0, -0.35, 0.35, -0.65, 0.65}) do
+				local x, z = b.x + nz * width * fraction, b.z - nx * width * fraction
+				-- Same-room doors are a passage. An entrance that changes
+				-- scenes only needs to enter the activation volume.
+				local step = it.same_room_door and -math.min(0.75, depth * 0.65) or depth * 0.2
+				test_lane(x, z, nx, nz, step, depth + 0.5)
+			end
+		end
+	end
+	if not best and n.variant and not it.same_room_door and not it.locked then
+		-- Some portal volumes run into the model. The native selector
+		-- accepts entry near the front edge, before the wall or stair lip.
+		for _, side in ipairs(b.both_sides and {1, -1} or {1}) do
+			local nx, nz = side * b.nx, side * b.nz
+			for _, fraction in ipairs({0, -0.35, 0.35, -0.65, 0.65, -0.8, 0.8}) do
+				local x, z = b.x + nz * width * fraction, b.z - nx * width * fraction
+				test_lane(x, z, nx, nz, depth * 0.78, depth + 0.3)
+				test_lane(x, z, nx, nz, depth * 0.78, depth + 0.65)
+			end
+		end
+	end
+	if not best and not it.same_room_door and not it.locked and n.scene_revision then
+		-- A short landing can leave no room for the usual door approach.
+		-- Reuse the original movement proof only from that landing and layout.
+		for _, proof in ipairs(b.verified_walks or {}) do
+			local start, entry = proof.points[1], proof.points[#proof.points]
+			local dx, dz = start[1] - entry[1], start[2] - entry[2]
+			local length = math.sqrt(dx * dx + dz * dz)
+			local at_landing = (px - start[1])^2 + (pz - start[2])^2 < 0.05^2
+				and math.abs(py - start[3]) < 0.12
+			if proof.layouts[n.scene_revision] and length > 0.05 and length < 1.5
+				and (px - start[1])^2 + (pz - start[2])^2 < 0.24^2 and math.abs(py - start[3]) < 0.24
+				and inside_route_trigger(b, entry[1], entry[3], entry[2])
+				and (at_landing or line_ok3(n, px, pz, py, start[1], start[2], 0.18, avoid, start[3])) then
+				best = {x = start[1], z = start[2], y = start[3], nx = dx / length, nz = dz / length, entry = entry}
+				target.at_verified_door_landing = at_landing or nil
+				break
+			end
+		end
+	end
+	local approach_only = not best and it.same_room_door
+	if approach_only then
+		standing_sides = {}
+		-- A closed interior door can still be examined from its near side.
+		-- Keep its collider and stop in the native action volume.
+		for _, side in ipairs(b.both_sides and {1, -1} or {1}) do
+			local nx, nz = side * b.nx, side * b.nz
+			for _, fraction in ipairs({0, -0.35, 0.35, -0.65, 0.65}) do
+				local x, z = b.x + nz * width * fraction, b.z - nx * width * fraction
+				for _, near in ipairs({0.6, 0.8, 0.9}) do
+					local stand = depth * near
+					test_lane(x, z, nx, nz, stand, stand, side)
+				end
+			end
+		end
+	end
+	if not best then return end
+	target.approach_missing = nil
+	target.x, target.z, target.gy = best.x, best.z, best.y
+	target.search_height, target.approach_height = best.y, best.y
+	if it.locked or approach_only then
+		target.hold_door = true
+		if action_only then
+			target.door_action_volume = b
+			-- The closest side by coordinates can be cut off from this floor.
+			-- Retain one checked standing position on the opposite side.
+			target.alternate_door = standing_sides[-best.side]
+		end
+	else
+		target.stage, target.front_height = "front", best.y
+		target.doorlike = it.same_room_door
+		target.door = { x = b.x, z = b.z, nx = best.nx, nz = best.nz, entry = best.entry, flipped = true, volume = b }
+	end
+end
+
+function actor_standing_area(it, inspect)
+	-- The native selector checks distance and each horizontal axis for
+	-- an unboxed actor. Leave a margin for the hero's standing offset.
+	return {x0 = it.x - 1.05, x1 = it.x + 1.05, z0 = it.z - 1.05, z1 = it.z + 1.05,
+		y0 = it.fy - 0.48, y1 = it.fy + 0.48, precise_clearance = true, subgrid = true,
+		label = it.label, inspect = inspect}
+end
+
+function field_actor_action_snapshot(object, area)
+	local selected, actors = nil, {}
+	-- The native actor selector follows the 32 registration slots, including
+	-- actors the browser may hide as duplicate or out of its current filter.
+	for i = 0, 31 do
+		local peer = u32(OBJ_TABLE + 4 * i)
+		if inram(peer, 0x1C) and u32(peer) & 0x8000 == 0 then
+			local model, descriptor = u32(peer + 8), u32(peer + 0x0C)
+			local draw, pose = u32(peer + 0x14), nil
+			if inram(draw, 0x10) then pose = draw + 4
+			else
+				draw = u32(peer + 0x18)
+				if inram(draw, 0x50) then pose = draw + 0x44 end
+			end
+			local encounter = area.summit_attacker and peer == object and summit_attacker_pose(peer)
+			pose = encounter or pose
+			if pose and (encounter or inram(model, 3)) and inram(descriptor, 0x60) then
+				local actor = {x = s32(pose) / 4096, y = s32(pose + 4) / 4096,
+					z = s32(pose + 8) / 4096, ordinary = not not encounter or u8(model + 2) ~= 1,
+					dx = 0, dy = 0, dz = 0, radius = -1, areas = {}}
+				local offset = u32(descriptor + 0x5C)
+				if inram(offset, 16) then
+					actor.dx, actor.dy, actor.dz = s32(offset) / 4096, s32(offset + 4) / 4096, s32(offset + 8) / 4096
+					actor.radius = s32(offset + 12) / 4096
+				end
+				local node = u32(descriptor + 0x40)
+				for _ = 1, 32 do
+					if not inram(node, 0x18) then break end
+					local x0, z0, x1, z1 = s32(node + 12) / 4096, s32(node + 16) / 4096,
+						s32(node + 4) / 4096, s32(node + 8) / 4096
+					if x0 < x1 and z0 < z1 and x0 < area.x1 and x1 > area.x0 and z0 < area.z1 and z1 > area.z0 then
+						actor.areas[#actor.areas + 1] = {x0, z0, x1, z1}
+					end
+					node = u32(node + 0x14)
+				end
+				local x, y, z, reach = actor.x + actor.dx, actor.y + actor.dy, actor.z + actor.dz, math.max(1.5, actor.radius + 1.25)
+				if actor.radius >= -1 and actor.radius <= 16 and (peer == object or #actor.areas > 0 or actor.radius >= 0
+					or x + reach >= area.x0 and x - reach <= area.x1 and z + reach >= area.z0 and z - reach <= area.z1
+						and y + reach >= area.y0 and y - reach <= area.y1) then
+					actors[#actors + 1] = actor
+					if peer == object then selected = #actors end
+				end
+			end
+		end
+	end
+	if selected then return actors, selected end
+end
+
+-- Use the same safe approach for spoken directions and native movement.
+function navigation_geometry_approach(n, it, px, py, pz, target)
+	if n and n.name == "F10A0000" and it.kind == 0 then
+		-- The original mover clips these field corners on the return
+		-- from the gathering spots. Keep the turns on the clear side.
+		if it.id == 20012 then
+			target.approach_avoid = {
+				{x0 = 48.24, x1 = 49.02, z0 = 16.98, z1 = 17.53, y0 = -0.18, y1 = 0.5, pad = 0.20},
+				{x0 = 68.90, x1 = 69.24, z0 = -39.18, z1 = -38.79, y0 = -0.18, y1 = 0.5, pad = 0.16},
+			}
+		elseif it.id == 7900 then
+			target.approach_avoid = {
+				{x0 = 49.55, x1 = 50.33, z0 = 18.16, z1 = 18.87, y0 = -0.18, y1 = 0.5, pad = 0.22},
+			}
+		end
+	end
+	if n and n.name == "F12A0000" and it.kind == 0 and it.id == 6000 then
+		-- From the guide's talk stop, the original mover catches on the
+		-- guide if the first turn is already aimed down the road.
+		target.approach_avoid = {{x0 = -3.58, x1 = -2.28, z0 = 32.79, z1 = 34.28,
+			y0 = 0, y1 = 1.35, pad = 0.18}}
+	end
+	if n and n.name == "D06A0400" and it.kind == 0 and it.id == 7605 then
+		-- Leave clearance at the ledge turns between the higher chests and the stairs.
+		target.approach_avoid = {
+			{x0 = -23.3, x1 = -22.8, z0 = -1.35, z1 = -0.85, y0 = 2.35, y1 = 2.82, pad = 0.12},
+			{x0 = 15.72, x1 = 16.17, z0 = -6.75, z1 = -6.25, y0 = 0, y1 = 0.6, pad = 0.12},
+		}
+	end
+	if n and n.name == "M09A0000" and it.obj and not it.thing
+		and math.abs(it.x + 28.79) < 0.08 and math.abs(it.z + 9.16) < 0.08 then
+		-- Crossing this terrace corner on a diagonal can lose native footing.
+		target.approach_avoid = {{x0 = -4.35, x1 = -3.70, z0 = 5.90, z1 = 6.55, y0 = -0.12, y1 = 0.42, pad = 0.16}}
+	end
+	if it.light_stair or it.gate_action then
+		target.trigger_point, target.route_trigger = it, it
+		if it.gate_action then target.gy = nil end
+		return
+	end
+	if it.grotto_boss then
+		-- Plan all the way to the boss's supporting surface. The game
+		-- starts the encounter on a facing approach before reaching it.
+		local h = n and floor_near(n, it.x, it.z, it.fy, 0.55)
+		target.grotto_boss, target.approach_missing = true, not h
+		target.gy, target.search_height = h, h
+		target.obj = nil
+		return
+	end
+	if it.event_id == 342 and n and n.name == "M05A0000" then
+		-- Use the supported eastern side of the original departure region.
+		local entry = {x0 = 11.75, x1 = it.x1, y0 = it.y0, y1 = it.y1, z0 = it.z0, z1 = it.z1}
+		target.x, target.z, target.gy = (entry.x0 + entry.x1) / 2, (entry.z0 + entry.z1) / 2, nil
+		target.trigger_point, target.route_trigger = it, entry
+		return
+	end
+	if n and n.name == "D16A1200" and it.event_room == 8612 and it.event_id == 0 then
+		-- Aim for the supported central lane inside the original region.
+		-- The east edge is too close to the closed collision panel.
+		local entry = {x0 = -1.05, x1 = 0.15, y0 = it.y0, y1 = it.y1, z0 = 7.12, z1 = it.z1}
+		target.x, target.z, target.gy = (entry.x0 + entry.x1) / 2, (entry.z0 + entry.z1) / 2, nil
+		target.trigger_point, target.route_trigger = it, entry
+		return
+	end
+	if it.event_id and n and n.scene_revision then
+		local _, paths = motion_links_for(u16(MAPID), it)
+		if paths then
+			it.verified_walks, target.measured_trigger = paths, it
+			target.trigger_point, target.route_trigger, target.gy = it, it, nil
+			return
+		end
+	end
+	if n and n.name == "M09A1100" and it.kind == 0 and it.id == 1909
+		and math.abs(math.abs(it.x) - 3.5) < 0.02 and math.abs(it.z - 3.5) < 0.02 then
+		-- Both lower stairs rise across the walk-on box from a low landing.
+		-- Use the supporting floor inside the original trigger.
+		target.gy, target.trigger_point, target.route_trigger = nil, it, it
+		return
+	end
+	if it.verified_walks and not it.locked then
+		target.measured_trigger = it
+		-- The descent to the Gortress cells has a wall beside the last turn.
+		-- Join its verified approach before descending into the exact warp.
+		if n and n.name == "S07A0400" and it.id == 5706 then
+			for _, route in ipairs(it.verified_walks) do
+				if route.origin_radius and route.layouts[n.scene_revision] then
+					local descent = {}
+					for key, value in pairs(it) do descent[key] = value end
+					descent.join_measured_start = true
+					target.measured_trigger, target.measured_only = descent, true
+					break
+				end
+			end
+		end
+	end
+	-- The fixed approach in front of Ulbaruun Cave lands below the stairs.
+	-- Find supported footing within the original walk-on trigger instead.
+	if n and n.name == "F23A0000" and it.kind == 0 and it.id == 6100
+		and it.x0 and it.y0 and it.z0 then
+		-- A player returning from the cave is already beside the stair.
+		-- Use the local trigger instead of joining the cross-map approach.
+		if py >= it.y0 and py <= it.y1 and (px - it.x)^2 + (pz - it.z)^2 < 16 then
+			target.measured_trigger = nil
+		end
+		it.join_measured_suffix = true
+		it.subgrid = true
+		it.precise_clearance = true
+		target.gy, target.trigger_point, target.route_trigger = nil, it, it
+		return
+	end
+	-- Both exterior passages have a narrow native opening at the top of
+	-- their slopes. Route into the original volume from either landing.
+	if n and n.name == "D12A0100" and it.kind == 0 and (it.id == 8206 or it.id == 8207)
+		and it.x0 and it.y0 and it.z0 then
+		it.subgrid, it.precise_clearance = true, true
+		target.gy, target.trigger_point, target.route_trigger = nil, it, it
+		return
+	end
+	-- Gerzuun's rotated mountain entrance is reached through its native
+	-- volume. The fixed front point can sit off the supported approach.
+	if n and n.name == "F22A0000" and it.kind == 0 and it.id == 8201
+		and it.x0 and it.y0 and it.z0 then
+		-- A return from Gerzuun lands just outside the same warp.
+		if py >= it.y0 and py <= it.y1 and (px - it.x)^2 + (pz - it.z)^2 < 16 then
+			target.measured_trigger = nil
+		end
+		it.join_measured_suffix = true
+		it.subgrid, it.precise_clearance = true, true
+		target.gy, target.trigger_point, target.route_trigger = nil, it, it
+		return
+	end
+	-- Dourbridge's east road is a wide walk-on warp above the riverside
+	-- path. A point in front of its centre can route onto the lower floor.
+	-- Search the game-owned trigger on its supported upper road instead.
+	if n and n.name == "M08A0000" and it.kind == 0 and it.id == 20011
+		and it.x0 and it.z0 and it.y0 then
+		target.gy, target.trigger_point, target.route_trigger = nil, it, it
+		return
+	end
+	if n and it.kind == 0 and it.x0 and it.y0 and it.z0
+		and ((n.name == "F46A0000" and it.id == 15900) or (n.name == "H09A0100" and it.id == 20046)
+			or (n.name == "F48A0000" and it.id == 16200)) then
+		-- Use the original trigger where the field slopes or steps misplace the approach point.
+		it.precise_clearance, it.subgrid = true, true
+		target.gy, target.trigger_point, target.route_trigger = nil, it, it
+		return
+	end
+	if it.sea then
+		local shore, departure
+		if n then shore, departure = choose_sailing_approach(it, n, px, pz) end
+		target.sailing, target.sail_start, target.approach_missing = shore, departure, not shore
+		if shore then target.x, target.z = shore.x, shore.z end
+		return
+	end
+	if it.motion then
+		local best, distance
+		if n and (not it.motion[1].lift or motion_lift_marker(it.motion[1].lift)) then
+			for _, point in ipairs(it.motion) do
+				local d = (px - point.x)^2 + (py - point.y)^2 + (pz - point.z)^2
+				if not distance or d < distance then best, distance = point, d end
+			end
+		end
+		target.approach_missing = not best
+		if best then
+			target.motion, target.approach = best, best.lift and "rise" or best.level_walk and "level_walk" or "drop"
+			target.x, target.z, target.gy, target.search_height = best.x, best.z, best.y, best.y
+		end
+		return
+	end
+	if it.sparkle or it.use_volume then
+		if it.sparkle and n and n.name == "F62A0000" and it.x == -62 and it.z == 11 then
+			-- Approaching this pickup from the cave can catch the shoreline
+			-- corner. Keep the original pickup box and use its west approach.
+			target.approach_avoid = {{x0 = -62.48, x1 = -61.88, z0 = 11.76, z1 = 12.66,
+				y0 = -1.20, y1 = -0.65, pad = 0.10}}
+		end
+		local volume = it.use_volume or sparkle_pickup_volume(it, sparkles())
+		if volume and it.sparkle and n and n.name == "F17A0000" and it.x == -6 and it.z == -24 then
+			-- The original mover stands on the upper bank at this pickup.
+			volume.y0, volume.y1 = 0.84, 1.26
+		end
+		if volume and it.sparkle and n and n.name == "F34A0000"
+			and it.x >= 60 and it.x <= 62 and it.z >= 39 and it.z <= 41 then
+			-- These four original pickups are on the upper shelf. The lower
+			-- terrain overlaps the same horizontal pickup boxes.
+			volume.y0, volume.y1 = 1.8, 2.5
+		end
+		target.approach_missing = not volume or not n or n.nfloors == 0
+		if not target.approach_missing then
+			target.approach = it.treasure_map and "grotto_mark" or it.sparkle and "sparkle"
+				or it.boarding and "board" or "search_volume"
+			target.trigger_point, target.route_trigger = volume, volume
+			if it.gkind == 8 then
+				-- Prefer a point inside the action box so retained movement
+				-- and the final facing step can both stay in range.
+				local inner = {}
+				for key, value in pairs(volume) do inner[key] = value end
+				local inset = math.min(0.14, (volume.x1 - volume.x0) / 5, (volume.z1 - volume.z0) / 5)
+				inner.x0, inner.x1 = inner.x0 + inset, inner.x1 - inset
+				inner.z0, inner.z1 = inner.z0 + inset, inner.z1 - inset
+				if n.name == "M05A0500" and math.abs(volume.x - 7) < 0.02
+					and math.abs(volume.z + 6.95) < 0.02 then
+					-- This shelf's action box overlaps its solid east edge. Keep
+					-- the final approach in the supported lane west of the shelf.
+					inner.x0, inner.x1 = volume.x0 + 0.03, volume.x0 + 0.19
+					inner.z0, inner.z1 = volume.z - 0.18, volume.z + 0.18
+					inner.x = (inner.x0 + inner.x1) / 2
+				end
+				target.trigger_point, target.route_trigger, target.fallback_trigger = inner, inner, volume
+				target.face, target.face_volume = {it.x, it.z}, volume
+				target.face_msg = "In front of " .. it.label .. ". Press A."
+			end
+			if it.gkind == 5 and it.gimmick and n.scene_revision then
+				-- A cupboard uses its own exact native volume key, separate
+				-- from a door or warp at the same location.
+				local _, walks = motion_links_for(u16(MAPID), -1, it.gimmick, true)
+				if walks then
+					volume.verified_walks, target.measured_trigger = walks, volume
+				end
+			end
+			if inside_route_trigger(volume, px, py, pz) then
+				target.x, target.z, target.gy = px, pz, py
+			end
+		end
+		return
+	end
+	if it.door_volume then
+		if it.same_room_door and not it.locked and not target.door_action_only then
+			local open, known = native_same_room_gate_open(n, it)
+			if known and not open then
+				target.door_action_only, target.inn_door = true, it
+			end
+		end
+		if it.route_key_gate then target.approach_missing = true
+		else door_volume_approach(n, it, px, py, pz, target) end
+		if n and n.scene_revision and not target.at_verified_door_landing then
+			local volume, revision = it.door_volume, n.scene_revision
+			if it.route_key_gate then
+				revision = gortress_key_action_revision(n, volume.verified_walks)
+				volume.key_action_scene, volume.key_action_revision = n.scene_revision, revision
+			end
+			for _, path in ipairs(volume.verified_walks or {}) do
+				if path.layouts[revision] then
+					-- Measured input to a passage reaches its native action directly.
+					-- A locked or in-room door still owns the interaction at the end.
+					target.measured_trigger = it.door_volume
+					target.measured_door = (it.same_room_door or it.locked) or nil
+					target.measured_portal = not target.measured_door or nil
+					target.measured_only, target.approach_missing = target.approach_missing, nil
+					if it.route_key_gate then target.prerequisite = it end
+					break
+				end
+			end
+		end
+		return
+	end
+	if n and n.directed_walls and it.grotto_stair then
+		-- The stair publisher puts the activation volume at the authored
+		-- feature position, which can be off the tile centre.
+		target.trigger_point, target.route_trigger = it, it
+		return
+	end
+	if n and n.nfloors > 0 and n.name:match("^F%d%dA") and it.kind == 0 and not it.facing
+		and it.x0 and it.z0 and it.y0 and it.y1 > it.y0 and it.x1 > it.x0 and it.z1 > it.z0
+		and (type(it.id) == "number" and it.id >= 20000 and it.id < 30000
+			or math.min(it.x1 - it.x0, it.z1 - it.z0) > 2
+			or not it.sine and it.x1 - it.x0 >= 2 and it.z1 - it.z0 >= 2) then
+		-- Open regional exits use the original volume. A wide entrance can
+		-- still be open when rotated. The narrower rotated stair entrances
+		-- keep their directional approach below.
+		target.trigger_point, target.route_trigger = it, it
+		return
+	end
+	-- The inn's same-room door sits in a wall that runs east-west. Its
+	-- square interaction box has no thin axis, and the wall heuristic
+	-- confuses the adjacent wall spans with a passage running along X.
+	if n and n.name == "M01A0200" and it.gdoor and math.abs(it.x - 1.667) < 0.05
+		and math.abs(it.z - 2.631) < 0.05 then
+		local side = pz >= it.z and 1 or -1
+		local front, entry = it.z + 0.8 * side, it.z - 0.65 * side
+		local y = floor_near(n, it.x, front, it.fy or py, 0.55)
+		local ey = floor_near(n, it.x, entry, it.fy or py, 0.55)
+		local avoid = avoid_list(it.x, it.z, px, pz)
+		if y and clear_at3(n, it.x, front, y, 0.24) and not in_avoid(avoid, it.x, front, y, 0.15)
+			and (it.locked or (ey and line_ok3(n, it.x, front, y, it.x, entry, 0.24, avoid, ey))) then
+			target.x, target.z, target.gy, target.approach_height = it.x, front, y, y
+			if it.locked then
+				target.hold_door, target.door, target.stage, target.doorlike = true, nil, nil, nil
+			else
+				target.stage, target.front_height = "front", y
+				target.door = { x = it.x, z = it.z, nx = 0, nz = side, flipped = true,
+					entry = { it.x, entry, ey } }
+			end
+			return
+		end
+	end
+	-- Both Angel Falls inn warps face the village along +Z. The later
+	-- volume is deeper than it is wide, so its thin axis faces a side wall.
+	-- M01M0200 returns to the village on the same front step.
+	if n and n.name == "M01A0000" and it.id == 1102 and it.x0 and it.z0 and it.y0
+		and math.abs((it.x0 + it.x1) / 2 + 19.5) < 0.05
+		and math.abs((it.z0 + it.z1) / 2 + 13.5) <= 0.55 then
+		local x, z = (it.x0 + it.x1) / 2, it.z1 + 0.9
+		local entry_z, hint = it.z1 - 0.28, (it.y0 + it.y1) / 2
+		local y = floor_near(n, x, z, hint, 0.9)
+		local entry_y = floor_near(n, x, entry_z, hint, 0.9)
+		local avoid = avoid_list(it.x, it.z, px, pz, it.id)
+		if y and clear_at3(n, x, z, y, 0.24) and not in_avoid(avoid, x, z, y, 0.15)
+			and (it.locked or (entry_y and inside_route_trigger(it, x, entry_y, entry_z)
+				and line_ok3(n, x, z, y, x, entry_z, 0.24, avoid, entry_y))) then
+			target.x, target.z, target.gy, target.approach_height, target.search_height = x, z, y, y, y
+			if it.locked then
+				target.hold_door, target.door, target.stage, target.doorlike = true, nil, nil, nil
+			else
+				target.stage = "front"
+				target.door = { x = x, z = (it.z0 + it.z1) / 2, nx = 0, nz = 1,
+					flipped = true, entry = { x, entry_z, entry_y } }
+			end
+			return
+		end
+	end
+	if it.kind == 1 and it.locked then
+		locked_door_approach(n, it, px, py, pz, target)
+		return
+	end
+	local x, z, h, front
+	if n then x, z, h, front = observatory_tree_stairs(n, it) end
+	if x then
+		target.x, target.z, target.gy, target.search_height = x, z, h, h
+		if front then
+			target.door = { x = it.x, z = it.z, nx = 0, nz = 1, flipped = true }
+			target.stage, target.front_height = "front", h
+		end
+		return
+	end
+	-- The Great Hall trigger lies over another walkable floor. Its ramp
+	-- runs in from the south on the upper floor of the main hall.
+	if n and n.name == "X01A0500" and it.kind == 0 and it.id == 4107
+		and math.abs(it.x) < 0.4 and math.abs(it.z - 10) < 0.5 then
+		local x, z = it.x, it.z + 2
+		local h = floor_near(n, x, z, 2.15, 0.4)
+		if h then
+			target.door = { x = it.x, z = it.z, nx = 0, nz = 1, flipped = true }
+			target.stage, target.x, target.z, target.gy, target.front_height = "front", x, z, h, h
+			return
+		end
+	end
+	-- These automatic stairs take the hero through the edge of their
+	-- original volume. A fixed front point misses the supporting tread.
+	if n and it.kind == 0 and not it.facing and it.x0 and it.y0 and it.z0
+		and (n.name == "C04A0600" and it.id == 407
+			and (math.abs(it.x - 12.063) < 0.02 and math.abs(it.z + 8.729) < 0.02
+				or math.abs(it.x - 1.598) < 0.02 and math.abs(it.z + 18.982) < 0.02)
+			or n.name == "X04A1100" and it.id == 4400 and it.x == 0 and it.z == 54
+			or n.name == "D09A0100" and it.id == 7904
+			or n.name and (n.name:match("^D06A0[1-5]00$") or n.name == "S05A0000")) then
+		it.subgrid = true
+		if n.name == "D09A0100" then it.precise_clearance = true end
+		target.trigger_point, target.route_trigger = it, it
+		return
+	end
+	if it.nx then
+		local in_room = it.kind == 1 and (not it.id or it.id == 0 or it.id == u16(MAPID))
+		local normal_x, normal_z
+		if n and in_room then
+			if n.name == "D01A0300" and math.abs(it.x - 0.012) < 0.08 and math.abs(it.z - 14.034) < 0.08 then
+				-- D01M0300's paired 0x73 placements both give this door
+				-- a pi heading. The rectangular activation box is wider in Z.
+				normal_x, normal_z = 0, -1
+			else
+				normal_x, normal_z = door_wall_normal(n, it.x, it.z, it.fy or py, px, pz)
+			end
+		end
+		local axis_x, axis_z = normal_x or it.nx, normal_z or it.nz
+		-- a door: its thin side faces the way in. Start from the side you are on.
+		-- (a door in front of its exit box is always entered from the door's own side)
+		local sgn = ((px - it.x) * axis_x + (pz - it.z) * axis_z) >= 0 and 1 or -1
+		if it.facing then sgn = 1 end
+		local player_side = sgn
+		local to_overworld = n and n.nfloors > 0 and not n.name:match("^F%d%dA")
+			and it.kind == 0 and not it.facing and type(it.id) == "number" and it.id >= 20001 and it.id < 30000
+		if to_overworld and it.x0 and it.z0 and it.y0 then target.fallback_trigger = it end
+		-- stairs and the like can only be walked into from one end: if a wall or railing closes
+		-- off your side of it and not the other, go round to the other
+		local nvw = n
+		if nvw and not it.facing and it.kind == 0 then
+			local function shut(sg)
+				local fx, fz = it.x + it.nx * sg * 1.8, it.z + it.nz * sg * 1.8
+				local ex, ez = it.x + it.nx * sg * 0.3, it.z + it.nz * sg * 0.3
+				local h = floor_near and floor_near(nvw, fx, fz, py or 0, 1.5) or py or 0
+				return wall_between3(nvw, fx, fz, ex, ez, h)
+			end
+			-- (only to a side with floor to stand on: past an exit at the edge of a field there
+			-- is nothing, and no walls either)
+			local function floor_there(sg)
+				return #floor_heights(nvw, it.x + it.nx * sg * 1.8, it.z + it.nz * sg * 1.8) > 0
+			end
+			if shut(sgn) and not shut(-sgn) and floor_there(-sgn) then sgn = -sgn end
+		end
+		target.door = { x = it.x, z = it.z, nx = axis_x * sgn, nz = axis_z * sgn, flipped = it.facing or false, wx = it.wx, wz = it.wz }
+		local out = it.facing and 1.4 or 1.8
+		target.x, target.z = it.x + target.door.nx * out, it.z + target.door.nz * out
+		target.stage = "front"
+		if nvw and it.x0 and it.z0 and it.y0 then
+			-- The trigger's vertical bounds describe the activation volume. On a
+			-- slope its lower edge plus one can be above the walkable approach.
+			-- Use a floor only when it connects to this trigger on this side.
+			local nx, nz = target.door.nx, target.door.nz
+			local lx, lz = nx, nz
+			if it.sine then lx, lz = nx * it.cosine - nz * it.sine, nx * it.sine + nz * it.cosine end
+			local edge = (math.abs(lx) * (it.x1 - it.x0) + math.abs(lz) * (it.z1 - it.z0)) / 2
+			if edge > 0 and edge < out then
+				local depth = math.max(0, edge - 0.25)
+				local function lane(side, offset, avoid)
+					local fx, fz = it.x + nx * out * side + nz * offset, it.z + nz * out * side - nx * offset
+					local ex, ez = it.x + nx * depth * side + nz * offset, it.z + nz * depth * side - nx * offset
+					if box_depth(it, ex, ez) <= 0.1 then return nil end
+					local floor, entry
+					local front_floors = floor_heights(nvw, fx, fz)
+					for _, eh in ipairs(floor_heights(nvw, ex, ez)) do
+						if eh >= it.y0 and eh <= it.y1 then
+							for _, fh in ipairs(front_floors) do
+								if clear_at3(nvw, fx, fz, fh, 0.24)
+									and line_ok3(nvw, fx, fz, fh, ex, ez, 0.24, avoid, eh) then
+									if floor and math.abs(floor - fh) > 0.05 then return nil, true end
+									floor, entry = fh, eh
+								end
+							end
+						end
+					end
+					if floor then return {x = fx, z = fz, y = floor, ex = ex, ez = ez, ey = entry, side = side} end
+				end
+				local center, ambiguous = lane(1, 0)
+				if ambiguous then return end
+				if center and (not to_overworld or sgn == player_side) then
+					target.gy, target.approach_height = center.y, center.y
+					if it.kind == 0 and not it.facing then
+						target.door.entry = {center.ex, center.ez, center.ey}
+						target.door.flipped = true
+					end
+				elseif it.kind == 0 and not it.facing then
+					-- A broad trigger may have a wall or railing on its centreline.
+					-- Keep the selected warp and find a clear line inside its bounds.
+					local half = (math.abs(lz) * (it.x1 - it.x0) + math.abs(lx) * (it.z1 - it.z0)) / 2
+					local avoid = avoid_list(it.x, it.z, px, pz)
+					local best, score
+					for _, side in ipairs({1, -1}) do
+						for _, fraction in ipairs({0, -0.16, 0.16, -0.4, 0.4, -0.6, 0.6, -0.8, 0.8}) do
+							local l = lane(side, half * fraction, avoid)
+							if l then
+								local cost = (l.x - px)^2 + (l.z - pz)^2 + (l.y - py)^2
+								if wall_between3(nvw, px, pz, l.x, l.z, l.y) then cost = cost + 4 end
+								if not best or cost < score then best, score = l, cost end
+							end
+						end
+						if best then break end
+					end
+					-- A clear lane from beyond an open exit can lead the
+					-- planner past the map edge. Search for a reachable point
+					-- inside the native volume from the player's side.
+					if to_overworld and (not best or best.side * sgn ~= player_side) then
+						target.x, target.z = it.x, it.z
+						target.stage, target.door = nil, nil
+						target.trigger_point, target.route_trigger = it, it
+						return
+					end
+					if best then
+						target.x, target.z, target.gy, target.approach_height = best.x, best.z, best.y, best.y
+						target.door.nx, target.door.nz = nx * best.side, nz * best.side
+						target.door.entry = {best.ex, best.ez, best.ey}
+						target.door.flipped = true
+					end
+				end
+			end
+		end
+		-- A door model's base or a trigger midpoint is only a height hint.
+		-- Route to the supporting floor at the front on that same level.
+		if nvw and not target.approach_height and target.gy then
+			local floor = floor_near(nvw, target.x, target.z, target.gy, 1.2)
+			if floor and (not it.y0 or floor >= it.y0) and (not it.y1 or floor <= it.y1) then
+				target.gy, target.approach_height = floor, floor
+			end
+		end
+		if nvw and nvw.nfloors > 0 and nvw.name:match("^F%d%dA") and it.kind == 0 and not it.facing
+			and it.x0 and it.z0 and it.y0 and it.y1 > it.y0 and it.x1 > it.x0 and it.z1 > it.z0
+			and not (target.door and target.door.entry) then
+			-- A directional hint can name stairs even when the approach at
+			-- its extrapolated height has no floor. Keep the native volume.
+			target.x, target.z, target.gy = it.x, it.z, nil
+			target.stage, target.door, target.approach_height = nil, nil, nil
+			target.trigger_point, target.route_trigger = it, it
+		end
+	elseif n and (it.kind == 0 and it.y0 and it.y1 or it.event) then
+		local width = it.x0 and it.x1 - it.x0
+		local depth = it.z0 and it.z1 - it.z0
+		if it.kind == 0 and not it.prison_transfer and width and depth and n.nfloors > 0 and it.y1 > it.y0
+			and n.variant and width > 0 and width <= 2 and depth > 0 and depth <= 2 then
+			-- Compact triggers in the published collision layout can
+			-- touch sloped floors only along one edge. Use a volume goal.
+			target.trigger_point, target.route_trigger = it, it
+		else
+			compact_trigger_approach(n, it, px, py, pz, target)
+		end
+	end
+	-- A well uses the shared interaction endpoint at the rim on the reachable floor.
+	-- Classify it by native destination even if the warp has no door actor.
+	if it.kind == 1 and route_interaction(it) then
+		local spot = it.chest_spot or chest_approach(n, it, px, py, pz)
+		target.door, target.stage, target.doorlike, target.exit = nil, nil, nil, nil
+		target.search_item = true
+		-- A well without a supported rim must not fall through to the
+		-- automatic walk-through handling for other kind-one warps.
+		if not spot then target.measured_trigger = nil end
+		if spot then
+			target.x, target.z, target.gy = spot.x, spot.z, spot.y
+			target.face, target.square, target.face8 = { it.x, it.z }, true, true
+			target.search_height, target.approach = spot.y, "well"
+			target.interaction, target.well = true, spot.well
+			if spot.face then target.face = spot.face end
+			target.face_msg = "At the well. Press A when the game offers to climb down."
+		end
+		return
+	end
+	if n and it.kind == 1 and not it.nx and (it.gdoor or it.gids) and not target.door then
+		-- An in-room door opens when the player approaches its face. Its
+		-- model origin can be too close to the wall for a standing waypoint.
+		local y = it.fy or py
+		local nx, nz = door_wall_normal(n, it.x, it.z, y, px, pz)
+		local d = math.sqrt((px - it.x)^2 + (pz - it.z)^2)
+		if not nx and d > 0.05 then nx, nz = (px - it.x) / d, (pz - it.z) / d end
+		if nx then
+			local x, z = it.x + nx * 0.65, it.z + nz * 0.65
+			local h = floor_near(n, x, z, y, 0.55)
+			if h and clear_at3(n, x, z, h, 0.24) then
+				target.x, target.z, target.gy, target.approach_height = x, z, h, h
+				target.stage = "front"
+				target.door = {x = it.x, z = it.z, nx = nx, nz = nz, flipped = true}
+			end
+		end
+		if n.variant and it.fy then target.actor_approach = actor_standing_area(it, true) end
+	end
+	-- something worked from a spot the game marks (the Starflight Express's control panel: A
+	-- does nothing from a step further back): stand in that spot, nearest the thing, and face it
+	-- (not a sign: its marked spot is only where the game notices you, and from the back of it
+	-- you are "standing on the wrong side": the Bad Cave's sign by the bridge, marked on its cave
+	-- side. Signs are read from the camera's side, below.)
+	local se = it.thing and not it.item and sign_entry(it)
+	local is_sign = (se and #se[4] > 0) or (it.label and it.label:find("^sign") and it.rot and sign_front(n, it))
+	if n and it.obj and it.thing and not it.monster and not it.item and not is_sign then
+		local x0, z0, x1, z1 = zone_box(it.obj)
+		local height = it.fy or py
+		local descriptor = x0 and u32(it.obj + 0x0C)
+		-- An action box can sit over more than one floor. Use the authored
+		-- height of a stationary marker even if its model was grounded below.
+		if descriptor and inram(descriptor, 0x44) and inram(u32(descriptor + 0x40), 0x18)
+			and math.abs(s32(descriptor + 0x10) / 4096 - it.x) < 0.1
+			and math.abs(s32(descriptor + 0x18) / 4096 - it.z) < 0.1 then
+			height = s32(descriptor + 0x14) / 4096 - 409 / 4096
+		end
+		if not x0 then x0, z0, x1, z1 = zone_from_table(it.obj) end
+		if x0 then
+			local bounds = {math.min(x0, x1), math.min(z0, z1), math.max(x0, x1), math.max(z0, z1)}
+			local avoid = avoid_list(nil, nil, px, pz)
+			local spot = marked_object_approach(n, it.x, height, it.z, bounds, px, pz, avoid)
+			if not spot and it.fy and math.abs(it.fy - height) > 0.65 then
+				spot = marked_object_approach(n, it.x, it.fy, it.z, bounds, px, pz, avoid)
+			end
+			if spot then
+				target.x, target.z, target.gy, target.search_height = spot.x, spot.z, spot.y, spot.y
+				target.obj, target.face, target.square, target.face8 = nil, {it.x, it.z}, true, true
+				target.sign_box = bounds
+				if n.variant then
+					-- The game accepts the whole marked area. Find a clear
+					-- standing point connected to the current player's floor.
+					local area = {x0 = bounds[1], z0 = bounds[2], x1 = bounds[3], z1 = bounds[4],
+						y0 = spot.y - 0.32, y1 = spot.y + 0.32, precise_clearance = true, subgrid = true}
+					target.trigger_point, target.route_trigger = area, area
+				end
+				target.face_msg = "In front of " .. it.label:gsub("%.+$", "") .. ". Press A."
+				target.approach = "front"
+				return
+			end
+		end
+	end
+	-- a sign: go to the side it can be read from and face it
+	if it.thing and not it.item and (it.rot or is_sign) then
+		local fr = sign_front(n, it)
+		if fr then
+			target.x, target.z, target.obj, target.face = fr.x, fr.z, nil, { it.x, it.z }
+			target.front_side = { it.x, it.z, fr.x - it.x, fr.z - it.z }
+			-- (the game's own box to read it from: arrive inside it, and face the sign straight on,
+			-- slanted if it stands at a slant)
+			target.sign_box, target.face8 = fr.box, fr.zoned
+			if n and n.variant and fr.zoned then
+				local height = floor_near(n, fr.x, fr.z, it.fy or py, 0.55)
+				if height then
+					local x0, z0, x1, z1 = table.unpack(fr.box)
+					local area = {x0 = math.min(x0, x1), z0 = math.min(z0, z1), x1 = math.max(x0, x1), z1 = math.max(z0, z1),
+						y0 = height - 0.32, y1 = height + 0.32, precise_clearance = true, subgrid = true}
+					target.search_height, target.trigger_point, target.route_trigger = height, area, area
+				end
+			end
+			-- (settle and turn square to it, as at a chest: arriving on the move, the turn to face it
+			-- was lost and you stood with your back to it)
+			target.square = true
+			local lb = it.label:gsub("%.+$", "")
+			target.face_msg = "In front of " .. lb .. ". Press A to read it."
+			target.approach = "sign"
+			return
+		end
+	end
+	-- a chest, pot or barrel: stand square in front of it, a step away, and face it, so A opens
+	-- it (walking at it ended on a slant beside it, or, where the game lets you, on top of it)
+	if it.chest or it.container then
+		target.search_item = true
+		target.chest = it.chest
+		if it.chest and n and (n.grotto_tiles or n.generated) then
+			local goal = generated_chest_goal(it.chest)
+			target.approach_missing = not goal or nil
+			if goal then
+				target.route_trigger, target.trigger_point, target.gy = goal, goal, nil
+				target.face, target.square, target.face8 = {it.x, it.z}, true, true
+				-- The worker must find a supported point inside this live search
+				-- volume. A fixed search height would bypass that distinction.
+				target.approach, target.interaction, target.chest_search = "item", true, true
+				target.face_msg = "Press A to open the treasure chest."
+			end
+			return
+		end
+		local spot = it.chest_spot or chest_approach(n, it, px, py, pz)
+		if spot then
+			target.x, target.z, target.gy = spot.x, spot.z, spot.y
+			target.chest_entry, target.chest_neighbours = spot.entry, spot.neighbouring
+
+			if n.name == "X04A1100" and is_realm_island_west_chest(it) and spot.x == -3.51 and spot.z == 14.79 then
+				local area = {chest = it.chest, subgrid = true, precise_clearance = true,
+					x0 = -3.65, x1 = -3.43, z0 = 14.70, z1 = 14.89,
+					y0 = spot.y - 0.15, y1 = spot.y + 0.23}
+				target.trigger_point, target.route_trigger = area, area
+			end
+			target.face, target.square, target.face8 = { it.x, it.z }, true, true
+			target.search_height, target.approach, target.interaction = spot.y, "item", true
+			target.face_msg = "In front of " .. it.label .. ". Press A."
+		end
+		return
+	end
+	if it.item and it.gkind ~= 9 and not it.leads_off then
+		target.search_item = true
+		local best, bd = nil, 1e9
+		local avoid = avoid_list(it.x, it.z, px, pz)
+		for _, o in ipairs({ { 0.95, 0 }, { -0.95, 0 }, { 0, 0.95 }, { 0, -0.95 } }) do
+			local x, z = it.x + o[1], it.z + o[2]
+			local h = n and floor_near(n, x, z, it.fy or py or 0, 1.0)
+			if h and clear_at3(n, x, z, h, 0.2) and not in_avoid(avoid, x, z, h, 0.5)
+				and not wall_between3(n, x, z, it.x, it.z, h) then
+				-- (nearest your side; one round the back of it costs the walk round)
+				local dd = math.sqrt((x - px) ^ 2 + (z - pz) ^ 2)
+				if wall_between3(n, px, pz, x, z, h) then dd = dd + 3 end
+				if dd < bd then best, bd = { x = x, y = h, z = z }, dd end
+			end
+		end
+		if best then
+			target.x, target.z, target.face, target.square = best.x, best.z, { it.x, it.z }, true
+			target.gy = best.y
+			target.search_height = best.y
+			target.obj, target.approach = nil, "item"
+			target.face_msg = "In front of " .. it.label:gsub("%.+$", "") .. ". Press A."
+		end
+	end
+	-- someone behind a counter: go round to the front of it (never a monster: a metal slime
+	-- beside a table was walked to "across the counter" and never touched)
+	if it.obj and not it.nx and not it.item and not it.monster and not it.boss then
+		if n and n.nfloors > 0 and it.fy and not it.thing then
+			target.actor_approach = actor_standing_area(it)
+		end
+		local ap = n and counter_approach(n, it.x, it.z, it.y0 or py or 0, it.obj, it.action_obj)
+		if ap then
+			target.x, target.z, target.obj, target.face = ap.x, ap.z, nil, { it.x, it.z }
+			target.gy = floor_near(n, ap.x, ap.z, it.fy or py or 0, 1.2)
+			target.approach = "counter"
+			return
+		end
+		-- hemmed in by other people (Marion at her table, between her two guests): from a free
+		-- spot round them, across a chair if need be
+		local sp = n and hemmed_spot(n, it.x, it.z, it.fy or py or 0, it.obj)
+		if sp then
+			target.x, target.z, target.obj, target.face, target.square = sp.x, sp.z, nil, { it.x, it.z }, true
+			target.gy = floor_near(n, sp.x, sp.z, it.fy or py or 0, 1.2)
+			target.face_msg = "In front of " .. it.label .. ". Press A to talk."
+			target.approach = "person"
+			return
+		end
+		if n and not it.thing then
+			-- Actors can stand closer to scenery than the player's clearance
+			-- permits. Use a standing point with a clear line to the same actor.
+			local h = floor_near(n, it.x, it.z, it.fy or py or 0, 1.2)
+			if h and not clear_at3(n, it.x, it.z, h, 0.24) then
+				local best
+				for i = 0, 7 do
+					local angle = i * math.pi / 4
+					local x, z = it.x + math.cos(angle) * 0.9, it.z + math.sin(angle) * 0.9
+					local y = floor_near(n, x, z, h, 0.45)
+					local distance = (x - px)^2 + (z - pz)^2
+					if (not best or distance < best) and y and clear_at3(n, x, z, y, 0.3)
+						and not wall_between3(n, x, z, it.x, it.z, math.max(y, h)) then
+						target.x, target.z, target.gy, best = x, z, y, distance
+					end
+				end
+				if best then
+					target.obj, target.face = nil, { it.x, it.z }
+					target.approach = "person"
+				end
+			elseif h then
+				target.gy = h
+			end
+		end
+	end
+end
+
+function navigation_monster_approach(obj, target)
+	local x, y, z = s32(obj + 0x44) / 4096, s32(obj + 0x48) / 4096, s32(obj + 0x4C) / 4096
+	if target.gy and math.abs(y - target.gy) > 0.45 then target.arrival_height, target.stale = nil, true end
+	target.x, target.gy, target.z = x, y, z
+	local hero = u32(PLAYER_PTR)
+	target.hero_height = inram(hero, 0x6C) and u32(hero + 0x68) / 4096 or 0
+	target.monster_height = u32(obj + 0x68) / 4096
+end
+
+function wormwood_guardian_statue(o)
+	if u16(MAPID) ~= 2200 then return false end
+	local descriptor = u32(o + 0x0C)
+	return inram(descriptor, 1) and u8(descriptor) == 8
+end
+
+function navigation_approach(n, it, px, py, pz, target, force_actor)
+	if it.monster_slot then
+		navigation_monster_approach(it.obj, target)
+		return
+	end
+	if it.locked then it = room_selected_key_action(it) or it end
+	local prerequisite = native_actor_prerequisite(n, it)
+	if prerequisite then
+		target.x, target.z, target.gy, target.obj = prerequisite.x, prerequisite.z, prerequisite.fy, prerequisite.obj
+		target.exit, target.doorlike, target.actor_prerequisite = nil, nil, prerequisite
+		return navigation_approach(n, prerequisite, px, py, pz, target, true)
+	end
+	navigation_geometry_approach(n, it, px, py, pz, target)
+	local final_sphere = n and n.name == "X04A0300" and realm_final_sphere(it.obj)
+	if it.chest or it.container or it.obj and (not it.thing or target.sign_box or n and n.name == "S07A0100")
+		and not it.item and not it.monster and not it.boss then
+		local measured = measured_interaction_approach(n, it, px, py, pz)
+		if measured then
+			target.measured_trigger = measured
+			if measured.needs_measured_lane then target.measured_only = true end
+		end
+	end
+	local gortress_lieutenant = n and n.name == "S07A0400" and it.boss and navigation_actor_id(it) == 201
+	-- A scripted boss registered in the field actor table owns an A-button
+	-- action like other NPCs. A generated grotto boss uses encounter contact.
+	if not n or n.nfloors == 0 or not it.obj or not it.fy or it.kind ~= nil or it.item or it.monster
+		or it.grotto_boss or it.event or it.motion then return end
+	local roof_actor = n.name == "X03A0400" and navigation_actor_id(it, true)
+	local almighty_roof = roof_actor == 5 or roof_actor == 6
+	local guardian_statue = it.thing and wormwood_guardian_statue(it.obj)
+	local almighty_statue = n.name == "X03A0200" and navigation_actor_id(it, true) == 202
+	local mayor_at_east_wall = n.name == "M05A0500" and navigation_actor_id(it) == 3
+		and math.abs(it.x - 6.35) < 0.04 and math.abs(it.z + 5.68) < 0.04
+	local mayor_house_west_visitor = n.name == "M05A0500" and navigation_actor_id(it) == 4
+		and math.abs(it.x + 7.27) < 0.04 and math.abs(it.z + 6.42) < 0.04
+	local church_at_side_aisle = n.name == "M05A0600" and navigation_actor_id(it) == 12
+		and math.abs(it.x - 3.36) < 0.04 and math.abs(it.z - 0.72) < 0.04
+	local quay_captain = n.name == "S08A0000" and navigation_actor_id(it) == 9
+		and math.abs(it.x + 13.54) < 0.04 and math.abs(it.z + 1.84) < 0.04
+	local bloomingdale_lower_resident = n.name == "M09A1100" and navigation_actor_id(it) == 22
+		and math.abs(it.x + 4.26) < 0.04 and math.abs(it.z + 2.46) < 0.04
+	local bloomingdale_house_npc = n.name == "M09A0800" and navigation_actor_id(it) == 29
+		and math.abs(it.x - 2.29) < 0.04 and math.abs(it.z - 1.34) < 0.04
+	local town_object = n.name == "M09A0000" and it.thing and inram(it.obj, 0x10)
+		and u32(it.obj + 0x0C)
+	local bloomingdale_east_actor = town_object and inram(town_object, 0x1C) and u8(town_object) == 3
+		and math.abs(it.x - 25.55) < 0.04 and math.abs(it.z - 15.8) < 0.04
+	local bloomingdale_roof_object = town_object and inram(town_object, 0x1C) and u8(town_object) == 60
+		and math.abs(it.x - 7.97) < 0.04 and math.abs(it.z - 10.08) < 0.04
+	local riverside_actor = n.name == "M08A0000" and navigation_actor_id(it) == 8
+		and math.abs(it.x - 2.81) < 0.04 and math.abs(it.z - 19.08) < 0.04
+	local riverside_visitor = n.name == "M08A0000" and navigation_actor_id(it) == 23
+		and math.abs(it.x + 10.50) < 0.04 and math.abs(it.z - 26.66) < 0.04
+	local north_bridge_actor = n.name == "M08A0000" and navigation_actor_id(it) == 2
+		and math.abs(it.x + 27.51) < 0.04 and math.abs(it.z + 12.46) < 0.04
+	local bank_quest_actor = n.name == "F17A0000" and navigation_actor_id(it) == 42
+		and math.abs(it.x + 3.76) < 0.05 and math.abs(it.z + 22.69) < 0.05
+	local tent_actor = n.name == "M08A0700" and navigation_actor_id(it) == 103
+		and math.abs(it.x + 0.04) < 0.04 and math.abs(it.z + 2.38) < 0.04
+	local cellar_actor = n.name == "M08A0800" and navigation_actor_id(it) == 21
+		and math.abs(it.x + 3.33) < 0.04 and math.abs(it.z - 1.73) < 0.04
+	local summit_dragon = n.name == "D16A1200" and navigation_actor_id(it) == 101
+		and math.abs(it.x + 0.04) < 0.30 and math.abs(it.z + 2.95) < 0.30
+	local upover_woman = n.name == "M13A0000" and navigation_actor_id(it) == 2
+		and math.abs(it.x - 30.79) < 0.10 and math.abs(it.z + 4.52) < 0.10
+	local marker_descriptor = n.name == "M13A0000" and it.thing and inram(it.obj, 0x10) and u32(it.obj + 0x0C)
+	local upover_grave = marker_descriptor and inram(marker_descriptor, 0x44) and u8(marker_descriptor) == 34
+	local gortress_tour = n.name == "S07A0000" and story_now() == 1404 and navigation_actor_id(it)
+	gortress_tour = gortress_tour == 203 or gortress_tour == 212
+		or gortress_tour == 215 or gortress_tour == 238
+	force_actor = force_actor or it.boss or gortress_tour or it.summit_attacker or upover_grave or upover_woman
+		or summit_dragon or guardian_statue or almighty_statue or almighty_roof or mayor_at_east_wall or church_at_side_aisle
+		or mayor_house_west_visitor or quay_captain or riverside_actor or riverside_visitor
+		or north_bridge_actor or tent_actor or cellar_actor or bank_quest_actor or bloomingdale_east_actor or bloomingdale_roof_object or bloomingdale_house_npc
+		or bloomingdale_lower_resident or final_sphere
+	local blocked_object_front = false
+	if target.approach == "sign" and not target.sign_box and not sign_entry(it) and not it.label:find("^sign") then
+		-- Unboxed scenery gets a camera-side point by default. If it leads
+		-- into another room, use the actor selector to find a safe action point.
+		for _, door in ipairs(doors()) do
+			if inside_route_trigger(door, target.x, target.gy, target.z)
+				or door.door_volume and inside_route_trigger(door.door_volume, target.x, target.gy, target.z) then
+				blocked_object_front = true
+				break
+			end
+		end
+	end
+	if not force_actor and not blocked_object_front and (target.approach == "sign" or it.thing and not target.sign_box) then return end
+	local area = actor_standing_area(it, it.thing)
+	local action = it.action_obj or it.obj
+	local descriptor = n.name and n.name:match("^R0[1-4]A0100$") and u32(action + 0x0C)
+	local krak_pot = descriptor and inram(descriptor, 0x1C) and u8(descriptor) == 100
+		and math.abs(it.x - 1.06) < 0.08 and math.abs(it.z + 2.23) < 0.08
+	local x0, z0, x1, z1 = zone_box(action)
+	if target.sign_box and not guardian_statue and not almighty_statue then x0, z0, x1, z1 = table.unpack(target.sign_box) end
+	if gortress_lieutenant then
+		-- The fight starts from the native action box on the lower floor
+		-- in front of the throne. The boss model is behind that box.
+		if not x0 then target.approach_missing = true return end
+		area.require_selected, target.approach = true, "person"
+	end
+	if x0 then
+		area.x0, area.z0, area.x1, area.z1 = x0, z0, x1, z1
+	else
+		-- A standing lane can be below the actor model on a ramp or steps.
+		-- Check native action reach at each candidate on the actual floor.
+		area.x0, area.z0, area.x1, area.z1 = it.x - 1.5, it.z - 1.5, it.x + 1.5, it.z + 1.5
+		area.y0, area.y1 = it.fy - 1.75, it.fy + 1.75
+	end
+	if it.boss then
+		-- An encounter can be usable from a different surface than its model.
+		-- Finish only where the native selector resolves this exact actor.
+		area.require_selected, target.approach = true, "person"
+	end
+	if almighty_roof then
+		-- The altar and Celestria select from the raised front surface.
+		-- The terrain below overlaps the same horizontal action area.
+		local offer = roof_actor == 5
+		area.x0, area.x1 = -0.55, 0.45
+		area.z0, area.z1 = offer and -4.1 or -3.65, offer and -3.78 or -3.04
+		target.x, target.z, target.gy = 0, offer and -3.93 or -3.23, 1
+		target.search_height, target.approach = target.gy, "front"
+		target.sign_box, target.front_side = nil, nil
+		area.precise_clearance, area.subgrid, area.require_selected = true, true, true
+	end
+	if almighty_statue and x0 and x1 - x0 > 0.32 then
+		-- The near edge can stop a step outside the original search box.
+		area.x1 = x1 - 0.16
+		area.precise_clearance, area.subgrid, area.require_selected = true, true, true
+		target.approach, target.sign_box, target.front_side = "front", nil, nil
+	end
+	if upover_grave then
+		-- The native inscription is reachable from the path south of the grave.
+		-- The model stands well north of that action and gives the wrong approach.
+		area.x0, area.x1, area.z0, area.z1 = 14.4, 15.0, 11.95, 12.45
+		area.require_selected = true
+		target.x, target.z, target.gy = 14.72, 12.21, 1.082
+		target.search_height, target.approach = target.gy, "front"
+		target.sign_box, target.front_side = nil, nil
+	elseif upover_woman then
+		-- Stand on the southwest side, outside the sealed stair's collision.
+		area.x0, area.x1, area.z0, area.z1 = 29.90, 30.20, -3.99, -3.60
+		area.require_selected = true
+		target.x, target.z, target.gy = 30, -3.79, 15.189
+		target.search_height = target.gy
+	end
+	if gortress_tour then
+		-- Finish at the selected conversation. Nearby walls and other
+		-- characters can otherwise turn a close stop into the wrong action.
+		area.require_selected, target.approach = true, "person"
+	end
+	if it.summit_attacker then
+		-- Qualify the live action instead of following an invisible model.
+		area.summit_attacker, area.require_selected = true, true
+	end
+	if summit_dragon then
+		-- The south side of the upper path selects Greygnarl at talking
+		-- distance. Confirm the action after the player has stopped and faced him.
+		area.x0, area.x1, area.z0, area.z1 = -0.28, 0.30, -2.20, -1.94
+		area.require_selected = true
+		target.x, target.z, target.gy = 0, -2.06, 0.039
+		target.search_height = target.gy
+	end
+	if krak_pot then
+		-- Actor 100's counter cuts across the default action grid. Route to
+		-- the supported customer side, and check the native actor and heading
+		-- at each subgrid endpoint and again when autowalk stops.
+		area.x0, area.x1 = it.x - 0.45, it.x + 0.45
+		area.z0, area.z1 = it.z + 0.92, it.z + 1.37
+		area.y0, area.y1 = -0.22, 0.24
+		area.precise_clearance, area.subgrid = true, true
+	end
+	if mayor_at_east_wall then
+		-- The model is outside the usable standing lane beside the wall.
+		area.x0, area.x1 = it.x + 0.12, it.x + 0.43
+		area.z0, area.z1 = it.z - 0.33, it.z + 0.33
+		area.precise_clearance, area.subgrid, area.require_selected = true, true, true
+	end
+	if mayor_house_west_visitor then
+		-- The first-night pose can be reached from the south, where
+		-- both original arrivals select the same visitor.
+		area.x0, area.x1 = it.x - 0.13, it.x + 0.24
+		area.z0, area.z1 = it.z + 0.57, it.z + 0.85
+		area.precise_clearance, area.subgrid, area.require_selected = true, true, true
+	end
+	if church_at_side_aisle then
+		-- The direct approach stops short of this actor. The southwest
+		-- standing area reaches the original talk action.
+		area.x0, area.x1 = it.x - 0.94, it.x - 0.62
+		area.z0, area.z1 = it.z - 0.87, it.z - 0.52
+		area.precise_clearance, area.subgrid, area.require_selected = true, true, true
+	end
+	if quay_captain then
+		-- The ordinary approach can cross the edge of the jetty from the
+		-- coast road. Meet the original talk action on the grounded south side.
+		area.x0, area.x1 = -13.90, -12.98
+		area.z0, area.z1 = -3.42, -3.15
+		area.y0, area.y1 = 0.02, 0.23
+		area.precise_clearance, area.subgrid, area.require_selected = true, true, true
+	end
+	if bloomingdale_east_actor then
+		-- The native interaction starts inside the south side of the box.
+		area.x0, area.x1 = 25.75, 26.14
+		area.z0, area.z1 = 13.77, 14.06
+		target.x, target.z, target.search_height = 25.94, 13.9, -0.428
+	elseif bloomingdale_roof_object then
+		-- Use the supported roof edge next to the original interaction.
+		area.x0, area.x1 = 8.95, 9.23
+		area.z0, area.z1 = 11.31, 11.58
+		target.x, target.z, target.search_height = 9.06, 11.40, 1.694
+	end
+	if bloomingdale_east_actor or bloomingdale_roof_object then
+		target.gy = target.search_height
+		area.precise_clearance, area.subgrid, area.require_selected = true, true, true
+	end
+	if bloomingdale_lower_resident then
+		-- The original talk action is reachable in the outer aisle.
+		area.x0, area.x1 = -4.48, -4.04
+		area.z0, area.z1 = -1.78, -1.45
+		target.x, target.z, target.gy = -4.26, -1.58, 0.050
+		target.search_height = target.gy
+		area.precise_clearance, area.subgrid, area.require_selected = true, true, true
+	end
+	if bloomingdale_house_npc then
+		-- Use the open side of the furniture beside the resident.
+		area.x0, area.x1 = 1.40, 1.88
+		area.z0, area.z1 = 2.35, 2.72
+		target.x, target.z, target.gy = 1.64, 2.56, 0.129
+		target.search_height = target.gy
+		area.precise_clearance, area.subgrid, area.require_selected = true, true, true
+	end
+	if riverside_actor then
+		-- Enter the original action box from the east on the lower bank.
+		area.x0, area.x1 = 4.96, 5.18
+		area.z0, area.z1 = 18.82, 19.06
+		target.x, target.z, target.search_height = 5.10, 18.94, 0.66
+	elseif riverside_visitor then
+		-- Use the open east side. The farther contact points can retire the
+		-- route before the original action selects this character.
+		area.x0, area.x1 = -9.60, -9.35
+		area.z0, area.z1 = 26.54, 26.85
+		target.x, target.z, target.search_height = -9.50, 26.70, 0.66
+	elseif north_bridge_actor then
+		-- The southeast standing area reaches the native action without
+		-- walking into the obstacle beside the actor's position.
+		area.x0, area.x1 = -27.02, -26.77
+		area.z0, area.z1 = -11.78, -11.48
+		target.x, target.z, target.search_height = -26.90, -11.63, 4.16
+	elseif tent_actor then
+		-- Up the step, the front edge of the platform reaches the actor.
+		area.x0, area.x1 = -0.18, 0.18
+		area.z0, area.z1 = -1.02, -0.83
+		target.x, target.z, target.search_height = 0, -0.91, 0.50
+	elseif bank_quest_actor then
+		-- The upper bank is the native standing approach to the quest actor.
+		area.x0, area.x1 = -3.97, -3.62
+		area.z0, area.z1 = -22.22, -21.96
+		target.x, target.z, target.search_height = -3.80, -22.08, 0.95
+	elseif cellar_actor then
+		-- From the stairs, stand on the east side of the counter.
+		area.x0, area.x1 = -2.06, -1.88
+		area.z0, area.z1 = 2.70, 2.85
+		target.x, target.z, target.search_height = -1.95, 2.79, 0.16
+	end
+	if riverside_actor or riverside_visitor or north_bridge_actor or tent_actor or cellar_actor or bank_quest_actor then
+		target.gy = target.search_height
+		area.precise_clearance, area.subgrid, area.require_selected = true, true, true
+	end
+	if final_sphere then
+		-- The original action selects the sphere from the arena in front of
+		-- its floating actor. Plan on that floor and verify the live selector.
+		area.x0, area.x1, area.z0, area.z1 = -0.42, 0.42, -77.35, -76.65
+		area.require_selected = true
+		target.x, target.z, target.gy = 0, -77, 79.70
+		target.search_height, target.approach = target.gy, "front"
+		target.sign_box, target.front_side = nil, nil
+	end
+	if target.search_height then area.y0, area.y1 = target.search_height - 0.32, target.search_height + 0.32 end
+	local actors, selected = field_actor_action_snapshot(action, area)
+	if (force_actor or krak_pot) and not actors then target.approach_missing = true return end
+	-- A live interaction box also owns a lone actor's approach. The avatar's
+	-- position and the game-selected side of a counter can be far apart.
+	local hall_guest = not it.thing and n.name and n.name:match("^R0[1-4]A0300$")
+	if not actors or (#actors < 2 and not x0 and not it.action_obj and not blocked_object_front
+		and not force_actor and not krak_pot and not hall_guest) then return end
+	area.actor, area.actors = selected, actors
+	local owner = actors[selected]
+	if guardian_statue then
+		-- The game uses the statue actor and its authored search area.
+		-- Check the actual selected action before declaring arrival.
+		area.require_selected, target.front_side = true, nil
+	end
+	if hall_guest then
+		area.require_selected = true
+		if math.abs(owner.x + 5.3) < 0.12 and math.abs(owner.z - 6.6) < 0.12 then
+			-- Include the native post's corner clearance when approaching
+			-- the southwest guest. A player already beside it can step away.
+			target.approach_avoid = {{x0 = -1.27, x1 = -0.78, z0 = 3.56, z1 = 4.06, y0 = -0.12, y1 = 0.4, pad = 0}}
+		end
+	end
+	if blocked_object_front then
+		target.x, target.z, target.gy = it.x, it.z, it.fy
+		target.approach, target.front_side = "front", nil
+	end
+	target.trigger_point, target.route_trigger, target.actor_goal = area, area, area
+	target.actor_approach, target.obj = nil, nil
+	target.face, target.square, target.face8 = {owner.x, owner.z}, true, true
+	target.face_msg = "In front of " .. it.label:gsub("%.+$", "")
+		.. ((it.summit_attacker or it.boss) and ". Press A to fight."
+			or (it.thing or final_sphere) and ". Press A to examine." or ". Press A to talk.")
+end
+
+function palace_lower_reentry(item, x, y, z)
+	if u16(MAPID) ~= 406 then return end
+	local enabled = nav_scene_components("C04A0600")
+	if not enabled or enabled[13] or enabled[15]
+		or not room_exit_matches(item, {kind = 0, id = 407, x = 12.063, y = 1.969, z = -8.729})
+		or math.abs(y - 0.18) > 0.16 or (x - 9.35)^2 + (z - 10.35)^2 > 0.3^2 then return end
+	-- The original east landing can go out to the courtyard, reenter
+	-- through the west, and ascend from that distinct arrival in this room.
+	local first = {from_room = 406, kind = 0, id = 400, x = 10.703, y = 1.015, z = 12.026,
+		landing = {x = 12.01, y = -3.80, z = 8.64}}
+	local second = {from_room = 400, kind = 0, id = 406, x = -10.408, y = -3.50, z = 7.072,
+		landing = {x = -9.35, y = 0.18, z = 10.35}}
+	local door = room_live_warp(first)
+	if door then
+		return door, {legs = {first, second}, goal = item, stage = 1, started = frame, story = story_now()}
+	end
+end
+
+
+do
+local function heights_chest_reentry(item, x, y, z)
+	if not is_heights_upper_chest(item) then return end
+	-- The three triangles of the detached ledge sit at 10.5. The hero
+	-- stands 0.1 above them. The main route and the upper chest are elsewhere.
+	if math.abs(y - 10.60) > 0.16 or x < -25.01 or x > -14.72 or z < -8.51 or z > 0.39 then return end
+	local first = {from_room = 7703, kind = 0, id = 7705, x = -18.3, y = 11, z = -7.8,
+		landing = {x = -2.52, y = 0.1, z = 6.7}}
+	local second = {from_room = 7705, kind = 0, id = 7704, x = 8, y = -0.5, z = -7,
+		landing = {x = -11.58, y = 0.12, z = -6.15}}
+	local third = {from_room = 7704, kind = 0, id = 7703, x = 6, y = 0, z = 22,
+		landing = {x = 1.54, y = 5.10, z = -7.12}}
+	local door = room_live_warp(first)
+	if door then
+		return door, {legs = {first, second, third}, goal = item, stage = 1, started = frame, story = story_now()}
+	end
+end
+
+local function realm_leg(room, kind, dest, x, y, z, ax, ay, az)
+	return {from_room = room, kind = kind, id = dest, x = x, y = y, z = z,
+		landing = {x = ax, y = ay, z = az}}
+end
+-- These three entrances settle beyond the usual tolerance of their
+-- authored spawn heights. Keep their actual standing heights for handoff.
+local realm_main_door = realm_leg(4400, 1, 4404, 0, 0, -21, 0.35, -0.296, -2)
+
+function realm_below_entrance(y, z)
+	return y >= -6.2 and y < -0.05 and z >= -16.6 and z < 5.5
+end
+local realm_lower_basement = {
+	realm_leg(4404, 0, 4406, -25.45, -4.58, -4.958, 0, 0.1, 2.25),
+	realm_leg(4406, 0, 4405, -15.12, 0.94, -15.70, -15.15, 0.1, -16.24),
+	realm_leg(4405, 0, 4404, -12.25, 3.5, -43.75, -29.6, 3.1, -15.9),
+	realm_leg(4404, 0, 4407, -15.2, 4, -45, 12.21, 1.6, -25),
+	realm_leg(4407, 0, 4404, 0.4, 0.2, -1.5, -18.96, 0.1, -36.7),
+}
+local realm_annex_south_return = realm_leg(4407, 0, 4404, 7.3, 0.8, 28.2, -12, 2.6, -28.7)
+local realm_annex_lower_return = realm_leg(4407, 0, 4404, -11.7, 0, 35, -25.7, 0.1, -25.8)
+local realm_annex_west_entry = realm_leg(4404, 0, 4407, -25.819, 0, -28.377, -11.6, 0, 32.5)
+local realm_hall_front_exit = realm_leg(4404, 0, 4400, 0.5, 0, 0, 0, 0, -20)
+local realm_hall_middle_annex = realm_leg(4404, 0, 4407, -13.4, 2.5, -29, 5.5, 0, 28.35)
+local realm_hall_far_annex = realm_leg(4404, 0, 4407, -20.147, 0.756, -38.313, 0, 0.3, -3.5)
+local realm_annex_north_return = realm_leg(4407, 0, 4404, 10.2, 2.2, -25.4, -16.4, 4.1, -45)
+local realm_hall_upper_basement = realm_leg(4404, 0, 4405, -30.7, 3, -15.5, -14.1, 2.6, -43.5)
+local realm_hall_lower_basement = realm_leg(4404, 0, 4405, -27.885, -2.5, -9.389, 0, 0.1, 2.5)
+local realm_basement_to_treasury = realm_leg(4405, 0, 4406, -13.8, 0, -16.2, -13.3, 0, -15.62)
+local realm_treasury_to_hall = realm_leg(4406, 0, 4404, 0, 0, 4.5, -25, -4.68, -3.2)
+local realm_interior_two = realm_leg(4404, 0, 4408, 0, 7.87, -58, 0, 0, 0)
+local realm_first_exterior = realm_leg(4408, 0, 4400, -10.8, 0, 41.5, -3.77, 8.1, -28)
+local realm_interior_three = realm_leg(4400, 0, 4409, 6, 11, -28.5, 0, 0.269, 12.2)
+local realm_island_stair = realm_leg(4409, 0, 4411, 0, 3.03, -13.65, 0.3, 0.297, -28)
+local realm_interior_four = realm_leg(4409, 0, 4410, -18.9, 0.84, 4.22, 12.7, 0, 8.8)
+local realm_north_wing_exit = realm_leg(4409, 0, 4410, -20.1, 0.9, -12.2, 12.28, 0.10, -15.17)
+local realm_south_wing_return = realm_leg(4410, 0, 4409, 11.18, 0, 8.9, -20.8, 0.17, 4.49)
+local realm_north_wing_return = realm_leg(4410, 0, 4409, 14, 0, -15.1, -18.13, 0.17, -12.32)
+local realm_four_west_exit = realm_leg(4410, 0, 4400, -15, 0, 17, -6.33, 20.297, -34.51)
+local realm_four_east_entry = realm_leg(4400, 0, 4410, -0.5, 20, -34.3, 13.17, 0.198, 13.9)
+local realm_four_east_exit = realm_leg(4410, 0, 4400, 13.04, 0, 17.5, -0.82, 20.297, -31.47)
+local realm_island_exit = realm_leg(4411, 0, 4400, 0, 0, 54, 1.96, 27.9, -34)
+local realm_shortcut_front = realm_leg(4400, 1, 4412, 6.2, 0, -20, -2.56, 0.1, 1.17)
+
+function realm_exterior_entrance_door(it)
+	return room_exit_matches(it, realm_main_door) or room_exit_matches(it, realm_shortcut_front)
+end
+
+local realm_shortcut_back = realm_leg(4412, 0, 4400, 15.4, 0, 6.7, 14.12, 0.1, -9.2)
+local realm_east_passage = realm_leg(4400, 0, 4412, 13.2, 0, -11, 15, 0.1, 3.13)
+local function realm_east_hall_chest(it)
+	return it.chest and it.fy and math.abs(it.x - 27.9) < 0.02
+		and math.abs(it.fy - 2.1) < 0.02 and math.abs(it.z + 25.09) < 0.02
+end
+
+function realm_exterior_ground_goal(it)
+	local ground_chest = it.chest and it.fy and math.abs(it.x - 17.55) < 0.02
+		and math.abs(it.fy - 0.2) < 0.02 and math.abs(it.z + 14.35) < 0.02
+	local east_passage = it.kind == 0 and room_exit_matches(it, realm_east_passage)
+	return ground_chest or east_passage
+end
+
+function realm_lower_hall_chest(it)
+	return it.chest and it.fy and math.abs(it.x - 27.35) < 0.02
+		and math.abs(it.fy + 3.79) < 0.02 and math.abs(it.z + 2.26) < 0.02
+end
+
+function realm_west_hall_chest(it)
+	return it.chest and it.fy and math.abs(it.x + 27.36) < 0.02
+		and math.abs(it.fy - 2.6) < 0.02 and math.abs(it.z + 37.91) < 0.02
+end
+
+-- These are verified transition sequences. Their first door is chosen by
+-- navigation_job from the current player position, as for other itineraries.
+function realm_hall_return_itineraries(it)
+	local west_chest = realm_west_hall_chest(it)
+	local middle = room_exit_matches(it, realm_hall_middle_annex)
+	local terminal = middle and realm_hall_middle_annex
+	local upper_destination
+	for _, leg in ipairs({realm_lower_basement[4], realm_hall_upper_basement}) do
+		if room_exit_matches(it, leg) then terminal, upper_destination = leg, true end
+	end
+	for _, leg in ipairs({realm_hall_front_exit, realm_annex_west_entry, realm_hall_lower_basement, realm_lower_basement[1]}) do
+		if room_exit_matches(it, leg) then terminal = leg end
+	end
+	if not (west_chest or realm_lower_hall_chest(it) or terminal) then return end
+	if upper_destination then
+		return {
+			{legs = {realm_hall_far_annex, realm_annex_north_return}, terminal = terminal},
+			{legs = {table.unpack(realm_lower_basement, 1, 3)}, terminal = terminal},
+		}
+	end
+	local routes = {
+		{realm_hall_upper_basement, realm_basement_to_treasury, realm_treasury_to_hall},
+		{realm_hall_far_annex, realm_annex_north_return, realm_hall_upper_basement,
+			realm_basement_to_treasury, realm_treasury_to_hall},
+	}
+	if terminal ~= realm_hall_front_exit then routes[#routes + 1] = {realm_hall_front_exit, realm_main_door} end
+	if west_chest or middle then
+		for _, legs in ipairs(routes) do
+			legs[#legs + 1] = realm_annex_west_entry
+			legs[#legs + 1] = realm_annex_south_return
+		end
+		table.insert(routes, 1, {realm_annex_west_entry, realm_annex_south_return})
+	end
+	local trips = {}
+	for _, legs in ipairs(routes) do
+		local landing = legs[#legs].landing
+		trips[#trips + 1] = {legs = legs, terminal = terminal or nil, ax = landing.x, ay = landing.y, az = landing.z}
+	end
+	return trips
+end
+
+function realm_interior_three_treasure(it)
+	if not it.chest or not it.fy or math.abs(it.fy - 0.25) >= 0.02 then return end
+	local first, back
+	if math.abs(it.x - 2.52) < 0.02 and math.abs(it.z + 22.46) < 0.02 then
+		first, back = realm_interior_four, realm_north_wing_return
+	elseif math.abs(it.x + 14.49) < 0.02 and math.abs(it.z - 7.69) < 0.02 then
+		first, back = realm_north_wing_exit, realm_south_wing_return
+	end
+	if first then
+		local at = back.landing
+		return {legs = {first, back}, ax = at.x, ay = at.y, az = at.z}
+	end
+end
+
+function realm_progression_prerequisite(it)
+	local room, x, y, z = u16(MAPID), player_pos()
+	if not x then return end
+	if DQ9_REALM_VINE and DQ9_REALM_VINE.route(it, x, y, z) then
+		-- The measured lane owns its own light checks.
+		return true
+	end
+	local legs, terminal, onward
+	if room == 4404 and ((it.kind == 0 and it.id == 4408) or realm_east_hall_chest(it) or DQ9_REALM_VINE.is_hall_pot(it)) then
+		local pot = DQ9_REALM_VINE.is_hall_pot(it)
+		if pot and x >= 24 and z < -20 and y > 1.85 and y < 2.45 then
+			return true -- The native east vine supplies the next leg.
+		end
+		if DQ9_REALM_VINE.hall_connect(it, x, y, z) then return true end
+		local return_stair = it.kind == 0 and realm_interior_two or nil
+		local options = {
+			{realm_lower_basement[4], realm_lower_basement[5]},
+			{table.unpack(realm_lower_basement)},
+		}
+		if pot and x < 0 and y > 2.15 and y < 3.05 then
+			-- The middle passage leads to the south half of the annex.
+			-- Its lower exit reaches the basement circuit and the far aisle
+			-- at the same height as the first light.
+			table.insert(options, 1, {realm_hall_middle_annex, realm_annex_lower_return,
+				table.unpack(realm_lower_basement)})
+		end
+		for _, candidate in ipairs(options) do
+			local exit = room_live_warp(candidate[1])
+			if exit and DQ9_REALM_VINE.can_reach_exit(exit, x, y, z) then legs, terminal = candidate, return_stair break end
+		end
+	elseif room == 4407 and z < -2 and it.kind == 0
+		and (room_exit_matches(it, realm_annex_south_return)
+			or it.id == 4404 and math.abs(it.x + 11.7) < 0.02 and math.abs(it.z - 35) < 0.02) then
+		-- North and south are separate floors of the annex. The far west hall
+		-- landing reaches the front exit. Its main entrance feeds the lower
+		-- west passage back into the south section of the annex.
+		legs = {realm_lower_basement[5], realm_hall_front_exit, realm_main_door, realm_annex_west_entry}
+		terminal = room_exit_matches(it, realm_annex_south_return) and realm_annex_south_return
+			or realm_leg(4407, 0, 4404, -11.7, 0, 35)
+	elseif room == 4409 and story_now() == 1701 then
+		local components = nav_scene_components("X04A0900")
+		local stairs = room_exit_matches(it, realm_island_stair)
+		if components and realm_northwest_wing(x, z, components)
+			and (stairs or navigation_actor_id(it) == 201) then
+			local northwest = room_live_warp(realm_north_wing_exit)
+			if northwest and DQ9_REALM_VINE.can_reach_exit(northwest, x, y, z) then
+				legs, terminal = {realm_north_wing_exit, realm_south_wing_return}, stairs and realm_island_stair or nil
+				onward = "Then take the east passage back to Interior 3, toward the central hall."
+			end
+		end
+	elseif room == 4410 and x < 0 and it.kind == 0 then
+		for _, exit in ipairs({realm_south_wing_return, realm_north_wing_return, realm_four_east_exit}) do
+			if room_exit_matches(it, exit) then terminal = exit break end
+		end
+		-- The western landing is an isolated pocket. The east stair enters
+		-- the connected section with both passages back to Interior 3.
+		local west = terminal and room_live_warp(realm_four_west_exit)
+		if west and DQ9_REALM_VINE.can_reach_exit(west, x, y, z) then
+			return true, "Use " .. west.label .. ".", west, {
+				legs = {realm_four_west_exit, realm_four_east_entry}, goal = it, terminal = terminal,
+				stage = 1, started = frame, story = story_now(), realm = true,
+				onward = "Once outside, take the east stairs into Interior 4, main section.",
+			}
+		end
+	elseif room == 4400 then
+		local from_entrance = realm_below_entrance(y, z) or y >= -0.05 and y < 3.1 and x < 12.1
+		local ground = realm_exterior_ground_goal(it)
+		if it.kind == 0 and it.id == 4411 and math.abs(y - 20.297) < 0.65 then
+			legs, terminal = {realm_four_east_entry, realm_south_wing_return}, realm_island_stair
+			onward = "Then take the east passage back to Interior 3, toward the central hall."
+		elseif from_entrance and ground and room_live_warp(realm_shortcut_front) then
+			legs = {realm_shortcut_front, realm_shortcut_back}
+		elseif it.chest and it.fy then
+			-- Let players explore the intervening treasure rooms at their own pace.
+			if ground and (from_entrance or y >= 6) then
+				return true, "Reach the lower east exterior from Interior 6, or take the stairs out of Interior 5 and climb down the long vine."
+			end
+			if math.abs(y - it.fy) > 0.65 then
+				if math.abs(it.x - 15.84) < 0.02 and math.abs(it.fy - 13.1) < 0.02
+					and math.abs(it.z + 32.65) < 0.02 then
+					if math.abs(y - 20.297) < 0.65 then
+						return true, "From this high ledge, take the east stairs into Interior 4, main section. Take the east passage back to Interior 3, then the east stairs to the red-chest ledge outside."
+					end
+					return true, "In Interior 3, take the east stairs to the red-chest ledge outside."
+				elseif math.abs(it.x + 41.31) < 0.02 and math.abs(it.fy - 20.2) < 0.02
+					and math.abs(it.z + 38.16) < 0.02 then
+					return true, "From Interior 3, take the northwest passage onward to Interior 4, then the east stairs out to the high exterior and blue chest bridge."
+				end
+			end
+		elseif it.kind == 0 and it.id ~= 4410 and math.abs(y - 20.297) < 0.22 and x < -14 then
+			return true, "First take the east stairs into Interior 4, main section."
+		elseif from_entrance then
+			local return_stair = it.kind == 0 and it.id == 4408
+			local interior_three = it.kind == 0 and it.id == 4409 and math.abs(it.x - 6) < 0.05
+			local island = it.kind == 0 and it.id == 4411
+			if not (return_stair or interior_three or island or ground) then return end
+			legs = {realm_main_door, table.unpack(realm_lower_basement)}
+			if return_stair then
+				terminal = realm_interior_two
+			else
+				legs[#legs + 1] = realm_interior_two
+				legs[#legs + 1] = realm_first_exterior
+				if interior_three then
+					terminal = realm_interior_three
+				else
+					legs[#legs + 1] = realm_interior_three
+					if island then
+						terminal = realm_island_stair
+					else
+						legs[#legs + 1] = realm_island_stair
+						legs[#legs + 1] = realm_island_exit
+					end
+				end
+			end
+		end
+	end
+	if not legs then return end
+	local door = room_live_warp(legs[1])
+	if door then
+		return true, "Use " .. (door.label or "the next exit") .. ".", door, {legs = legs, goal = it, terminal = terminal, realm = true,
+			stage = 1, started = frame, story = story_now(), onward = onward}
+	end
+end
+
+function verified_ascent_reentry(item, x, y, z)
+	local room = u16(MAPID)
+
+	if room == 4401 and is_realm_high_balcony_chest(item) and y > 43 and y < 47 then
+		-- The ladder starts on the low balcony. Use the original return
+		-- circuit through the treasury rather than aiming across the gap.
+		for _, trip in ipairs(native_room_itineraries(room) or {}) do
+			if #trip.legs == 2 and trip.legs[1].id == 4413 and math.abs(trip.legs[1].y - 45) < 0.02
+				and trip.legs[2].id == room and trip.ay and math.abs(trip.ay - 37.31) < 0.1 then
+				local door = room_live_warp(trip.legs[1])
+				if door and DQ9_REALM_VINE.can_reach_exit(door, x, y, z) then
+					return door, {legs = trip.legs, goal = item, stage = 1, started = frame, story = story_now()}
+				end
+			end
+		end
+		return
+	end
+	if room == 7703 then return heights_chest_reentry(item, x, y, z) end
+	if room ~= 9105 then return palace_lower_reentry(item, x, y, z) end
+	if not nav_scene_components("T02A0500")
+		or not room_exit_matches(item, {kind = 0, id = 9107, x = -0.136, y = 3, z = 9.618})
+		or math.abs(y - 0.098) > 0.15 or (x - 10.87)^2 + (z + 6.29)^2 > 0.22^2 then return end
+	-- The other side of the exterior's ramp reenters on the upper floor.
+	local first = {from_room = 9105, kind = 0, id = 9106, x = 3, y = 0.5, z = 16.5,
+		landing = {x = 3.52, y = 0.08, z = 13.5}}
+	local second = {from_room = 9106, kind = 0, id = 9105, x = -10, y = 2, z = 11,
+		landing = {x = -11.62, y = 1.999, z = 14.64}}
+	local door = room_live_warp(first)
+	if door then
+		return door, {legs = {first, second}, goal = item, stage = 1, started = frame, story = story_now()}
+	end
+end
+
+end
+
+-- The island's upper route bends along the high bridge before descending
+-- to two separate light tiles. Plan each measured approach on the currently
+-- published bake so a timer change cannot open a route through a closed wall.
+DQ9_REALM_VINE = {}
+do
+local realm_vine_exit_steps = {
+	{-20.7, 3.197, 9.32, 22}, {-16, 3.197, 10.9}, {-9, 3.197, 14.6},
+	{0, 3.197, 18.7}, {7, 3.197, 21.8}, {8.99, 3.197, 22.73},
+	{12, 1.197, 24}, {15, 1.197, 26}, {14.4, 1.197, 27.25, 24},
+	{14, 1.197, 28}, {-11, 0.879, 28}, {-14, 0.197, 29},
+	{-13.7, 0.197, 30.35, 25}, {-7, 0.197, 34}, {-1, 0.197, 37},
+	{0, 1.035, 45}, {0, 0.197, 51},
+}
+local realm_vine_approach_steps = {
+	{3.7, 0.197, -26.35, 15}, {6, 0.58, -25.4}, {12.5, 1.76, -23.6},
+	{14.35, 2.093, -22.99}, {15.22, 2.19, -22.79}, {17.52, 2.19, -22.02}, {19.9, 2.191, -18.8}, {15.15, 2.19, -18.1, 16},
+	{10.2, 2.19, -18.15}, {4.9, 2.19, -18.15}, {0, 2.19, -18.56},
+	{-5, 2.19, -19.25}, {-10, 2.19, -19.8}, {-15.59, 2.19, -20.47},
+	{-17.21, 2.19, -18.70}, {-15.6, 2.19, -15.45}, {-13.8, 2.19, -14.2, 18},
+	{-9, 2.19, -12.45}, {-3, 2.19, -10.35}, {3, 2.19, -8.25},
+	{9, 2.19, -6.23}, {15, 2.19, -3.75}, {18.1, 2.19, -1.65},
+	{21, 1.9, 1.1}, {20.3, 1.09, 3.1}, {16.94, 0.355, 4.31, 21},
+	{13, 0.197, 4.5}, {5, 0.197, 4.5}, {-4, 0.197, 4.5},
+	{-8, 0.197, 4.5}, {-12, 0.197, 5.5}, {-16, 0.197, 7.1},
+	{-19.05, 0.197, 9.31}, {-21.45, 0.197, 10.72},
+}
+-- Light 23 opens the lower bridge by the west chest. The opposite
+-- approach crosses light 25 first, then enters light 23 from the west.
+local west_chest_from_vine = {table.unpack(realm_vine_exit_steps, 1, 11)}
+west_chest_from_vine[#west_chest_from_vine + 1] = {-13.17, 0.197, 21.14, 23}
+local west_chest_from_exterior = {
+	{0, 1.035, 45}, {-1, 0.197, 37}, {-1.38, 0.197, 36.92, 25},
+	{-7, 0.197, 34}, {-13.7, 0.197, 30.35}, {-14, 0.197, 29},
+	{-13.17, 0.197, 21.14, 23},
+}
+local west_chest_crossing = {
+	{-13.17, 0.197, 21.14, 23}, {-6.83, 0.197, 16.61}, {-3.51, 0.197, 14.79},
+}
+-- The straight chord from the light to the next bank cuts through a
+-- corner. Follow the supported west edge before turning toward light 25.
+local west_bridge_return = {
+	{-6.83, 0.197, 16.61, 23}, {-13.17, 0.197, 21.14}, {-13.17, 0.197, 22.4},
+	{-14.95, 0.197, 24.26}, {-14.95, 0.197, 27.4}, {-14, 0.197, 29},
+}
+local west_chest_to_exterior = {table.unpack(west_bridge_return)}
+local island_south_departure = {
+	{-13.7, 0.197, 30.35, 25}, {-7, 0.197, 34}, {-1, 0.197, 37},
+	{0, 1.035, 45}, {0, 0.197, 51},
+}
+table.move(island_south_departure, 1, #island_south_departure, #west_chest_to_exterior + 1, west_chest_to_exterior)
+
+-- The east chest is below the east walkway. The two light tiles are
+-- approached at their near edges. Descend along the east slope to the chest.
+local island_east_ramp = {
+	{20.95, 2.198, -16.4}, {21.85, 2.198, -14.55, 17},
+	{22.36, 2.95, -9.5}, {22.6, 3.698, -4.95},
+}
+local island_east_bridge = {
+	{22.57, 3.698, -2.97}, {24.58, 3.698, -1.16}, {25.32, 3.698, 4.45},
+	{23.55, 3.698, 6.95}, {23.55, 3.698, 7.63, 20},
+	{23.55, 3.698, 9.3}, {22.65, 3.698, 13.5}, {22.29, 3.698, 15.17},
+	{21.83, 3.698, 16.5},
+}
+local island_east_descent = {
+	{21.8, 3.698, 16.65}, {20.57, 3.698, 17.85}, {19.17, 1.20, 22.09},
+	{18.49, 1.20, 22.54}, {15.65, 1.197, 22.54},
+}
+
+-- The incline is walkable in both directions. On the return, approach
+-- each light from the opposite bank before crossing its original gate.
+local island_east_return = {
+	{16.2, 1.197, 22.13}, {18.78, 1.197, 22.48}, {19.23, 1.20, 22.13},
+	{20.85, 3.698, 18.78}, {21.40, 3.698, 17.66, 20},
+	{22.29, 3.698, 15.17}, {22.65, 3.698, 13.5}, {23.55, 3.698, 9.3},
+	{23.55, 3.698, 7.60}, {23.6, 3.698, 6.87}, {25.32, 3.698, 4.45},
+	{24.58, 3.698, -1.16}, {22.57, 3.698, -2.97}, {22.6, 3.698, -5.20, 17},
+	{22.36, 2.95, -9.5}, {21.85, 2.198, -14.55}, {20.95, 2.198, -16.4},
+	{19.9, 2.198, -18.8},
+}
+
+-- Both Interior 4 stairs land on the east side of the timed bridge.
+-- Follow the original walking lane, then wait for light 21 before crossing.
+local exterior_blue_bridge = {
+	{-10, 20.197, -34.5}, {-14, 20.197, -38},
+	{-17.63, 20.197, -38.13, 21}, {-25.3, 20.197, -37.8},
+	{-25.3, 20.197, -37.43}, {-30.6, 20.197, -37.43},
+	{-38, 20.197, -37.5}, {-40.46, 20.197, -38.16},
+}
+local exterior_blue_from_east = {{-3.8, 20.197, -32.1}, {-7.0, 20.197, -34.2}}
+for _, point in ipairs(exterior_blue_bridge) do
+	exterior_blue_from_east[#exterior_blue_from_east + 1] = point
+end
+-- The same light has a standing trigger on the chest side of the bridge.
+-- End on the east bank so the ordinary planner can take either stair.
+local exterior_blue_return = {
+	{-38, 20.197, -37.5}, {-32.05, 20.197, -37.43, 21},
+	{-30.6, 20.197, -37.43}, {-25.3, 20.197, -37.43},
+	{-25.3, 20.197, -37.8}, {-17.63, 20.197, -38.13},
+	{-14, 20.197, -38}, {-10, 20.197, -34.5},
+}
+-- Tested on the original timed light and eight-direction mover.
+local realm_main_bridge = {
+	{-13.18, 0.1016, -35.75, 10}, {7.5, 0.1016, -36},
+	{16.5, 0.1016, -36}, {17.3081, 0.1016, -35.8364},
+}
+-- Keep each step in the explicit order, including the second light.
+local realm_main_onward = {
+	realm_main_bridge[1], realm_main_bridge[2], realm_main_bridge[3],
+	{22, 0.183, -40.5}, {19.5, 2.602, -44.5}, {11.15, 2.602, -48.18, 11},
+	{10.34, 2.602, -47.74}, {8.101, 3.329, -48.521}, {4.592, 4.512, -49.862},
+	{2.752, 5.108, -50.536}, {2.248, 5.108, -52.34},
+	{1.192, 5.108, -53.491}, {0.851, 5.412, -55.333}, {0.52, 6.91, -57.40},
+}
+local realm_hall_westbound = {
+	{17.31, 0.1016, -35.8364}, {16.77, 0.1016, -35.86, 10}, {16.5, 0.1016, -36}, {7.5, 0.1016, -36},
+	{-13.18, 0.1016, -35.75}, {-18.96, 0.1016, -36.7},
+}
+local realm_east_vine = {
+	realm_main_bridge[1], realm_main_bridge[2], realm_main_bridge[3], realm_main_bridge[4],
+	{22.5852, 0.1016, -35.8364}, {24.1462, 0.1016, -33.8916},
+	{25.73, 0.1024, -32.41},
+}
+local realm_east_chest = {
+	{28.4, 2.1016, -31.4}, {28.7, 2.1016, -28}, {28.74, 2.1016, -25.09},
+}
+local realm_exterior_onward = {
+	{-2.24, 8.098, -27.988}, {-1.38, 8.098, -26.79, 20},
+	{-1.005, 8.098, -26.426}, {2.45, 11.024, -26.426},
+	{4.059, 11.198, -26.556}, {5.51, 11.198, -27.59},
+}
+
+-- The long exterior vine is outside the east end of the light bridge.
+-- Follow the outside edge of the terrace to approach its top from the north.
+local realm_ground_vine = {
+	{6.37, 27.9004, -34}, {10.385, 27.9004, -34.98},
+	{17.43, 27.9004, -39.7, 22}, {35, 27.9004, -39.7},
+	{35, 27.9004, -37}, {35, 27.9004, -31},
+	{33, 27.9004, -25}, {31.75, 27.9004, -21.55},
+}
+local realm_ground_chest = {
+	{29.6, 0.097, -18.7}, {23, 0.097, -16.5}, {18.4, 0.097, -14.35},
+}
+
+-- Interior 2 has fixed collision. Walk its original supported lane
+-- from the main-hall stair to the return outside.
+local realm_interior_two_steps = {
+	{-8.85888672, 0.0964355469, -0.932128906},
+	{-10.9628906, 0.0964355469, 1.93945312},
+	{-11.980957, 0.0964355469, 10.9211426},
+	{-10.0292969, 0.0964355469, 17.8952637},
+	{-9.01123047, 0.0964355469, 18.9133301},
+	{-9.94238281, 0.0964355469, 21.8774414},
+	{-12.9052734, 0.0964355469, 23.9892578},
+	{-11.0507812, 0.0964355469, 35.8791504},
+	{-11.0507812, 0.0964355469, 39.9089355},
+	{-10.6271973, 0.0964355469, 39.7731934},
+	{-10.6271973, 0.0964355469, 40.5407715},
+}
+
+-- The stairs rise from the Starflight landing to the exterior approach.
+-- Walk onto the original light before continuing up the supported centre.
+local realm_express_ascent = {
+	{0, -5.9004, -1.3849, 19}, {0, -5.50, -3.13}, {0, -2.95, -8.12},
+	{0, -0.89, -12.05}, {0, 0.098, -16.4}, {0, 0.098, -18.9},
+}
+
+-- The entrance light also opens the return down to the boarding platform.
+-- Approach the door from the lower walkway so the raised lip is clear.
+local realm_express_to_board = {
+	{0, 0.098, -16.2}, {0, 0.098, -14.42, 19},
+	{0, -0.89, -12.05}, {0, -2.95, -8.12}, {0, -5.5, -3.13},
+	{0, -5.90, 0.93}, {-0.07, -5.90, 2.16}, {-0.19, -5.90, 2.35},
+	{-1.53, -5.90, 2.35}, {-1.75, -5.65, 2.91}, {-1.75, -5.30, 3.88},
+}
+local realm_express_from_shortcut = {
+	{5.20, 0.098, -18.70}, {1.80, 0.098, -19.10}, {0, 0.098, -18.90},
+	table.unpack(realm_express_to_board),
+}
+
+local function realm_route_components()
+	local room = u16(MAPID)
+	if room == 4400 then return nav_scene_components("X04A0000") end
+	if room == 4403 then return nav_scene_components("X04A0300") end
+	if room == 4404 then return nav_scene_components("X04A0400") end
+	if room == 4411 then return nav_scene_components("X04A1100") end
+	if room == 4422 then return nav_scene_components("X04A2200") end
+	if room == 4408 then
+		local nav = nav_ready()
+		if nav and nav.name == "X04A0800" then return true end
+	end
+end
+
+function DQ9_REALM_VINE.is_hall_pot(it)
+	return it.container and it.fy and math.abs(it.fy - 0.1) < 0.02
+		and (math.abs(it.x - 10.8) < 0.02 and math.abs(it.z + 28.1) < 0.02
+			or math.abs(it.x - 11.6) < 0.02 and math.abs(it.z + 27.1) < 0.02)
+end
+
+local function realm_lane_join(n, points, x, y, z, clearance)
+	clearance = clearance or 0.24
+	local first = points[1]
+	local gx, gy, gz = first[1], first[2], first[3]
+	local avoid = avoid_list(nil, nil, x, z, nil, y)
+	local path = {{gx, gz, gy}}
+	if not line_ok3(n, x, z, y - 409 / 4096, gx, gz, clearance, avoid, gy) then
+		local remaining
+		path, remaining = route_probe(n, x, y, z, gx, gz, gy, clearance, true, avoid)
+		local last = path and path[#path]
+		if remaining ~= 0 or not last or not last[3] or math.abs(last[3] - gy) >= 0.08
+			or (last[1] - gx)^2 + (last[2] - gz)^2 >= 0.12^2 then return end
+	end
+	local joined = {}
+	for i = 1, #path - 1 do
+		local p = path[i]
+		joined[#joined + 1] = {p[1], p[3], p[2]}
+	end
+	for _, waypoint in ipairs(points) do joined[#joined + 1] = waypoint end
+	return joined
+end
+
+local function island_east_treasure(n, enabled, x, y, z)
+	local lane
+	if x > 18 and y > 3.48 and z >= 15.9 then
+		lane = x > 22.32 and z < 16.65 and {{22.50, 3.698, 16.62}, table.unpack(island_east_descent)}
+			or island_east_descent
+		return realm_lane_join(n, lane, x, y, z, 0.18)
+	elseif x > 18 and y > 3.48 and z >= -5.4 then
+		local first = 1
+		for index, step in ipairs(island_east_bridge) do
+			if step[3] <= z + 0.5 then first = index end
+		end
+		if enabled[20] then first = math.min(first, 5) end
+		if z >= 1.5 and z < 5.5 then
+			lane = {{23.45, 3.698, 5.4}, table.unpack(island_east_bridge, 4)}
+		else
+			lane = {table.unpack(island_east_bridge, first)}
+		end
+	elseif x > 18.5 and y > 2.05 and z > -19.1 and z < -5.4 then
+		local first = z > -16 and 2 or 1
+		if z > -13.8 and not enabled[17] then first = 3 end
+		lane = {table.unpack(island_east_ramp, first)}
+		for _, step in ipairs(island_east_bridge) do lane[#lane + 1] = step end
+	elseif y >= 0.12 and y < 2.64 and z < -16.5 then
+		-- The common south approach is connected via light 15. The higher
+		-- walkway can join after it when the current board allows the join.
+		local first = 1
+		if y > 1.85 and x > 12 then first = x > 17.2 and z > -22.7 and 7 or 6 end
+		lane = {table.unpack(realm_vine_approach_steps, first, 7)}
+		for _, step in ipairs(island_east_ramp) do lane[#lane + 1] = step end
+		for _, step in ipairs(island_east_bridge) do lane[#lane + 1] = step end
+	else
+		return
+	end
+	for _, step in ipairs(island_east_descent) do lane[#lane + 1] = step end
+	return realm_lane_join(n, lane, x, y, z, 0.18)
+end
+
+local function realm_join_express_ascent(it, x, y, z)
+	if not realm_below_entrance(y, z) then return end
+	local west_chest = it.chest and it.fy and math.abs(it.fy - 0.1) < 0.02
+		and math.abs(it.x + 18.01) < 0.02 and math.abs(it.z + 23.76) < 0.02
+	if not west_chest and not realm_exterior_entrance_door(it) then return end
+	local enabled, n = realm_route_components(), nav_ready()
+	if not enabled or not n then return end
+	local first = 1
+	if not enabled[19] and z < realm_express_ascent[1][3] then
+		for i = 2, #realm_express_ascent do
+			first = i
+			if z > realm_express_ascent[i][3] then break end
+		end
+	end
+	return realm_lane_join(n, {table.unpack(realm_express_ascent, first)}, x, y, z)
+end
+
+function DQ9_REALM_VINE.can_reach_exit(exit, x, y, z)
+	local n = nav_ready()
+	if not n then return end
+	local approach = {x = exit.x, z = exit.z, gy = exit.y0 and exit.y0 + 1 or exit.fy}
+	navigation_approach(n, exit, x, y, z, approach)
+	if approach.approach_missing then return end
+	local avoid = avoid_list(approach.x, approach.z, x, z, exit.id)
+	local path = approach.measured_trigger and measured_warp_path(n, x, y, z, approach.measured_trigger, avoid)
+	if path then return true end
+	local steps = navigation_job(n, x, y, z, approach, approach.x, approach.z, nil, true)
+	local ok, result, remaining = navigation_resume(steps)
+	while ok and coroutine.status(steps) ~= "dead" do
+		coroutine.yield()
+		ok, result, remaining = navigation_resume(steps)
+	end
+	return ok and result and remaining == 0
+end
+
+function DQ9_REALM_VINE.is_east_hall_vine(ladder)
+	local bottom, top = ladder.bottom_end, ladder.top_end
+	return bottom.id == 0 and top.id == 1 and not bottom.destination and not top.destination
+		and math.abs(bottom.x - 26.30) < 0.02 and math.abs(bottom.z + 32.40) < 0.02
+		and math.abs(bottom.y - 0.20) < 0.02 and math.abs(top.y - 2.20) < 0.02
+end
+
+function DQ9_REALM_VINE.hall_connect(it, x, y, z)
+	if u16(MAPID) ~= 4404 or not realm_route_components() then return end
+	local n = nav_ready()
+	if not n then return end
+	local onward = it.kind == 0 and it.id == 4408
+	local west = realm_west_hall_chest(it) or realm_lower_hall_chest(it) or it.kind == 0 and it.id >= 4400 and it.id <= 4407
+	local east_chest = it.chest and it.fy and math.abs(it.x - 27.9) < 0.02
+		and math.abs(it.fy - 2.1) < 0.02 and math.abs(it.z + 25.09) < 0.02
+	local pot = DQ9_REALM_VINE.is_hall_pot(it)
+	if x >= 17.1 and z <= -27 then
+		if x >= 24 then
+			local hero = u32(PLAYER_PTR)
+			if y > 1.85 and y < 2.45 or inram(hero, 0x2CC) and u8(hero + 0x26C) ~= 0 then return end
+		end
+		if not (west or onward) then return end
+		local lane
+		if onward then lane = {table.unpack(realm_main_onward, 4)}
+		elseif z < -38 then lane = {{22, 0.183, -40.5}, {22.5852, 0.1016, -35.8364}, table.unpack(realm_hall_westbound)}
+		else lane = realm_hall_westbound end
+		local joined = realm_lane_join(n, lane, x, y, z)
+		if joined then return joined, false, true, true end
+	elseif onward or east_chest or pot then
+		local lane = onward and realm_main_onward or east_chest and realm_east_vine or realm_main_bridge
+		local joined = realm_lane_join(n, lane, x, y, z)
+		if joined then return joined, east_chest, true, true end
+	end
+end
+
+function DQ9_REALM_VINE.on_sphere_level(y)
+	return y and y >= 78.25 and y <= 81.25
+end
+
+function DQ9_REALM_VINE.route(it, x, y, z, live_join)
+	local room = u16(MAPID)
+	if room == 4403 and it.final_sphere and DQ9_REALM_VINE.on_sphere_level(y) and math.abs(x) >= 8.28 then
+		local enabled, n = realm_route_components(), nav_ready()
+		local light = x > 0 and 10 or 11
+		if enabled and n then
+			local center = floor_near(n, 0, -54.5, 79.70, 0.22)
+			if center then
+				local onward = {0, center, -54.5}
+				if not enabled[light] then return {onward}, false, true end
+				-- Each entrance has its own light at the end of the bank.
+				-- Finish the timed crossing on the central floor before resuming.
+				local tile_x, tile_z = x > 0 and 8.64 or -8.64, -49.56
+				local floor = floor_near(n, tile_x, tile_z, 79.70, 0.22)
+				if floor then return {{tile_x, floor, tile_z, light}, onward}, false, true end
+			end
+		end
+	end
+	if room == 4422 and it.kind == 0 and it.id == 4421 and it.motion and y > 110 then
+		local enabled, n = realm_route_components(), nav_ready()
+		if enabled and enabled[12] and n then
+			-- The same native light volume accepts entry from the upper end.
+			-- Use the live floor to reach its supported strip before descending.
+			local height = floor_near(n, 0, -70.69, 115.95, 0.23)
+			if height then return {{0, height, -70.69, 12}}, false, true end
+		end
+	end
+	if room == 4400 then
+		local ascent = realm_join_express_ascent(it, x, y, z)
+		if ascent then return ascent, false, true, true end
+	end
+	if room == 4400 and it.kind == 0 and it.id == 4410 and math.abs(y - 20.297) < 0.22 and x < -14 then
+		local enabled, n = realm_route_components(), nav_ready()
+		if enabled and n then
+			local first = 1
+			while x >= exterior_blue_return[first][1] + 0.12 do first = first + 1 end
+			if enabled[21] and x < -28 then first = math.min(first, 2) end
+			local joined = realm_lane_join(n, {table.unpack(exterior_blue_return, first)}, x, y, z)
+			if joined then return joined, false, true, true end
+		end
+	end
+	if room == 4404 and live_join then
+		local points, climb, supported, baked = DQ9_REALM_VINE.hall_connect(it, x, y, z)
+		if points then return points, climb, supported, baked end
+	end
+	if room == 4408 and it.kind == 0 and it.id == 4400 and math.abs(it.x + 10.8) < 0.02
+		and math.abs(it.z - 41.5) < 0.02 and (x*x + z*z) < 0.35^2 and math.abs(y - 0.196) < 0.22
+		and realm_route_components() then
+		return realm_interior_two_steps, false, true, true
+	end
+	if room == 4404 and realm_route_components() then
+		local chest = it.chest and it.fy and math.abs(it.x - 27.9) < 0.02
+			and math.abs(it.fy - 2.1) < 0.02 and math.abs(it.z + 25.09) < 0.02
+		if math.abs(y - 0.201) < 0.21 and (x + 18.96)^2 + (z + 36.70)^2 < 0.36^2 then
+			if chest then return realm_east_vine, true, true, true end
+			-- The crossing keeps the approach on the pots' floor. Searching
+			-- from the main entrance can yield a route through the raised ramp.
+			if DQ9_REALM_VINE.is_hall_pot(it) then return realm_main_bridge, false, true, true end
+			if it.kind == 0 and it.id == 4408 then return realm_main_onward, false, true, true end
+		elseif chest and math.abs(y - 2.201) < 0.18
+			and (x - 26.839)^2 + (z + 33.549)^2 < 0.36^2 then
+			return realm_east_chest, false, true, true
+		end
+	end
+	if room == 4400 and it.kind == 1 and it.id == 6401 and realm_route_components()
+		and math.abs(y - 0.198) < 0.25 then
+		if x*x + (z + 20)^2 < 0.35^2 then return realm_express_to_board, false, true, true end
+		if (x - 5.75)^2 + (z + 14.72)^2 < 0.4^2 then
+			return realm_express_from_shortcut, false, true, true
+		end
+	end
+	if room == 4400 and realm_exterior_ground_goal(it) and realm_route_components() then
+		if math.abs(y - 28) < 0.24 and (x - 1.96)^2 + (z + 34)^2 < 0.35^2 then
+			return realm_ground_vine, "down", true, true
+		end
+		if it.chest and math.abs(y - 0.197) < 0.25 and (x - 31.1)^2 + (z + 20.87)^2 < 0.42^2 then
+			return realm_ground_chest, false, true, true
+		end
+	end
+	if room == 4400 and it.kind == 0 and it.id == 4409 and math.abs(it.x - 6) < 0.05
+		and math.abs(y - 8.198) < 0.25 and (x + 3.77)^2 + (z + 28)^2 < 0.36^2
+		and realm_route_components() then
+		return realm_exterior_onward, false, true, true
+	end
+	if u16(MAPID) == 4400 and it.chest and math.abs(it.x + 41.31) < 0.02
+		and math.abs(it.fy - 20.20) < 0.02 and math.abs(it.z + 38.16) < 0.02
+		and math.abs(y - 20.297) < 0.22 and realm_route_components() then
+		if (x + 6.328)^2 + (z + 34.51)^2 < 0.35^2 then return exterior_blue_bridge, false, true, true end
+		if (x + 0.82)^2 + (z + 31.47)^2 < 0.35^2 then return exterior_blue_from_east, false, true, true end
+		if live_join and x >= -16 then
+			local n = nav_ready()
+			local lane = x >= -4 and exterior_blue_from_east or exterior_blue_bridge
+			local joined = n and realm_lane_join(n, lane, x, y, z)
+			if joined then return joined, false, true, true end
+		end
+		return
+	end
+	local island = room == 4411 and nav_scene_components("X04A1100")
+	if not island then return end
+	if live_join and it.chest and it.fy and math.abs(it.x - 14.61) < 0.02
+		and math.abs(it.fy - 1.20) < 0.02 and math.abs(it.z - 22.11) < 0.02 then
+		local n = nav_ready()
+		local joined = n and island_east_treasure(n, island, x, y, z)
+		if joined then return joined, false, true, true end
+	end
+	local west_chest = is_realm_island_west_chest(it)
+	local exterior = it.kind == 0 and it.id == 4400 and it.x == 0 and it.z == 54
+	if not west_chest and not exterior then return end
+	if live_join and math.abs(y - 0.297) < 0.22 then
+		local n = nav_ready()
+		local lane, first = nil, 1
+		if west_chest and x < -7.6 and x > -16 and z > 17.4 and z < 26 then
+			lane = west_chest_crossing
+			if not island[23] and x > -11.8 then first = 2 end
+		elseif exterior and x < -2.7 and x > -16 and z > 12 and z < 30 then
+			lane = west_chest_to_exterior
+			if x < -11.7 and z >= 21 then
+				first = z > 27.35 and 6 or z > 24.25 and 5 or z > 22.4 and 4 or 3
+			end
+		end
+		if lane and n then
+			local joined = realm_lane_join(n, {table.unpack(lane, first)}, x, y, z, 0.18)
+			if joined then return joined, false, true, true end
+		end
+	end
+	if live_join and x >= 14.6 and x < 20.1 and z > 21.1 and z < 23.6 and y > 1.09 and y < 1.70 then
+		local n = nav_ready()
+		local first = x > 18 and 3 or x > 16.7 and 2 or 1
+		local joined = n and realm_lane_join(n, {table.unpack(island_east_return, first)}, x, y, z, 0.18)
+		if joined then return joined, false, true, true end
+	end
+	if live_join and x > 18.5 and x < 21.5 and z > -20.1 and z < -17.7 and y > 2.10 and y < 2.49 then
+		local n = nav_ready()
+		local lane = {table.unpack(realm_vine_approach_steps, 7)}
+		local joined = n and realm_lane_join(n, lane, x, y, z, 0.18)
+		if joined then return joined, true, true end
+	end
+	if math.abs(y - 3.2) < 0.2 and (x + 22.1484)^2 + (z - 9.1199)^2 < 0.32^2 then
+		return west_chest and west_chest_from_vine or realm_vine_exit_steps, false, west_chest
+	end
+	if math.abs(y - 0.297) < 0.16 then
+		if (x - 0.3)^2 + (z + 28)^2 < 0.5^2 then
+			return realm_vine_approach_steps, true, west_chest
+		end
+		if west_chest and (x + 0.1)^2 + (z - 51)^2 < 0.5^2 then
+			return west_chest_from_exterior, false, true
+		end
+		if exterior and (x + 3.51)^2 + (z - 14.79)^2 < 0.37^2 then
+			return west_chest_to_exterior, false, true, true
+		end
+	end
+end
+
+local west_chest_directions
+function DQ9_REALM_VINE.direction_step(it, x, y, z)
+	local components = realm_route_components()
+	if not components then west_chest_directions = nil return end
+	local plan = west_chest_directions
+	local room = u16(MAPID)
+	if plan and (plan.item ~= it or plan.room ~= room or plan.climb and
+		math.abs(y - plan.steps[#plan.steps][2] - 0.1) > 1) then
+		west_chest_directions, plan = nil, nil
+	end
+	if not plan then
+		local steps, climb, supported, baked = DQ9_REALM_VINE.route(it, x, y, z, true)
+		if not supported then return end
+		plan = {item = it, steps = steps, climb = climb, index = 1, room = room, baked = baked}
+		west_chest_directions = plan
+	end
+	local step = plan.steps[plan.index]
+	while step and (x - step[1])^2 + (z - step[3])^2 < 0.18^2 and math.abs(y - step[2] - 0.1) < 0.22 do
+		if step[4] and components[step[4]] then return nil, "The stairs light when you step onto the tile." end
+		plan.index = plan.index + 1
+		step = plan.steps[plan.index]
+	end
+	if step then return step, nil, plan.baked end
+	if plan.climb then
+		local direction = plan.climb == "down" and "down" or "up"
+		return nil, "Walk onto the ladder and hold " .. direction .. " to climb."
+	end
+	west_chest_directions = nil
+end
+
+function DQ9_REALM_VINE.next_step(w)
+	local index = (w.realm_step or 0) + 1
+	local point = w.realm_steps[index]
+	if not point then return false end
+	w.realm_step, w.realm_light_since = index, nil
+	w.x, w.gy, w.z = point[1], point[2], point[3]
+	w.tx0, w.tz0, w.search_height = w.x, w.z, w.gy
+	w.path, w.co, w.stale, w.arrival_height, w.checked_from = nil, nil, nil, nil, nil
+	if w.realm_baked then DQ9_REALM_VINE.follow_step(w) end
+	return true
+end
+function DQ9_REALM_VINE.follow_step(w)
+	local x, _, z = player_pos()
+	if not x then return end
+	local previous = w.realm_steps[w.realm_step - 1]
+	w.seg0 = previous and {previous[1], previous[3]} or {x, z}
+	w.path, w.pi = {{w.x, w.z, w.gy}}, 1
+	w.wbest, w.wprog, w.arrival_height = math.huge, frame, w.gy
+	w.checked_from, w.measured_walk, w.rem = frame, true, 0
+end
+function DQ9_REALM_VINE.waiting_for_light(w)
+	local light = w.realm_steps[w.realm_step][4]
+	if not light then return false end
+	-- Keep movement released until the matching scene confirms the light.
+	local enabled = realm_route_components()
+	return not enabled or enabled[light]
+end
+end
+
+local function prepare_walk(it, ladder_chain_active, room_leg)
 	if not it then say("Pick something on the list first.") return end
-	if it.player and it.elsewhere then say(it.label .. ". Go there first; then they are in this list to walk to.", true) return end
+	if (it.code and it.code ~= here_code()) or (it.grotto and it.grotto ~= DQ9_GROTTO.current) then
+		say("Pick something on this map first.", true)
+		return
+	end
+	if pending or fading() then say("Wait for the map to finish loading.", true) return end
+	if not navigation_item_available(it) then say("That destination is no longer available.", true) return end
+	if DQ9_GROTTO.is_generated(u16(MAPID)) and not nav_ready() then
+		say("This grotto floor has no route geometry ready. Try again after it loads.", true)
+		return
+	end
 	if it.vehicle and it.elsewhere then
 		if SHIP and SHIP.zoomed then
 			say("The ship is not on this map. When you use Zoom or a chimaera wing it follows you, to the dock nearest where you arrive: go out into the fields by the town you came to, and it is in this list.", true)
@@ -8472,316 +13032,130 @@ local function start_walk()
 		end
 		return
 	end
-	if it.via_exit then it = it.via_exit end
+	local via = it.via_exit
+	if via then it = via end
+	local story_gate, event, passage = navigation_prerequisite(it)
+	if story_gate then
+		if not event then
+			if room_leg and ROOM_WALK then ROOM_WALK.waiting = true end
+			say(story_gate, true)
+			return
+		end
+		it, via = event, nil
+		if passage then
+			ROOM_WALK, room_leg = passage, event
+		elseif room_leg and ROOM_WALK then
+			-- This local prerequisite can be completed before the same
+			-- request continues through the selected room exit.
+			ROOM_WALK.waiting = true
+			room_leg = nil
+		end
+	end
+	refresh_route_gate(it)
+	if it.locked and (via or room_leg and not it.route_key_gate) then
+		say("The way is blocked by a locked door.", true)
+		return
+	end
 	if it.sea and it.no_sail then say((it.name or it.label) .. ": " .. it.no_sail .. ".", true) return end
-	local px, _, pz = player_pos()
+	local px, py, pz = player_pos()
 	if not px then say("Cannot walk right now.") return end
-	if reach_mark and it.code == here_code() then reach_mark({ it }) end
+	local action = current_loot_action(it, px, py, pz)
+	if action then stop_walk(action) return end
+	local nv = nav_for()
+	if not nv or nv.nfloors == 0 and not it.sea then
+		say("The collision map is unavailable for this layout.", true)
+		return
+	end
+	if not room_leg and not via then
+		local door, plan = verified_ascent_reentry(it, px, py, pz)
+		if door then
+			it, ROOM_WALK, room_leg = door, plan, true
+			say("The way goes through " .. door.label .. ".", true)
+		end
+	end
+	local realm_steps, realm_climb, _, realm_baked = DQ9_REALM_VINE.route(it, px, py, pz, not room_leg)
+	local blocker = not realm_steps and not room_leg and navigation_breakable_prerequisite(nv, it)
+	local chest_goal = blocker and it.chest and it or nil
+	if blocker then it = blocker end
+	if not realm_steps and not room_leg and not it.monster_slot then navigation_reach(it, nv, px, py, pz) end
 	-- a ladder, or something at another height that only a ladder leads to: walk onto the ladder,
 	-- climb it, then go on
-	-- (not one the mod has a note about how to reach, out of reach from here: the Realm of the
-	-- Mighty's walled garden chest sent you off towards its long vine, which you cannot reach either)
-	-- (unless a run of ladders does lead there from where you are: that chest, from the top of
-	-- the long vine)
-	if not (it.unreachable and item_note(it)) or ladder_route_known(it) then
-		local okl, lw = pcall(ladder_walk, it)
-		if okl and lw then if BEACON then BEACON = nil end return end
-		if not okl then log_line("ladder_walk: " .. tostring(lw)) end
-	end
-	-- the Realm of the Mighty's walled garden: the doors and things down at the front are through
-	-- the room off the garden and out by its door, the shortcut (it opens from inside)
-	if not LADDER_CHAIN and x04_garden_via(it) then
-		do
-			local okn, l = pcall(build_nearby)
-			local way = nil
-			if okn and l then
-				for _, d in ipairs(l) do if d.kind == 0 and d.id == 4412 then way = d end end
-			end
-			if way then
-				local target = it
-				sel_item = way
-				LADDER_CHAIN = true
-				start_walk()
-				LADDER_CHAIN = nil
-				sel_item = target
-				if walk then
-					walk.through = { id = 4412, label = "room off the walled garden", x = way.x, z = way.z }
-					walk.through_item = target
-					say("The way to " .. target.label .. " is through the room off the walled garden: in, out by its door at the far end, and on.", false)
-				end
-				return
-			end
-		end
-	end
-	-- out of reach by the map of walls, but at your own height and not far: the map can be wrong
-	-- (the Bad Cave's floor 1: walls round the foot of the kidnappers' ladder that you walk
-	-- straight through on the way to the hole), so head straight for it, feeling the way
-	local straight = nil
-	if it.sea or it.vehicle then it.unreachable = nil end
-	if it.unreachable then
-		local _, py0 = player_pos()
-		local ty = it.y0 or it.fy or gimmick_y_at(it.x, it.z)
-		local far = math.sqrt((it.x - px) ^ 2 + (it.z - pz) ^ 2)
-		-- (within a step up or down, as the lists count "lower down" and "higher up")
-		-- (the stairs of light up to the dark sphere, after Corvus at the top of the palace: not in
-		-- the map, a straight walk north up them)
-		local light = ((here_map_code() or ""):sub(1, 6) == "X04M03" and (it.boss or (it.label or ""):find("Corvus", 1, true))) or it.straight_in
-		-- (from the door to Disc 3 or Disc 4 at the side: first to the foot of the stairs, in the
-		-- middle; heading straight for the sphere from there walked back into the door to Disc 3)
-		if light and not it.straight_in and (math.abs(px) > 1.5 or pz > -48.5) and not LADDER_CHAIN then
-			local foot = { label = "the foot of the stairs of light", x = 0.0, z = -50.0, fy = 79.8, item = true }
-			sel_item = foot
-			LADDER_CHAIN = true
-			start_walk()
-			LADDER_CHAIN = nil
-			sel_item = it
-			if walk then walk.then_item = it say("Walking to the foot of the stairs of light, then up them to " .. it.label .. ".", false) end
+	local realm_leg = room_leg and ROOM_WALK and ROOM_WALK.realm
+	if not realm_steps and not realm_leg and (not it.follow_point or math.abs(it.fy - py) > 0.75) then
+		local okl, lw = pcall(ladder_walk, it, ladder_chain_active)
+		if okl and lw then
+			walk.room_leg = room_leg ~= nil
+			if BEACON then BEACON = nil end
 			return
 		end
-		if light then straight = true
-		elseif py0 and ty and math.abs(ty - py0) < 1.0 and far < 40 and not it.locked and not locked_door_by(it) and not item_note(it) and not (it.label or ""):find("does not reach", 1, true) then straight = true
-		else say(unreachable_msg(it), true) return end
+		if not okl then log_line("ladder_walk: " .. tostring(lw)) end
+		if it.ladder_destination then say("No usable route to " .. it.label .. ".", true) return end
+	end
+	-- Reachability in the browse list is advisory. A point route still decides
+	-- whether the selected approach can be reached in the current map state.
+	if it.sea or it.vehicle then it.unreachable = nil end
+	if it.unreachable and not realm_steps and not room_leg and not blocker then
+		local _, y = player_pos()
+		local door, plan = room_detour(it, px, y, pz)
+		if door then
+			it, ROOM_WALK, room_leg = door, plan, true
+			say("The way goes through " .. door.label .. ".", true)
+		end
 	end
 	if BEACON then BEACON = nil end      -- an auto walk takes over from the beacon
-	-- a door the story keeps locked for now: no use walking into it (one with a keyhole: you
-	-- may have the key, so go)
-	if it.locked and not it.lock_key and it.inside_lock then say(it.label:gsub("^%l", string.upper) .. ". It opens from its other side: find the way round to there.", true) return end
-	if it.locked and not it.lock_key then say(it.label:gsub("^%l", string.upper) .. ". It will not open yet.", true) return end
 	-- things bumped into on earlier walks (often a person who has since moved) are forgotten
-	local nv0 = nav_for()
-	if nv0 then nv0.bb = {} end
-	walk = { x = it.x, z = it.z, tx0 = it.x, tz0 = it.z, gy = it.y0 and (it.y0 + 1) or it.fy or nil, label = it.label, obj = it.obj, posoff = it.posoff or 0x24, start = frame, code = here_code(), sx = px, sz = pz,
-	         best = 1e9, progress = frame, side = 1, side_until = 0, tries = 0, push = 0, exit = (it.kind == 0) or nil, place = place_key(),
+	if nv then nv.bb = {} end
+	walk = { x = it.x, z = it.z, tx0 = it.x, tz0 = it.z, gy = it.y0 and (it.y0 + 1) or it.fy, label = it.label, obj = it.obj, posoff = it.posoff or 0x24, start = frame, code = here_code(), sx = px, sz = pz,
+	         best = 1e9, progress = frame, push = 0, exit = (it.kind == 0) or nil, place = place_key(),
 	         person = (it.obj and not it.thing and not it.item and not it.monster) or nil,
-	         monster = it.monster or nil, boss = it.boss or nil, origin_map = u16(MAPID),
-	         doorlike = (it.kind == 1 and not it.nx) or nil, item = it }
+	         monster = it.monster or nil, boss = it.boss or nil, origin_map = u16(MAPID), room_leg = room_leg ~= nil,
+	         doorlike = (it.kind == 1 and not it.nx) or nil, item = it, breakable_prerequisite = blocker, chest_goal = chest_goal,
+	         grotto = DQ9_GROTTO.current }
 	walk_resume = nil
-	if it.sea then
-		-- (sailing: to the coast you can land on by the place, round the land and clear of the
-		-- other coasts you can land on)
-		local lp = sea_landing(it.x, it.z)
-		if lp then
-			-- (sail to just off that bit of coast, on the water side, then straight into it until
-			-- the game asks "Disembark?")
-			local w = lp[4]
-			local ex, ez = w[3] - w[1], w[4] - w[2]
-			local el = math.sqrt(ex * ex + ez * ez)
-			local nx, nz = 0, 0
-			if el > 0.01 then nx, nz = -ez / el, ex / el end
-			local c1x, c1z, c2x, c2z = lp[1] + nx * 1.5, lp[2] + nz * 1.5, lp[1] - nx * 1.5, lp[2] - nz * 1.5
-			-- (the water side: a line from the ship to it crosses the coast an even number of times)
-			local function water(x, z) return sea_crossings(px, pz, x, z) % 2 == 0 end
-			local d1, d2 = (c1x - px) ^ 2 + (c1z - pz) ^ 2, (c2x - px) ^ 2 + (c2z - pz) ^ 2
-			if (water(c1x, c1z) and not water(c2x, c2z)) or (water(c1x, c1z) == water(c2x, c2z) and d1 <= d2) then
-				walk.x, walk.z = c1x, c1z
-			else
-				walk.x, walk.z = c2x, c2z
-			end
-			walk.sea_shore = { lp[1], lp[2] }
-		end
-		SEA_LAND_TARGET = lp and lp[3] or nil
-		walk.sea = true
-		walk.things = sea_avoid(px, pz)
+	if realm_steps then
+		walk.exit, walk.doorlike = nil, nil
+		walk.realm_steps, walk.realm_climb, walk.realm_baked = realm_steps, realm_climb, realm_baked
+		DQ9_REALM_VINE.next_step(walk)
+	else
+		navigation_approach(nv, it, px, py, pz, walk)
+		if it.follow_point then walk.search_height = it.fy end
 	end
-	if it.vehicle then
-		-- (the ship is out in the water: walk to where you stepped off it, and face it)
-		walk.x, walk.z = it.wx, it.wz
-		walk.face = { it.x, it.z }
-		-- (then on up against its side, where the game offers to board with A)
-		walk.face_push = 45
-		walk.face_msg = function()
-			local sx, sz = it.x, it.z
-			return "At the ship, " .. directions_to(sx, sz) .. ". Press A to go aboard."
-		end
+	if blocker and walk.face_msg then
+		walk.face_msg = breakable_prerequisite_message(blocker) .. " " .. walk.face_msg
 	end
-	if it.hole then
-		walk.nopath, walk.max_flips = true, 1
-		walk.try_note = "Dropping through the hole. "
+	allow_gate_approach(nv, it, walk)
+	if walk.approach_missing and not walk.gate_first then stop_walk("No usable route to " .. it.label .. ".") return end
+	if route_interaction(it) and not (walk.search_height or walk.chest_search or walk.hold_door or walk.gate_first) then
+		stop_walk("Could not find a usable approach.")
+		return
 	end
-	if straight then
-		walk.nopath, walk.max_flips = true, 1
-		walk.try_note = "The map shows no way there from here, so heading straight for it. "
-	end
-	if it.nx then
-		-- a door: its thin side faces the way in. Start from the side you are on.
-		-- (a door in front of its exit box is always entered from the door's own side)
-		local sgn = ((px - it.x) * it.nx + (pz - it.z) * it.nz) >= 0 and 1 or -1
-		if it.facing then sgn = 1 end
-		-- stairs and the like can only be walked into from one end: if a wall or railing closes
-		-- off your side of it and not the other, go round to the other
-		local nvw = nav_ready()
-		if nvw and not it.facing and it.kind == 0 then
-			local _, py0 = player_pos()
-			-- (at the exit's own height, not yours: from the rise over Batsureg's cave mouth the
-			-- low walls either side of the way in were below you and did not count)
-			local hy = it.y0 and (it.y0 + 0.5) or py0 or 0
-			local function shut_at(fx, fz, ex, ez)
-				local h = floor_near and floor_near(nvw, fx, fz, hy, 1.5) or hy
-				return wall_between3(nvw, fx, fz, ex, ez, h)
-			end
-			local function shut(sg)
-				return shut_at(it.x + it.nx * sg * 1.8, it.z + it.nz * sg * 1.8, it.x + it.nx * sg * 0.3, it.z + it.nz * sg * 0.3)
-			end
-			-- (only to a side with floor to stand on: past an exit at the edge of a field there
-			-- is nothing, and no walls either)
-			local function floor_there(sg)
-				return #floor_heights(nvw, it.x + it.nx * sg * 1.8, it.z + it.nz * sg * 1.8) > 0
-			end
-			if shut(sgn) and not shut(-sgn) and floor_there(-sgn) then sgn = -sgn
-			elseif shut(sgn) and shut(-sgn) and it.x0 and it.x1 and it.z0 and it.z1 then
-				-- shut on both long sides: a way in along it, from one end (Batsureg's cave mouth,
-				-- a sunken way between low walls, open to the east)
-				local tx, tz = -it.nz, it.nx
-				local hl = math.abs(tx) > math.abs(tz) and (it.x1 - it.x0) / 2 or (it.z1 - it.z0) / 2
-				local best
-				for _, sg in ipairs({ 1, -1 }) do
-					local bx, bz = it.x + tx * sg * hl, it.z + tz * sg * hl
-					local fx, fz = bx + tx * sg * 1.8, bz + tz * sg * 1.8
-					local ix, iz = bx - tx * sg * 0.5, bz - tz * sg * 0.5
-					if #floor_heights(nvw, fx, fz) > 0 and not shut_at(fx, fz, ix, iz) then
-						local d = (fx - px) ^ 2 + (fz - pz) ^ 2
-						-- (and on in along it to the far end: standing just inside its end, in
-						-- the cave mouth's sunken way, did not take you through)
-						if not best or d < best.d then best = { d = d, bx = bx, bz = bz, nx = tx * sg, nz = tz * sg, wx = it.x - tx * sg * (hl - 0.5), wz = it.z - tz * sg * (hl - 0.5) } end
-					end
-				end
-				if best then END_DOOR = best end
-			end
-		end
-		walk.door = { x = it.x, z = it.z, nx = it.nx * sgn, nz = it.nz * sgn, flipped = it.facing or false, wx = it.wx, wz = it.wz }
-		if END_DOOR then
-			walk.door.x, walk.door.z, walk.door.nx, walk.door.nz, walk.door.flipped = END_DOOR.bx, END_DOOR.bz, END_DOOR.nx, END_DOOR.nz, true
-			walk.door.wx, walk.door.wz = END_DOOR.wx, END_DOOR.wz
-			END_DOOR = nil
-		end
-		local out = it.facing and 1.4 or 1.8
-		walk.x, walk.z = walk.door.x + walk.door.nx * out, walk.door.z + walk.door.nz * out
-		walk.stage = "front"
-	end
-	-- a well: there is no walking into it, A at its rim climbs down. Stand beside it, facing it.
-	if it.kind == 1 and it.label and it.label:lower():match("^well") then
-		local n = nav_ready()
-		local _, py = player_pos()
-		local best, bd = nil, 1e9
-		for k = 0, 7 do
-			local a = k * math.pi / 4
-			local x, z = it.x + math.cos(a) * 1.25, it.z + math.sin(a) * 1.25
-			local h = n and floor_near(n, x, z, it.fy or py or 0, 1.0)
-			if h and clear_at3(n, x, z, h, 0.25) then
-				local dd = math.sqrt((x - px) ^ 2 + (z - pz) ^ 2)
-				if wall_between3(n, px, pz, x, z, h) then dd = dd + 3 end
-				if dd < bd then best, bd = { x = x, z = z }, dd end
-			end
-		end
-		if best then
-			walk.door, walk.stage, walk.doorlike, walk.exit = nil, nil, nil, nil
-			walk.x, walk.z, walk.face, walk.square = best.x, best.z, { it.x, it.z }, true
-			walk.face_msg = "At the well. Press A to climb down."
-			say((walk.try_note or "") .. "Walking to the well. Press any button to stop.", true)
-			return
+	if walk.hold_door and not walk.approach_height then stop_walk("Could not find a usable approach.") return end
+	local target = walk.actor_prerequisite and walk.actor_prerequisite.label or walk.label
+	if walk.approach == "well" then target = "the well" end
+	if walk.approach == "sign" or walk.approach == "front" then target = "the front of " .. target:gsub("%.+$", "") end
+	if walk.approach == "counter" then target = target .. ", across the counter" end
+	-- The selected request owns the start announcement. A detour's internal
+	-- leg has its own directions and may have the same label as the goal.
+	if story_gate and passage and passage.legs then
+		local onward = passage.onward and (" " .. passage.onward) or ""
+		say("Walking to " .. it.label .. "." .. onward .. " Press any button to stop.", true)
+	elseif story_gate then
+		local approach = it.gate_action and ("the " .. it.label) or it.light_stair and "the tile"
+			or it.kind == 0 and "the exit" or it.door_volume and "the door"
+			or it.obj and not it.thing and "the person" or "the event"
+		say(story_gate .. " Walking to " .. approach .. ". Press any button to stop.", true)
+	elseif WALK_PREPARE and WALK_PREPARE.resume_goal and not blocker and not walk.prerequisite
+		and not walk.actor_prerequisite then
+		-- An intermediate room leg normally starts silently. Speak the
+		-- retained selection once, after the field has accepted the restart.
+		queue("Resuming autowalk to " .. WALK_PREPARE.resume_goal.label .. ".")
+	elseif not room_leg and not blocker and not walk.prerequisite then
+		if walk.actor_prerequisite then
+			say(route_actor_prerequisite_message(walk.actor_prerequisite) .. " Press any button to stop walking.", true)
+		else
+			say((walk.sailing and "Sailing to " or "Walking to ") .. target .. ". Press any button to stop.", true)
 		end
 	end
-	-- something worked from a spot the game marks (the Starflight Express's control panel: A
-	-- does nothing from a step further back): stand in that spot, nearest the thing, and face it
-	-- (not a sign: its marked spot is only where the game notices you, and from the back of it
-	-- you are "standing on the wrong side": the Bad Cave's sign by the bridge, marked on its cave
-	-- side. Signs are read from the camera's side, below.)
-	local se = it.thing and not it.item and sign_entry(it)
-	local is_sign = (se and #se[4] > 0) or (it.label and it.label:find("^sign") and it.rot and sign_front(nav_ready(), it))
-	if it.obj and it.thing and not it.monster and not is_sign then
-		local ok, x0, z0, x1, z1 = pcall(zone_from_table, it.obj)
-		if ok and x0 then
-			local lo_x, hi_x = math.min(x0, x1) + 0.25, math.max(x0, x1) - 0.25
-			local lo_z, hi_z = math.min(z0, z1) + 0.25, math.max(z0, z1) - 0.25
-			if lo_x > hi_x then lo_x, hi_x = (x0 + x1) / 2, (x0 + x1) / 2 end
-			if lo_z > hi_z then lo_z, hi_z = (z0 + z1) / 2, (z0 + z1) / 2 end
-			local sx, sz = math.max(lo_x, math.min(it.x, hi_x)), math.max(lo_z, math.min(it.z, hi_z))
-			-- (the spot nearest the thing can be under the thing itself: stop where the floor
-			-- lets you, if that is still in the marked spot)
-			local nz0 = nav_ready()
-			if nz0 then
-				local px1, py1, pz1 = player_pos()
-				local okp, path = pcall(plan_path, nz0, px1, py1, pz1, sx, sz, nil, 0.45, true, 4000, {})
-				local last = okp and path and path[#path]
-				if last and last[1] >= math.min(x0, x1) and last[1] <= math.max(x0, x1) and last[2] >= math.min(z0, z1) and last[2] <= math.max(z0, z1) then
-					sx, sz = last[1], last[2]
-				end
-			end
-			walk.x, walk.z, walk.obj, walk.face = sx, sz, nil, { it.x, it.z }
-			local lb = it.label:gsub("%.+$", "")
-			walk.face_msg = "In front of " .. lb .. ". Press A."
-			say((walk.try_note or "") .. "Walking to the front of " .. lb .. ". Press any button to stop.", true)
-			return
-		end
-	end
-	-- a sign: go to the side it can be read from and face it
-	if it.thing and not it.item and (it.rot or is_sign) then
-		local fr = sign_front(nav_ready(), it)
-		if fr then
-			walk.x, walk.z, walk.obj, walk.face = fr.x, fr.z, nil, { it.x, it.z }
-			walk.front_side = { it.x, it.z, fr.x - it.x, fr.z - it.z }
-			-- (the game's own box to read it from: arrive inside it, and face the sign straight on,
-			-- slanted if it stands at a slant)
-			walk.sign_box, walk.face8 = fr.box, fr.zoned
-			-- (settle and turn square to it, as at a chest: arriving on the move, the turn to face it
-			-- was lost and you stood with your back to it)
-			walk.square = true
-			local lb = it.label:gsub("%.+$", "")
-			walk.face_msg = "In front of " .. lb .. ". Press A to read it."
-			say((walk.try_note or "") .. "Walking to the front of " .. lb .. ". Press any button to stop.", true)
-			return
-		end
-	end
-	-- a chest, pot or barrel: stand square in front of it, a step away, and face it, so A opens
-	-- it (walking at it ended on a slant beside it, or, where the game lets you, on top of it)
-	if it.stand then
-		-- (the game's own spot to open it from, facing it)
-		walk.x, walk.z, walk.face = it.stand[1], it.stand[2], { it.x, it.z }
-		walk.face_msg = "In front of " .. it.label:gsub("%.+$", "") .. ". Press A."
-	elseif it.item and it.gkind ~= 9 and not it.leads_off then
-		local n = nav_ready()
-		local _, py = player_pos()
-		local best, bd = nil, 1e9
-		for _, o in ipairs({ { 0.95, 0 }, { -0.95, 0 }, { 0, 0.95 }, { 0, -0.95 } }) do
-			local x, z = it.x + o[1], it.z + o[2]
-			local h = n and floor_near(n, x, z, it.fy or py or 0, 1.0)
-			if h and clear_at3(n, x, z, h, 0.2) and not wall_between3(n, x, z, it.x, it.z, h) then
-				-- (nearest your side; one round the back of it costs the walk round)
-				local dd = math.sqrt((x - px) ^ 2 + (z - pz) ^ 2)
-				if wall_between3(n, px, pz, x, z, h) then dd = dd + 3 end
-				if dd < bd then best, bd = { x = x, z = z }, dd end
-			end
-		end
-		if best then
-			walk.x, walk.z, walk.face, walk.square = best.x, best.z, { it.x, it.z }, true
-			walk.face_msg = "In front of " .. it.label:gsub("%.+$", "") .. ". Press A."
-			-- (a chest: lean on it a moment longer; one that is not really there is walked
-			-- into, and is found out at once)
-			if it.gkind == 1 and it.gimmick then walk.face_push = 10 end
-		end
-	end
-	-- someone behind a counter: go round to the front of it (never a monster: a metal slime
-	-- beside a table was walked to "across the counter" and never touched)
-	if it.obj and not it.nx and not it.monster and not it.boss then
-		local n = nav_ready()
-		local _, py = player_pos()
-		local ap = n and counter_approach(n, it.x, it.z, it.y0 or py or 0, it.obj)
-		if ap then
-			walk.x, walk.z, walk.obj, walk.face = ap.x, ap.z, nil, { it.x, it.z }
-			say((walk.try_note or "") .. "Walking to " .. it.label .. ", across the counter. Press any button to stop.", true)
-			return
-		end
-		-- hemmed in by other people (Marion at her table, between her two guests): from a free
-		-- spot round them, across a chair if need be
-		local sp = n and hemmed_spot(n, it.x, it.z, it.fy or py or 0, it.obj)
-		if sp then
-			walk.x, walk.z, walk.obj, walk.face, walk.square = sp.x, sp.z, nil, { it.x, it.z }, true
-			walk.face_msg = "In front of " .. it.label .. ". Press A to talk."
-			say((walk.try_note or "") .. "Walking to " .. it.label .. ". Press any button to stop.", true)
-			return
-		end
-	end
-	say((walk.try_note or "") .. "Walking to " .. it.label .. ". Press any button to stop.", true)
 end
 START_WALK = start_walk
 -- Ladders on the way. Picking a ladder end walks onto it and climbs to the other end. Picking
@@ -8794,22 +13168,99 @@ START_WALK = start_walk
 -- little room as a walk will squeeze through (Heights of Loneliness has a ledge path barely
 -- wider than you). Right at a ladder's end the region can come out as a scrap of the ledge's
 -- lip: try a few spots round it and keep the biggest.
--- (the floods round a spot, remembered for the map you are on: reading down a list, each thing
--- out of reach asks whether a run of ladders leads there, and each asking flooded the same
--- floors again from where you stand and from each ladder's ends, a frame's pause per line)
-REACH_AROUND_CACHE, REACH_AROUND_NV, REACH_AROUND_N = {}, nil, 0
-function reach_around(nv, x, y, z)
-	if REACH_AROUND_NV ~= nv then REACH_AROUND_CACHE, REACH_AROUND_NV, REACH_AROUND_N = {}, nv, 0 end
-	local key = string.format("%d|%d|%d", math.floor(x * 2 + 0.5), math.floor(y * 2 + 0.5), math.floor(z * 2 + 0.5))
-	local c = REACH_AROUND_CACHE[key]
-	if c ~= nil then return c or nil end
-	local R = reach_around_compute(nv, x, y, z)
-	if REACH_AROUND_N > 200 then REACH_AROUND_CACHE, REACH_AROUND_N = {}, 0 end
-	REACH_AROUND_CACHE[key] = R or false
-	REACH_AROUND_N = REACH_AROUND_N + 1
-	return R
+function walk_event_started(state)
+	if state.event ~= nil and access_route_event_stamp then
+		return access_route_event_stamp() ~= state.event
+			or (state.message ~= msg_serial and (rendered_page or DIALOGUE_REVEALING))
+	end
+	if state.page_start == nil then return false end
+	if state.message ~= msg_serial then return true end
+	-- A new page can start revealing before speech has a full sentence.
+	-- Ignore the unchanged old page that was already in memory at start.
+	local start, finish = u32(PAGE_START), u32(PAGE_END)
+	return finish >= start and inram(start, finish - start + 1) and finish - start < 1200
+		and (start ~= state.page_start or finish > state.page_end)
 end
-function reach_around_compute(nv, x, y, z)
+function start_walk(ladder_chain_active, room_leg, follow_request)
+	if FOLLOW_PLAYER and not follow_request then stop_walk("Stopped.") return end
+	local it = room_leg or sel_item
+	if not it then say("Pick something on the list first.") return end
+	if pending or in_battle() or fading() then say("Wait for the map to finish loading.", true) return end
+	if not navigation_controls_ready() then return end
+	if not room_leg and it.celestrian_cell and refresh_celestrian_selection() then it = sel_item end
+	if it.player_slot then read_selected_player(it) return end
+	observe_nav_layout()
+	walk_resume = nil
+	local parked = not room_leg and ROOM_WALK and ROOM_WALK.waiting and ROOM_WALK.goal == sel_item
+	if parked then
+		ROOM_WALK.waiting = nil
+		room_walk_step(false)
+		if WALK_PREPARE then WALK_PREPARE.resume_goal = it end
+		return
+	end
+	-- A stopped walk or manual crossing can continue the same selected trip.
+	-- Check the saved leg against the current room before handing it back.
+	local saved = not room_leg and not ROOM_WALK and ROOM_DIRECTIONS
+	if saved and saved.legs and saved.goal == it then
+		local leg = room_plan_link(saved, saved.stage)
+		if room_plan_in_destination(leg) or leg and u16(MAPID) == leg.from_room
+			or not leg and (here_code() == it.code or saved.terminal and u16(MAPID) == saved.terminal.from_room) then
+			route, ROUTE_PREPARE, BEACON = nil, nil, nil
+			ROOM_WALK, saved.waiting, saved.transfer = saved, nil, nil
+			room_walk_step(false)
+			if WALK_PREPARE then WALK_PREPARE.resume_goal = it end
+			return
+		end
+	end
+	-- The explicit walk takes priority over any advisory directions request.
+	route, ROUTE_PREPARE, BEACON = nil, nil, nil
+	local room_goal = ROOM_WALK and not room_plan_link(ROOM_WALK, ROOM_WALK.stage)
+	if not room_leg or room_goal then ROOM_WALK = nil end
+	WALK_PREPARE = { item = sel_item, leg = room_leg, code = here_code(), grotto = DQ9_GROTTO.current, dialogue = dialogue_serial,
+		follow = follow_request, event = access_route_event_stamp and access_route_event_stamp(), message = msg_serial,
+		page_start = u32(PAGE_START), page_end = u32(PAGE_END),
+		co = navigation_coroutine(function() prepare_walk(it, ladder_chain_active, not room_goal and room_leg or nil) end) }
+end
+function walk_prepare_step(host_pressed)
+	local job = WALK_PREPARE
+	if not job then return end
+	if host_pressed or not job.follow and job.item ~= sel_item then stop_walk("Stopped.") return end
+	if pending or in_battle() or fading() or job.code ~= here_code() or job.grotto ~= DQ9_GROTTO.current
+		or job.dialogue ~= dialogue_serial or not navigation_controls_ready() or walk_event_started(job) then stop_walk() return end
+	local ok, err = navigation_resume(job.co, "autowalk")
+	if not ok then
+		log_route_error("autowalk setup", err)
+		stop_walk("Could not start walking.")
+	elseif coroutine.status(job.co) == "dead" then
+		WALK_PREPARE = nil
+		if walk then
+			walk.selection, walk.follow = job.item, job.follow
+			-- The room trip belongs to the selection. Ending movement during
+			-- a transition or at a prompt must leave the directions available.
+			if ROOM_WALK and ROOM_WALK.legs and ROOM_WALK.goal == job.item then
+				ROOM_DIRECTIONS = ROOM_WALK
+			end
+			walk.event, walk.message = job.event, job.message
+			walk.page_start, walk.page_end = job.page_start, job.page_end
+			if access_routes then walk.route_generation = navigation_generation() end
+		end
+	end
+end
+function reach_around(nv, x, y, z)
+	-- Ladder browse, directions and autowalk can ask the same question.
+	-- Share complete regions for exact starts within one live Realm layout.
+	-- A learned obstacle returns this call to the live collision checks.
+	local cached = nv.name and nv.name:match("^X04A") and nv.bb and next(nv.bb) == nil
+	local key, realm_reach
+	if cached then
+		realm_reach = REACH_BIG.realm_ladder
+		if not realm_reach or realm_reach.nav ~= nv or realm_reach.scene ~= nv.scene_revision then
+			realm_reach = {nav = nv, scene = nv.scene_revision, order = {}, by_start = {}}
+			REACH_BIG.realm_ladder = realm_reach
+		end
+		key = string.pack("<ddd", x, y, z)
+		if realm_reach.by_start[key] then return realm_reach.by_start[key] end
+	end
 	local best = nil
 	for _, o in ipairs({ { 0, 0 }, { 0.8, 0 }, { -0.8, 0 }, { 0, 0.8 }, { 0, -0.8 }, { 1.2, 0 }, { -1.2, 0 }, { 0, 1.2 }, { 0, -1.2 } }) do
 		for _, h in ipairs(floor_heights(nv, x + o[1], z + o[2])) do
@@ -8820,6 +13271,15 @@ function reach_around_compute(nv, x, y, z)
 			end
 		end
 		if best and best.count >= 60 then break end
+	end
+	if cached and best and not best.truncated and realm_reach.nav == nv
+		and realm_reach.scene == nv.scene_revision and next(nv.bb) == nil then
+		local order, by_start = realm_reach.order, realm_reach.by_start
+		if not by_start[key] then
+			if #order == 6 then by_start[table.remove(order, 1)] = nil end
+			order[#order + 1] = key
+		end
+		by_start[key] = best
 	end
 	return best
 end
@@ -8835,8 +13295,6 @@ function ladder_chain(ladders, it, ty, px, py, pz, mid)
 	-- a step round it too)
 	local function ok_end(R, l, y)
 		if not R then return false end
-		-- (a chest: from right beside it, not from past a wall; a ladder end hangs over an edge)
-		if l.item and l.gkind ~= 9 then return reach_near3(R, nv, l.x, l.z, y, true) == true end
 		for _, o in ipairs({ { 0, 0 }, { 0.8, 0 }, { -0.8, 0 }, { 0, 0.8 }, { 0, -0.8 }, { 1.2, 0 }, { -1.2, 0 }, { 0, 1.2 }, { 0, -1.2 } }) do
 			if reach_near3(R, nv, l.x + o[1], l.z + o[2], y) == true then return true end
 		end
@@ -8882,19 +13340,160 @@ function ladder_chain(ladders, it, ty, px, py, pz, mid)
 	end
 	return nil
 end
-function ladder_walk(it)
+function navigation_ladder(it, ladder_chain_active)
 	local ladders = ladder_list()
-	if not LADDER_CHAIN then it.ladder_hops, it.last_ladder = 0, nil end
+	if not ladder_chain_active then it.ladder_hops, it.last_ladder = 0, nil end
 	if #ladders == 0 then return nil end
 	local px, py, pz = player_pos()
 	if not px then return nil end
-	local L, after = nil, nil
-	local mid = on_ladder(px, py, pz)
-	if it.gkind == 9 then
-		for _, l in ipairs(ladders) do
-			if math.abs(l.x - it.x) < 1.0 and math.abs(l.z - it.z) < 1.0 then L = l end
+	local L, after, first_up
+	local mid
+	local player = FOLLOW_PLAYER and multiplayer_controlled_actor() or u32(PLAYER_PTR)
+	if inram(player, 0x2CC) and u8(player + 0x26C) ~= 0 then
+		local bottom, top = u32(player + 0x2C4), u32(player + 0x2C8)
+		for _, ladder in ipairs(ladders) do
+			if ladder.bottom_end.pointer == bottom and ladder.top_end.pointer == top then mid = ladder break end
 		end
-		if not L then return nil end
+		if not mid then return end
+	end
+	local function leg_for(ladder, up, onward)
+		if mid and mid ~= ladder then return end
+		return navigation_ladder_leg(ladder, up, onward), px, pz
+	end
+
+	if u16(MAPID) == 4404 and (realm_west_hall_chest(it) or realm_lower_hall_chest(it)
+		or DQ9_REALM_VINE.is_hall_pot(it) or it.kind == 0 and it.id >= 4400 and it.id <= 4408)
+		and (mid or px >= 24 and pz < -20 and py > 1.85 and py < 2.45) then
+		for _, ladder in ipairs(ladders) do
+			if DQ9_REALM_VINE.is_east_hall_vine(ladder) then return leg_for(ladder, false, it) end
+		end
+	end
+
+	if u16(MAPID) == 4417 then
+		local lower_chest = py < 0.65 and it.chest and math.abs(it.x + 4.03) < 0.02
+			and math.abs(it.fy - 1.6) < 0.02 and math.abs(it.z + 11.02) < 0.02
+		local from_shelf = py > 1.35 and py < 1.85 and px >= -5.4 and px <= -1.5
+			and pz >= -12.2 and pz <= -8.85
+		local shelf_exit = from_shelf and (it.kind == 0 and it.id == 4403
+			and math.abs(it.x + 4) < 0.02 and math.abs(it.z - 2.5) < 0.02
+			or it.gkind == 9 and it.ladder_destination == 4416
+			or it.container and it.x == 5980 / 4096 and it.fy == 409 / 4096
+				and (it.container_id == 527 and it.z == -41492 / 4096
+					or it.container_id == 528 and it.z == -39034 / 4096))
+		if lower_chest or shelf_exit then
+			-- The shelf is just below the usual ladder height threshold.
+			-- Keep the original route usable before the reach cache is ready.
+			for _, ladder in ipairs(ladders) do
+				local bottom, top = ladder.bottom_end, ladder.top_end
+				if bottom.id == 0 and top.id == 1 and not bottom.destination and not top.destination
+					and math.abs(bottom.x + 2) < 0.02 and math.abs(bottom.z + 8.8) < 0.02
+					and math.abs(bottom.y - 0.1) < 0.02 and math.abs(top.y - 1.6) < 0.02 then
+					return leg_for(ladder, not shelf_exit, it)
+				end
+			end
+		end
+	end
+
+	if u16(MAPID) == 4401 then
+		local low_chest = is_realm_high_balcony_chest(it) and math.abs(py - 37.1) < 0.45
+		local shelf_exit = it.kind == 0 and it.id == 4413 and py >= 46.8 and py <= 49.5
+			and px >= -14 and px <= -6.1 and pz >= -51.5 and pz <= -39.8
+		if low_chest or shelf_exit then
+			for _, ladder in ipairs(ladders) do
+				local a, b = ladder.bottom_end, ladder.top_end
+				if a.id == 0 and b.id == 1 and not a.destination and not b.destination
+					and math.abs(a.x + 7.4) < 0.02 and math.abs(a.z + 40.7) < 0.02
+					and math.abs(a.y - 37.11) < 0.04 and math.abs(b.y - 47.1) < 0.04 then
+					return leg_for(ladder, not shelf_exit, it)
+				end
+			end
+		end
+	end
+	-- An authored landing can use its proven vine without searching the
+	-- ledge graph again. The ordinary planner owns other starting positions.
+	local recorded = not mid and u16(MAPID) == 7702 and verified_ladder_entry(nav_ready(), it, px, py, pz)
+	if recorded then
+		for _, ladder in ipairs(ladders) do
+			if ladder.bottom_end.id == recorded.bottom and ladder.top_end.id == recorded.top then
+				local up = recorded.entry == recorded.bottom
+				local terminal = up and ladder.top_end or ladder.bottom_end
+				if not terminal.destination then return leg_for(ladder, up, it) end
+				if terminal.destination == it.ladder_destination then return leg_for(ladder, up) end
+				break
+			end
+		end
+	end
+	-- The library's lower chest is inside the shelf maze. The upper
+	-- aisle reaches it via the north ladder, whose lower end opens inside.
+	if it.chest and u16(MAPID) == 8301 and math.abs(py - 2.15) < 0.30 and it.fy
+		and math.abs(it.x - 5.19) < 0.03 and math.abs(it.fy - 0.20) < 0.03 and math.abs(it.z + 8.73) < 0.03 then
+		for _, ladder in ipairs(ladders) do
+			if ladder.top_end.id == 3 and ladder.bottom_end.id == 2 then
+				local leg = leg_for(ladder, false, it)
+				if leg then return leg, px, pz end
+			end
+		end
+	end
+	-- The upper north stair and the western return use opposite ends of
+	-- the same ladder. The return continues through the side-room portal.
+	local depths_up
+	if it.kind == 0 and u16(MAPID) == 7803 then
+		if room_exit_matches(it, {id = 7805, kind = 0, x = -3.5, y = 0.792, z = -17.121}) then
+			depths_up = true
+		elseif room_exit_matches(it, {id = 7802, kind = 0, x = -16, y = 2, z = 15.5}) then
+			depths_up = false
+		end
+	end
+	if depths_up ~= nil then
+		local nv = nav_ready()
+		if nv and nv.scene_revision then
+			for _, ladder in ipairs(ladders) do
+				local leg = leg_for(ladder, depths_up, it)
+				if leg and not leg.terminal.destination then
+					for _, path in ipairs(leg.volume.verified_walks or {}) do
+						local origin, radius = path.points[1], path.origin_radius
+						if path.layouts[nv.scene_revision] and radius
+							and (mid == ladder or (px - origin[1])^2 + (pz - origin[2])^2 <= radius^2
+								and math.abs(py - origin[3]) < 0.24) then
+							return leg, px, pz
+						end
+					end
+				end
+			end
+		end
+	end
+	if it.gkind == 9 then
+		local picked
+		for _, l in ipairs(ladders) do
+			picked = ladder_marker(l, it.gimmick)
+			if picked then L = l break end
+		end
+		if not picked then return nil end
+		if not picked.destination and not mid then
+			local leg = navigation_ladder_leg(L, not picked.down)
+			if leg and leg.volume.realm_entry then
+				local n = nav_ready()
+				if n and realm_ladder_short_approach(leg.volume, n, px, py, pz,
+					avoid_list(picked.x, picked.z, px, pz, leg.volume.id)) then
+					return leg, px, pz
+				end
+			end
+		end
+		if picked.destination then
+			if picked.destination ~= it.ladder_destination then return nil end
+			local room = u16(MAPID)
+			if mid ~= L and ((room == 7702 and picked.destination == 7703)
+				or (room == 7703 and picked.destination == 7702)) then
+				-- The cross-floor vine can require an ordinary climb first.
+				-- Plan to its local entry and keep the cross-floor marker as the goal.
+				local entry = picked.down and L.bottom_end or L.top_end
+				local first, ascend = ladder_chain(ladders, {
+					x = entry.x, z = entry.z, last_ladder = it.last_ladder
+				}, entry.y, px, py, pz, mid)
+				if first and first ~= L then return leg_for(first, ascend, it) end
+			end
+			return leg_for(L, picked.down)
+		end
 		-- (standing at the picked end already: climb to the other one)
 		-- the end to step on out of reach (a vine up from a ledge you are not on): first the
 		-- ladders that lead to that ledge, then this one
@@ -8914,7 +13513,7 @@ function ladder_walk(it)
 			if not okc then log_line("ladder_chain: " .. tostring(l1)) end
 			if okc and l1 then
 				after = it
-				FIRST_UP = u1
+				first_up = u1
 				L = l1
 			else
 				-- (no run of ladders leads there: not by this ladder from here either)
@@ -8922,29 +13521,35 @@ function ladder_walk(it)
 			end
 		end
 	elseif (it.ladder_hops or 0) < 5 then
-		local ty = it.y0 or it.fy or gimmick_y_at(it.x, it.z)
-		if it.kind == 0 and it.y0 and it.y1 then ty = exit_floor_y(it) end
-		if not ty or (not mid and not it.unreachable and math.abs(ty - py) < 2.0) then return nil end
-		-- (on a ladder now, and what you picked is level with one of its ends: finish the climb to
-		-- that end first. Halfway up the Realm of the Mighty's long vine, the walk to the way into
-		-- L6 at its top walked instead of climbing, and swung up and down the vine)
-		if mid and (math.abs(ty - mid.top) < 2.5 or math.abs(ty - mid.bot) < 2.5) then
-			L, after = mid, it
-			goto ladder_build
+		for i = #ladders, 1, -1 do
+			if ladders[i].bottom_end.destination or ladders[i].top_end.destination then table.remove(ladders, i) end
 		end
+		if #ladders == 0 then return nil end
+		local ty = it.y0 or it.fy or gimmick_y_at(it.x, it.z)
+		if not ty then return nil end
+		local same_level = not mid and not it.unreachable and math.abs(ty - py) < 2.0
+		-- Opposite ledges can be at the same height and still require vines.
+		local room = u16(MAPID)
+		local heights_summit = room == 7703 and room_exit_matches(it,
+			{id = 7706, kind = 0, x = -5.1, y = 20, z = -19.25})
+		local heights_chest = it.chest and (room == 7702 and (
+			math.abs(it.x + 11.31) < 0.02 and math.abs(it.z - 11.87) < 0.02
+			or math.abs(it.x - 3.29) < 0.02 and math.abs(it.z + 12.33) < 0.02)
+			or room == 7703 and is_heights_upper_chest(it))
+		if same_level and not heights_chest and not heights_summit then return nil end
 		-- marked out of reach, but just off a ladder onto the ledge it is on: walk straight there
 		-- (the reach worked out from the very edge of a ledge can be only a scrap of it)
 		if it.unreachable and not mid then
 			local nv0 = nav_ready()
 			local R0 = nv0 and reach_around(nv0, px, py, pz)
-			if R0 and reach_near3(R0, nv0, it.x, it.z, ty, it.item and it.gkind ~= 9) == true then it.unreachable = nil return nil end
+			if R0 and reach_near3(R0, nv0, it.x, it.z, ty) == true then it.unreachable = nil return nil end
 		end
 		-- reachable as it is? then only by the ladder when that is far shorter (Dourbridge's
 		-- walkway is a long way round by the steps, or straight down the ladder)
 		local nv = nav_ready()
 		local function path_len(x0, y0, z0, x1, z1, y1)
 			if not nv then return nil end
-			local okp, path, rem = pcall(plan_path, nv, x0, y0, z0, x1, z1, y1, 0.45, true, 40000, {})
+			local okp, path, rem = pcall(route_probe, nv, x0, y0, z0, x1, z1, y1, 0.45, true, {})
 			if not okp or not path or (rem or 99) > 1.6 then return nil end
 			local len, lx, lz = 0, x0, z0
 			for _, q in ipairs(path) do len = len + math.sqrt((q[1] - lx) ^ 2 + (q[2] - lz) ^ 2) lx, lz = q[1], q[2] end
@@ -8953,6 +13558,7 @@ function ladder_walk(it)
 		local walk_len, no_path = nil, nil
 		if not mid and not it.unreachable then
 			walk_len = path_len(px, py, pz, it.x, it.z, ty)
+			if same_level and walk_len then return nil end
 			-- (no way there on foot, though it was not marked out of reach (just arrived, or a big
 			-- field still being worked out): try the ladders)
 			if not walk_len then no_path = true end
@@ -8986,28 +13592,132 @@ function ladder_walk(it)
 		if not L then return nil end
 		if walk_len and best > walk_len * 0.5 then return nil end
 		after = it
-		if chain_up ~= nil then FIRST_UP = chain_up end
+		if chain_up ~= nil then first_up = chain_up end
 	else
 		return nil
 	end
-	::ladder_build::
 	local up = math.abs(py - L.bot) < math.abs(py - L.top)
-	if FIRST_UP ~= nil then up, FIRST_UP = FIRST_UP, nil end
+	if first_up ~= nil then up = first_up end
 	if mid then
 		up = (after and ((after.y0 or after.fy or gimmick_y_at(after.x, after.z) or 0) > py)) or (not after and it.gkind == 9 and math.abs((it.fy or 0) - L.top) < 0.3)
 	end
-	-- (to the ladder's end at your own height: the other end is right above or below it)
-	local ex, ez = L.x, L.z
-	if up and L.bx then ex, ez = L.bx, L.bz elseif not up and L.tx then ex, ez = L.tx, L.tz end
-	-- (walk to the spot square in front of it, out from the wall or frame it hangs on, the way
-	-- round if need be: Exterior 2's ladder up to the Realm of the Mighty's L6 chest stands in a
-	-- frame open on one side only, and pushing at it from the side you came up on did nothing)
-	local stand = nil
-	if not mid then local oks, st = pcall(ladder_stand, L, up, px, py, pz, true) if oks and st then stand = st end end
-	if stand then ex, ez = stand.x, stand.z end
-	walk = { x = ex, z = ez, tx0 = ex, tz0 = ez, gy = (up and L.bot or L.top) + 1, label = "the ladder", start = frame, code = here_code(), sx = px, sz = pz,
-	         best = 1e9, progress = frame, side = 1, side_until = 0, tries = 0, push = 0, place = place_key(),
-	         ladder = { L = L, up = up, after = after, since = nil, stand0 = stand }, item = it }
+	return leg_for(L, up, after)
+end
+
+-- Native grab positions on the nine Realm layouts with live ladders.
+-- Keep the transfer-only ends out of the entry table. The game's ladder
+-- records still control identity, direction, authored destination and motion.
+do
+local realm_ladder_entries = {
+	[4400] = {[0] = {1, 31.1000977, 0.09765625, -20.8701172}, [1] = {0, 31.3999023, 27.9003906, -20.8999023}},
+	[4401] = {[0] = {1, -7.27490234, 37, -40.8249512}, [1] = {0, -7.39990234, 47, -40.8249512}},
+	[4404] = {[0] = {1, 26.3000488, 0.1015625, -32.3999023}, [1] = {0, 26.6499023, 2.1015625, -32.6499023}},
+	[4411] = {[0] = {1, -22.1499023, 0.197265625, 10.4250488}, [1] = {0, -22.1499023, 3.19726562, 9.74511719}},
+	[4416] = {[0] = {1, -24.3999023, 0, -1.70507812}},
+	[4417] = {[0] = {1, -2, 0, -8.80004883}, [1] = {0, -2, 1.5, -9.30004883}, [2] = {3, -4.77001953, 0, -7.29003906}},
+	[4418] = {[0] = {1, 2, 1.5, -10.5549316}},
+	[4419] = {[0] = {1, 0, 0, -1.60009766}},
+	[4420] = {[0] = {1, 19.3701172, 0.0986328125, 11.6599121}},
+}
+
+local function realm_ladder_anchor(entry, terminal)
+	local room = u16(MAPID)
+	local markers = realm_ladder_entries[room]
+	local point = markers and markers[entry.id]
+	if point and point[1] == terminal.id and not entry.destination
+		and (entry.x - point[2])^2 + (entry.z - point[4])^2 < 1.0
+		and math.abs(entry.y - point[3]) < 0.4 then
+		return point
+	end
+end
+
+function realm_ladder_short_approach(leg, n, x, y, z, avoid)
+	local point = leg and leg.realm_entry
+	local name = point and ("X04A%02d00"):format(u16(MAPID) - 4400)
+	if not name or not n or n.name ~= name then return end
+	local ex, ey, ez = point[2], point[3], point[4]
+	-- Once a player is on the same approach, verify only the short join.
+	-- The live doorway exclusions and the exact height still apply.
+	if (x - ex)^2 + (z - ez)^2 > 2.5^2 or math.abs(y - ey - 409 / 4096) > 0.24 then return end
+	local foot = floor_near(n, x, z, y - 409 / 4096, 0.23)
+	local goal = floor_near(n, ex, ez, ey, 0.08)
+	if foot and goal and inside_route_trigger(leg, ex, goal, ez)
+		and line_ok3(n, x, z, foot, ex, ez, 0.24, avoid, goal) then
+		return {ex, ez, goal}
+	end
+end
+
+function navigation_ladder_leg(ladder, up, onward)
+	local entry = up and ladder.bottom_end or ladder.top_end
+	local terminal = up and ladder.top_end or ladder.bottom_end
+	local volume = door_interaction_volume(entry.pointer)
+	local landing = door_interaction_volume(terminal.pointer)
+	if not volume or not landing then return end
+	volume.subgrid, volume.precise_clearance = true, true
+	volume.realm_entry = realm_ladder_anchor(entry, terminal)
+	if u16(MAPID) == 7702 then
+		-- The recorded turns bind to the selected vine marker and the live
+		-- collision layout, including the long return from floor three.
+		local _, walks = motion_links_for(7702, terminal.destination or 7702, entry.pointer, true)
+		volume.verified_walks = walks
+	elseif u16(MAPID) == 4401 and not up and entry.id == 1 and terminal.id == 0 then
+		-- The native shelf turn avoids a step that the baked route clips.
+		local _, walks = motion_links_for(4401, 4401, entry.pointer, true)
+		volume.verified_walks = walks
+	elseif u16(MAPID) == 8301 and not up and entry.id == 3 and terminal.id == 2 then
+		-- This shelf approach is narrow. Join the verified path in the live
+		-- layout and let the game take over when it accepts the ladder.
+		local _, walks = motion_links_for(8301, 8301, entry.pointer, true)
+		volume.verified_walks, volume.join_measured_suffix = walks, true
+	end
+	return {L = ladder, up = up, after = onward, entry = entry, volume = volume,
+		terminal = terminal, landing = landing}
+end
+end
+
+function DQ9_REALM_VINE.climb(w)
+	for _, ladder in ipairs(ladder_list()) do
+		local bottom, top = ladder.bottom_end, ladder.top_end
+		local room = u16(MAPID)
+		local island = room == 4411 and math.abs(bottom.x + 22.15) < 0.02 and math.abs(bottom.y - 0.20) < 0.02
+			and math.abs(bottom.z - 10.30) < 0.02 and math.abs(top.y - 3.20) < 0.02
+		local east_hall = room == 4404 and math.abs(bottom.x - 26.30) < 0.02
+			and math.abs(bottom.y - 0.20) < 0.02 and math.abs(bottom.z + 32.40) < 0.02
+			and math.abs(top.y - 2.20) < 0.02
+		local exterior = room == 4400 and w.realm_climb == "down"
+			and bottom.id == 0 and top.id == 1 and math.abs(top.y - 28) < 0.02
+			and math.abs(top.x - 31.4) < 0.02 and math.abs(top.z + 20.9) < 0.02
+		if not bottom.destination and not top.destination and (island or east_hall or exterior) then
+			local leg = navigation_ladder_leg(ladder, not exterior, w.item)
+			if not leg then return end
+			w.ladder, w.realm_step, w.realm_steps = leg, nil, nil
+			local entry = leg.entry
+			w.x, w.z, w.gy = entry.x, entry.z, entry.y
+			w.tx0, w.tz0 = entry.x, entry.z
+			w.trigger_point, w.route_trigger, w.ladder_volume = leg.volume, leg.volume, leg.volume
+			w.path, w.co, w.stale, w.arrival_height, w.search_height, w.checked_from = nil, nil, nil, nil, nil, nil
+			if east_hall or exterior then
+				-- At this point the measured walk has reached the original
+				-- entry volume. Let the native ladder selector take over.
+				local px, py, pz = player_pos()
+				w.path, w.pi, w.rem = {{px, pz, py - 409 / 4096}}, 1, 0
+			end
+			return true
+		end
+	end
+end
+
+function ladder_walk(it, ladder_chain_active)
+	local leg, px, pz = navigation_ladder(it, ladder_chain_active)
+	if not leg then return nil end
+	local entry, up, after = leg.entry, leg.up, leg.after
+	local terrain = nav_for()
+	if not native_ladder_engaged(leg) and (not terrain or terrain.nfloors == 0) then return nil end
+	walk = { x = entry.x, z = entry.z, tx0 = entry.x, tz0 = entry.z, gy = entry.y, label = it.ladder_destination and it.label or "the ladder",
+	         start = frame, code = here_code(), sx = px, sz = pz, best = 1e9, progress = frame,
+	         push = 0, place = place_key(), ladder = leg, item = it, grotto = DQ9_GROTTO.current,
+	         trigger_point = leg.volume, route_trigger = leg.volume, ladder_volume = leg.volume,
+	         measured_trigger = leg.volume.verified_walks and leg.volume }
 	walk_resume = nil
 	if after then
 		say("Walking to " .. after.label .. ", by the ladder: " .. (up and "up" or "down") .. " it first. Press any button to stop.", true)
@@ -9017,196 +13727,93 @@ function ladder_walk(it)
 	return true
 end
 -- the ladder leg of a walk: near the ladder, walk onto it, then hold up or down to the other end
-function ladder_step(px, py, pz)
-	local lw = walk.ladder
-	local L = lw.L
-	local d = math.sqrt((L.x - px) ^ 2 + (L.z - pz) ^ 2)
-	local goal = lw.up and L.top or L.bot
-	local onit = py > L.bot + 0.25 and py < L.top - 0.25 and d < 1.3
-	-- (at the other end's height: keep pressing a moment so you step off the ladder)
-	if lw.since and math.abs(py - goal) < 0.3 then lw.at_goal = lw.at_goal or frame else lw.at_goal = nil end
-	if lw.at_goal and (d > 0.6 or frame - lw.at_goal > 20 + WALK_LAG) then
-		-- at the other end
-		local after = lw.after
-		stop_walk()
-		if after then
-			after.ladder_hops = (after.ladder_hops or 0) + 1
-			after.last_ladder = { x = L.x, z = L.z }
-			sel_item = after
-			LADDER_CHAIN = true
-			start_walk()
-			LADDER_CHAIN = nil
-		else
-			say("At the " .. (lw.up and "top" or "bottom") .. " of the ladder.", true)
+function native_ladder_engaged(leg)
+	local player = FOLLOW_PLAYER and multiplayer_controlled_actor() or u32(PLAYER_PTR)
+	local active = inram(player, 0x2CC) and u8(player + 0x26C) ~= 0
+	if not active then return false, false end
+	return u32(player + (leg.up and 0x2C8 or 0x2C4)) == leg.terminal.pointer
+		and u32(player + (leg.up and 0x2C4 or 0x2C8)) == leg.entry.pointer, true, player
+end
+
+function ladder_step(px, py, pz, terrain)
+	local leg = walk.ladder
+	local engaged, climbing, hero = native_ladder_engaged(leg)
+	if engaged then
+		leg.since = leg.since or frame
+		-- Phase 5 has queued the engine's own step to the dismount pose.
+		-- Its height is the surface height on this vine, before the field
+		-- adds the usual standing offset on the next on-foot update.
+		if not leg.terminal.destination and u8(hero + 0x26D) == 5
+			and (leg.up and u16(MAPID) == 4411 or leg.volume and leg.volume.realm_entry) then
+			leg.dismount = {s32(hero + 0xC8) / 4096, s32(hero + 0xCC) / 4096, s32(hero + 0xD0) / 4096}
+		end
+		if frame - leg.since > 60 * 10 then
+			stop_walk("Could not finish climbing the ladder.")
+		elseif not leg.terminal.destination or u8(hero + 0x26D) ~= 6 then
+			joypad.set(leg.up and {Up = true} or {Down = true})
 		end
 		return true
 	end
-	if onit or lw.at_goal or (lw.since and d < 1.6) then
-		lw.since = lw.since or frame
-		-- (given up only when the climb stops getting anywhere, not after a set time: the Realm of
-		-- the Mighty's long vine takes most of ten seconds to climb)
-		if not lw.prog_y or math.abs(py - lw.prog_y) > 0.2 then lw.prog_y, lw.prog_at = py, frame end
-		local stuck = frame - lw.prog_at
-		-- (stopped short of the end: a monster at the foot or the top of it is in the way, the long
-		-- vine's cumulus vex. Say so, and keep pressing till it moves off or comes for you)
-		if stuck > 90 and not lw.at_goal and math.abs(py - goal) > 0.5 then
-			local mon = nil
-			local okm, ms = pcall(monsters)
-			if okm and ms then
-				for _, m in ipairs(ms) do
-					-- (at that end's height: the genies fly past the long vine at all heights)
-					if m.x and (m.x - L.x) ^ 2 + (m.z - L.z) ^ 2 < 3.0 ^ 2 and (not m.my or math.abs(m.my - goal) < 3.0) then mon = m break end
-				end
-			end
-			if mon and not lw.mon_said then
-				lw.mon_said = true
-				say("Stopped on the ladder: " .. (mon.label or "a monster") .. " is in the way at its " .. (lw.up and "top" or "foot") .. ". Waiting for it to move. Press any button to stop.", true)
-			end
-			if (mon and stuck > 60 * 30) or (not mon and stuck > 60 * 5) then
-				stop_walk(mon and ("Still blocked on the ladder by " .. (mon.label or "a monster") .. ". Hold " .. (lw.up and "up" or "down") .. " when it moves off.")
-					or ("Could not climb the ladder. Walk into it, then hold " .. (lw.up and "up" or "down") .. "."))
-				return true
-			end
-		elseif frame - lw.since > 60 * 40 then
-			stop_walk("Could not climb the ladder. Walk into it, then hold " .. (lw.up and "up" or "down") .. ".") return true
-		end
-		pcall(function() joypad.set(lw.up and { Up = true } or { Down = true }) end)
+	if climbing then
+		stop_walk("Could not get onto the ladder.")
 		return true
 	end
-	-- on the way to the spot in front of it: walk on there (the walk's route goes round), then
-	-- straight in from it
-	if lw.stand0 and not lw.stand0_done then
-		local s0 = lw.stand0
-		local ds = math.sqrt((s0.x - px) ^ 2 + (s0.z - pz) ^ 2)
-		-- (the walk's own route, until close: then straight onto the spot, before the walk takes
-		-- itself to have arrived there; Disc 3's short ladder to a chest said "Arrived at the
-		-- ladder" from a step and a half away)
-		if ds > 1.4 and not lw.stand0_at then
-			if frame - walk.start > 60 * 25 then lw.stand0_done = true end
-			return false
-		end
-		if ds > 0.3 and not lw.stand0_at then
-			lw.stand0_near = lw.stand0_near or frame
-			if frame - lw.stand0_near < 90 then
-				pcall(function() joypad.set(DIRS[dir_toward(s0.x - px, s0.z - pz) + 1]) end)
-				return true
-			end
-		end
-		lw.stand0_at = lw.stand0_at or frame
-		if frame - lw.stand0_at > 60 * 4 then lw.stand0_done = true
-		else
-			pcall(function() joypad.set(DIRS[dir_toward(s0.lx - s0.x, s0.lz - s0.z) + 1]) end)
+	if leg.since then
+		-- A cross-floor vine hands movement back to the native transfer.
+		-- The climb flag can clear before the new map is published.
+		if leg.terminal.destination then
+			walk.exit_report = {message = "The climb ended before reaching the destination.",
+				x = px, y = py, z = pz, stable = 0, ready = 0}
 			return true
 		end
-	end
-	-- next to the ladder's end at your height: walk straight onto it
-	if d < 1.6 then
-		lw.near = lw.near or frame
-		-- (right at its end, or still not on after a second: into the wall it hangs on)
-		if d < 0.6 or frame - lw.near > 60 + WALK_LAG then
-			if lw.face == nil then
-				local ex, ez = L.x, L.z
-				if lw.up and L.bx then ex, ez = L.bx, L.bz elseif not lw.up and L.tx then ex, ez = L.tx, L.tz end
-				local fx, fz = ladder_face(L, ex, ez, lw.up and L.bot or L.top)
-				lw.face = fx and { fx, fz } or false
-			end
-			if lw.face and (frame - lw.near) % 180 < 110 then
-				if frame - lw.near > 60 * 8 then stop_walk("At the ladder, but could not get onto it. Walk into it yourself, then hold " .. (lw.up and "up" or "down") .. ".") return true end
-				pcall(function() joypad.set(DIRS[dir_toward(lw.face[1], lw.face[2]) + 1]) end)
-				return true
-			end
+		-- The engine releases the ladder after landing. Resume only on the
+		-- supporting surface at its own terminal. Map transitions are handled
+		-- by the normal field readiness and arrival checks.
+		local dismount = leg.dismount
+		local foot = dismount and dismount[2] or py - 409 / 4096
+		local floor = terrain and floor_near(terrain, px, pz, foot, dismount and 0.12 or 0.23)
+		local wrong_dismount = dismount and ((px - dismount[1])^2 + (pz - dismount[3])^2 >= 0.18^2
+			or math.abs(py - dismount[2]) >= 0.2)
+		if not floor or math.abs(floor - leg.terminal.y) > 0.45
+			or wrong_dismount or box_depth(leg.landing, px, pz) < -0.55 then
+			stop_walk("The climb ended before reaching the destination.")
+			return true
 		end
-		if frame - lw.near > 60 * 8 then stop_walk("At the ladder, but could not get onto it. Walk into it yourself, then hold " .. (lw.up and "up" or "down") .. ".") return true end
-		-- (not on it after two seconds: from the spot square in front of it, straight in. The Old
-		-- School library's ladder down from the bridge, pushed at on a slant, only slid along
-		-- the bridge's edge)
-		if frame - lw.near > 120 then
-			if lw.stand == nil then lw.stand = ladder_stand(L, lw.up, px, py, pz) or false end
-			local s = lw.stand
-			if s then
-				local sd = math.sqrt((s.x - px) ^ 2 + (s.z - pz) ^ 2)
-				if not lw.squared and sd > 0.2 and frame - lw.near < 300 then
-					pcall(function() joypad.set(DIRS[dir_toward(s.x - px, s.z - pz) + 1]) end)
-					return true
-				end
-				lw.squared = true
-				pcall(function() joypad.set(DIRS[dir_toward(s.lx - s.x, s.lz - s.z) + 1]) end)
-				return true
-			end
+		local after = leg.after
+		local room_leg = walk.room_leg and after
+		local follow = walk.follow
+		stop_walk(nil, room_leg)
+		if after then
+			after.ladder_hops = (after.ladder_hops or 0) + 1
+			after.last_ladder = {x = leg.L.x, z = leg.L.z}
+			if not room_leg then sel_item = after end
+			start_walk(true, room_leg, follow)
+		else
+			say("At the " .. (leg.up and "top" or "bottom") .. " of the ladder.", true)
 		end
-		pcall(function() joypad.set(DIRS[dir_toward(L.x - px, L.z - pz) + 1]) end)
 		return true
 	end
-	return false
-end
--- which way the wall a ladder hangs on lies from its end, at that end's height: you get on by
--- walking into it. The Realm of the Mighty's long vine hangs on a slanting wall, so pressing up,
--- or toward the ladder from right on top of its end, only slid you along it.
--- The floor at an exit's door: its box can start a step and a half below that floor (Exterior
--- 2's ways back into L6) or half a step above it (the way into L6 at the top of the long vine).
-function exit_floor_y(it)
-	local nv = nav_ready()
-	local guess = it.y0 + math.min(1.5, (it.y1 - it.y0) / 2)
-	if not nv then return guess end
-	-- (a floor at or just under the bottom of the box first, the highest such: at the way into L6
-	-- a ledge over the door, inside the box, is not where you stand)
-	local fhs = floor_heights(nv, it.x, it.z)
-	local under = nil
-	for _, f in ipairs(fhs) do
-		if f >= it.y0 - 2.0 and f <= it.y0 + 0.8 and (not under or f > under) then under = f end
+	if not walk.path or walk.stale or not inside_route_trigger(leg.volume, px, py, pz) then
+		if not leg.entering then return false end
+		stop_walk("Could not get onto the ladder.")
+		return true
 	end
-	if under then return under end
-	local best, bd = nil, 1e9
-	for _, f in ipairs(fhs) do
-		if f >= it.y0 - 2.0 and f <= it.y1 then
-			local d = math.abs(f - guess)
-			if d < bd then best, bd = f, d end
-		end
+	if not terrain or not floor_near(terrain, px, pz, py - 409 / 4096, 0.23) then
+		stop_walk("Could not get onto the ladder.")
+		return true
 	end
-	return best or guess
-end
-function ladder_face(L, x, z, h)
-	local nv = nav_ready()
-	if not nv then return nil end
-	for _, r in ipairs({ 0.4, 0.7, 1.0, 1.3 }) do
-		local best = nil
-		for k = 0, 15 do
-			local a = k * math.pi / 8
-			local dx, dz = math.sin(a), -math.cos(a)
-			if wall_between3(nv, x, z, x + dx * r, z + dz * r, h + 0.5) then
-				best = best or { 0, 0 }
-				best[1], best[2] = best[1] + dx, best[2] + dz
-			end
-		end
-		if best and (best[1] ~= 0 or best[2] ~= 0) then return best[1], best[2] end
+	-- A supporting baked route has reached the original chooser's volume.
+	-- The marker's authored facing is the only direction submitted here.
+	leg.entering = leg.entering or frame
+	if frame - leg.entering > 60 * 4 then
+		stop_walk("Could not get onto the ladder.")
+		return true
 	end
-	return nil
-end
--- where to stand to step onto a ladder square on: a spot a step out from its end, straight along
--- the map's lines, with floor at your height, on your side of any wall
-function ladder_stand(L, up, px, py, pz, anywhere)
-	local nv = nav_ready()
-	if not nv then return nil end
-	local h = up and L.bot or L.top
-	local lx, lz = L.x, L.z
-	if up and L.bx then lx, lz = L.bx, L.bz elseif not up and L.tx then lx, lz = L.tx, L.tz end
-	local best, bd = nil, 1e9
-	-- (out from the wall the ladder hangs on, not along it: from beside the long vine's foot,
-	-- pushing at it sideways only slid you along the wall)
-	local fx, fz = ladder_face(L, lx, lz, h)
-	for _, o in ipairs({ { 1, 0 }, { -1, 0 }, { 0, 1 }, { 0, -1 } }) do
-		for _, r in ipairs({ 0.7, 0.9, 0.55 }) do
-			local x, z = lx + o[1] * r, lz + o[2] * r
-			local facing = fx and (o[1] * fx + o[2] * fz) / math.sqrt(fx * fx + fz * fz) or -1
-			if facing < -0.5 and floor_near(nv, x, z, h, 0.35) and clear_at3(nv, x, z, h, 0.15) and (anywhere or not wall_between3(nv, px, pz, x, z, h)) then
-				-- (the side most squarely out from the wall first, then the nearest)
-				local dd = (x - px) ^ 2 + (z - pz) ^ 2 + facing * 100
-				if dd < bd then best, bd = { x = x, z = z, lx = lx, lz = lz }, dd end
-				break
-			end
-		end
+	local sign = leg.entry.down and -1 or 1
+	if not walk_push_direction(dir_toward(sign * leg.volume.nx, sign * leg.volume.nz), px, py, pz) then
+		stop_walk("Another entrance blocks the ladder approach.")
 	end
-	return best
+	return true
 end
 -- The way to press to face something square on (up, down, left or right on the screen), not on
 -- a slant: on a slant, A can go to whoever stands beside it instead
@@ -9218,72 +13825,77 @@ function cardinal_dir(fx, fz)
 	else vx, vz = (r >= 0 and rx or -rx), (r >= 0 and rz or -rz) end
 	return dir_toward(vx, vz)
 end
--- Exits such as stairs: the map of walls cannot always reach the exit box itself (a stairway
--- goes down out of the floor). Near it, walk straight into it: toward it, then along each of
--- the two screen directions it lies in, until the place changes.
+-- A measured portal can need its authored push after the final baked step.
+-- Automatic walk triggers already activate during that step.
 function start_exit_push(w, px, pz)
-	if w.door then w.x, w.z, w.obj = w.door.x, w.door.z, nil end      -- the exit box itself
-	local dx, dz = w.x - px, w.z - pz
-	local main = dir_toward(dx, dz)
-	local tries = { main }
-	if main % 2 == 1 then tries[#tries + 1] = (main - 1) % 8 tries[#tries + 1] = (main + 1) % 8
-	else tries[#tries + 1] = (main - 1) % 8 tries[#tries + 1] = (main + 1) % 8 end
-	-- then past it (the exit box of a stairway can sit just beyond the top step)
-	w.pushing = { tries = tries, i = 1, since = frame, best = 1e9, bx = px, bz = pz, prog = frame, start = frame }
+	local portal = w.measured_portal and w.route_trigger
+	if not portal then return false end
+	local dx, dz = portal_inward_direction(portal, px, pz)
+	w.pushing = {dir = dir_toward(dx, dz), start = frame}
+	return true
 end
-function exit_push(w, px, pz, dx, dz, d)
-	local p = w.pushing
-	local moved = math.abs(px - p.bx) + math.abs(pz - p.bz)
-	if moved > 0.15 then p.bx, p.bz, p.prog = px, pz, frame end
-	-- stuck against something for a moment, or walking away from it: try the next way
-	if frame - p.prog > 20 + WALK_LAG or (frame - p.since > 30 + WALK_LAG and d > p.best + 1.0) then
-		p.i, p.since, p.best, p.prog = p.i + 1, frame, 1e9, frame
-		if not p.tries[p.i] then
-			local label, tx, tz = w.label, w.x, w.z
-			stop_walk()
-			say("As close as you can get. " .. label:gsub("^%l", string.upper) .. " is " .. directions_to(tx, tz) .. ". Try walking into it yourself.", true)
-			return
-		end
+function exit_push(w, px, py, pz, terrain)
+	local portal = w.measured_portal and w.route_trigger
+	if not portal or not inside_route_trigger(portal, px, py, pz)
+		or not terrain or not floor_near(terrain, px, pz, py - 409 / 4096, 0.23)
+		or frame - w.pushing.start > 60 * 8 then
+		report_walk_failure(w, terrain, px, py, pz,
+			"At " .. w.label .. ", but it did not take you through. Try walking into it yourself.")
+		return
 	end
-	if d < p.best then p.best = d end
-	if frame - p.start > 60 * 8 then stop_walk("At " .. w.label .. ", but it did not take you through. Try walking into it yourself.") return end
-	local dir = p.tries[p.i]
-	-- the first way keeps aiming at the exit as you move
-	if p.i == 1 and d > 0.3 then dir = dir_toward(dx, dz) end
-	pcall(function() joypad.set(DIRS[dir + 1]) end)
+	w.exit_inside = frame
+	if not walk_push_direction(w.pushing.dir, px, py, pz) then
+		stop_walk("Another entrance blocks this route.")
+	end
 end
 -- A long walk cut short by a monster: once the battle is over and you can move again, walk on
 -- to the same place (any button stops it, as always).
 walk_resume = nil
-function walk_resume_step()
-	local r = walk_resume
-	if not r or walk then return end
-	if not r.battle then
-		if in_battle() then r.battle = true
-		elseif frame - r.frame > 120 then walk_resume = nil end      -- no battle came: you stopped it
-		return
+local function pause_walk_for_battle()
+	if FOLLOW_PLAYER then stop_walk() return end
+	local current = walk or WALK_PREPARE
+	if not current then return end
+	local item = walk and walk.selection or (WALK_PREPARE and WALK_PREPARE.item)
+	if item and not item.monster then
+		walk_resume = { it = item, code = current.code, grotto = current.grotto,
+			room = ROOM_WALK, leg = ROOM_WALK and (walk and walk.item or WALK_PREPARE.leg) }
 	end
-	-- (wait for the battle's last messages to go, and for you to stop pressing buttons to clear
-	-- them: a press would stop the walk again straight away)
-	-- (and for the experience and gold messages after it, which are read as they come up)
-	if in_battle() or frame - battle_seen_frame < 150 or frame - last_dialogue_frame < 90 or fading()
-		or frame - USER_INPUT_FRAME < 60 or frame - LAST_SAY_FRAME < 100 then return end
-	-- (the gold and experience box can still be up, waiting for A: not until you can walk)
-	if u8(0x02109DA4) ~= 1 then return end
-	if here_code() ~= r.code or frame - r.frame > 60 * 120 or SKILL_UI_FRAME > r.frame then walk_resume = nil return end
+	stop_walk()
+end
+function walk_resume_step(host_pressed)
+	local r = walk_resume
+	if not r or walk or WALK_PREPARE then return end
+	if not navigation_field_ready() or host_pressed then return end
+	if access_routes then
+		if not navigation_generation() or rendered_page or DIALOGUE_REVEALING or yesno_visible then return end
+	else
+		local dialogue, _, incomplete = rendered_dialogue()
+		if dialogue or incomplete then return end
+	end
+	if sel_item ~= r.it or here_code() ~= r.code or DQ9_GROTTO.current ~= r.grotto then walk_resume = nil return end
 	walk_resume = nil
-	sel_item = r.it
-	start_walk()
+	ROOM_WALK = r.room
+	doors_cache.frame, doors_cache.town_frame = -1000, -1000
+	start_walk(false, r.leg)
+	if WALK_PREPARE then WALK_PREPARE.resume_goal = r.it end
+end
+
+function toggle_autowalk(host_pressed)
+	if FOLLOW_PLAYER or walk or WALK_PREPARE or ROOM_WALK and not ROOM_WALK.waiting then
+		stop_walk("Stopped.")
+	elseif walk_resume then
+		walk_resume_step(host_pressed)
+	else
+		start_walk()
+	end
 end
 -- Through a building on the way (Bloomingdale's workshop, from its yard): once in, walk out by
 -- its other door back to where you were going from; once out, on to what you picked.
 THROUGH_LEG = nil
 function through_step()
 	local t = THROUGH_LEG
-	if not t or walk then return end
-	-- (a battle on the way, the Realm of the Mighty's room off the walled garden: carry on after it)
-	if in_battle() then t.frame = frame return end
-	if frame - t.frame > 60 * 90 then THROUGH_LEG = nil return end
+	if not t or walk or WALK_PREPARE then return end
+	if frame - t.frame > 60 * 90 or in_battle() then THROUGH_LEG = nil return end
 	if fading() or u8(0x02109DA4) ~= 1 or frame - USER_INPUT_FRAME < 20 or frame - LAST_SAY_FRAME < 40 then return end
 	local id = u16(MAPID)
 	local ok, l = pcall(build_nearby)
@@ -9300,13 +13912,8 @@ function through_step()
 		end
 		if not best or bd < 4 then THROUGH_LEG = nil return end
 		t.stage, t.frame = "leaving", frame
-		-- (the way out is there to be walked to: the room off the Realm of the Mighty's walled
-		-- garden listed its door as out of reach, and the walk then headed straight at it, into the
-		-- wall in the middle, instead of round)
-		best.unreachable = nil
 		sel_item = best
 		start_walk()
-		if walk then walk.through_leg = true end
 	elseif t.stage == "leaving" and id == t.origin then
 		THROUGH_LEG = nil
 		local best, bd = nil, 1e9
@@ -9321,106 +13928,737 @@ function through_step()
 		THROUGH_LEG = nil
 	end
 end
-function walk_step_inner(host_pressed)
-	if not walk then return end
+-- Release the active path at a committed departure. Keep the request until
+-- the new field publishes the intended room and its verified landing.
+function wait_for_room_landing(plan)
+	plan.transfer = plan.transfer or 0
+	stop_walk(nil, true)
+end
+function room_walk_step(host_pressed)
+	local plan = ROOM_WALK
+	if not plan or plan.waiting or walk or WALK_PREPARE then return end
+	if host_pressed or plan.goal ~= sel_item or in_battle() then
+		stop_walk("Stopped.")
+		return
+	end
+	if not navigation_field_ready() or access_routes and not navigation_generation() then return end
+	if not plan.legs and not plan.transfer and frame - (plan.arrived or plan.started) > 600 then
+		stop_walk("Stopped.")
+		return
+	end
+	if plan.story and plan.story ~= story_now() then stop_walk("That route is no longer available.") return end
+	local leg = room_plan_link(plan, plan.stage)
+	if plan.transfer and not room_plan_in_destination(leg) then
+		local origin = leg and (leg.from_room and u16(MAPID) == leg.from_room or not leg.from_room and here_code() == leg.from)
+		if not origin then stop_walk("This entrance led to a different room. Plan the route again.") return end
+		plan.transfer = plan.transfer + 1
+		if plan.transfer > 90 then stop_walk("The passage did not take you through.") end
+		return
+	end
+	if room_plan_in_destination(leg) then
+		local arrived = room_plan_arrived(leg)
+		if arrived == nil then return end
+		if not arrived then stop_walk("This entrance led to a different landing. Plan the route again.") return end
+		plan.stage, plan.arrived, plan.transfer = plan.stage + 1, frame, nil
+		leg = room_plan_link(plan, plan.stage)
+	end
+	if leg and (plan.stage > 1 or plan.legs) then
+		local door = room_itinerary_door(plan, plan.stage)
+		if door then start_walk(false, door) else stop_walk("The next door is unavailable.") end
+	elseif not leg and (plan.terminal or here_code() == plan.goal.code
+		or plan.palace_treasure and u16(MAPID) == 404) then
+		local goal = room_plan_goal(plan)
+		if goal and (goal.chest or goal.container or goal.obj) then sel_item = goal end
+		if goal then start_walk(false, goal) else stop_walk("That destination is no longer available.") end
+	end
+end
+function enters_other_warp(d, px, py, pz, nx, nz, target, through, pad)
+	if (target and target.id == d.id and (target.x - d.x)^2 + (target.z - d.z)^2 < 0.4^2)
+		or (through and through.id == d.id and (through.x - d.x)^2 + (through.z - d.z)^2 < 1.2^2) then return false end
+	local box = d.door_volume or d
+	if not box.x0 or not box.z0 then return false end
+	if box.y0 and py and (py < box.y0 - 0.45 or py > (box.facing and math.min(box.y1, box.y0 + 2) or box.y1) + 0.45) then return false end
+	pad = pad or 0.12
+	local before, after = box_depth(box, px, pz) + pad, box_depth(box, nx, nz) + pad
+	return after > 0 and (before <= 0 or after > before + 0.015)
+end
+do
+local function walk_direction_vector(dir)
+	local buttons = DIRS[dir + 1]
+	local ux, uz, rx, rz = screen_axes()
+	local forward = buttons.Up and 1 or buttons.Down and -1 or 0
+	local right = buttons.Right and 1 or buttons.Left and -1 or 0
+	return buttons, ux * forward + rx * right, uz * forward + rz * right, forward ~= 0 and right ~= 0
+end
+function walk_push_direction(dir, px, py, pz)
+	local buttons, vx, vz, diagonal = walk_direction_vector(dir)
+	local advance = diagonal and 0.32 or 0.45
+	local nx, nz = px + advance * vx, pz + advance * vz
+	local generated = DQ9_GROTTO.is_generated(u16(MAPID))
+	for _, d in ipairs(doors()) do
+		local dx, dz, pad = nx, nz, nil
+		if generated and d.kind == 0 then
+			-- One pad submission lasts one frame. The native grotto mover's
+			-- fast step is 0x324 / 4096, even in the narrow lane beside a stair.
+			local step = diagonal and 0.156 or 0.22
+			dx, dz = px + step * vx, pz + step * vz
+			pad = 0.02
+		end
+		if enters_other_warp(d, px, py, pz, dx, dz, walk.item, walk.through, pad) then return false end
+	end
+	for _, d in ipairs(town_doors()) do
+		if d.door_volume and not d.same_room_door and enters_other_warp(d, px, py, pz, nx, nz, walk.item, walk.through) then return false end
+	end
+	local sent = pcall(joypad.set, buttons)
+	if sent and walk and (walk.exit or walk.stage == "in" or walk.measured_portal) then
+		walk.exit_input = frame
+		if walk.room_leg then
+			local trigger = walk.route_trigger or walk.door and walk.door.volume or walk.item.door_volume or walk.item
+			if trigger.y0 and trigger.y1
+				and (inside_route_trigger(trigger, px, py, pz) or inside_route_trigger(trigger, nx, py, nz)) then
+				walk.room_entry_frame = frame
+			end
+		end
+	end
+	return true
+end
+-- Approach ordinary door fronts on the published terrain. A live door box
+-- can take ownership of the action once the player stands inside it.
+function walk_door_step(terrain, dir, x, y, z, volume, avoid, turning, short_step)
+	local foot = terrain and floor_near(terrain, x, z, y - 409 / 4096, 0.23)
+	if not foot then return false end
+	if not volume or not inside_route_trigger(volume, x, y, z) then
+		local _, vx, vz, diagonal = walk_direction_vector(dir)
+		local reach = (short_step and 0x189 or 0x324) / 4096 / (diagonal and math.sqrt(2) or 1)
+		local nx, nz = x + reach * vx, z + reach * vz
+		local next_floor = floor_near(terrain, nx, nz, foot, 0.23)
+		-- The engine can turn against an object that stops forward motion. Keep
+		-- the floor and unrelated entrance checks for that directional input.
+		local clearance = short_step and 0.2 or 0.24
+		if not next_floor or (short_step or not turning) and not line_ok3(terrain, x, z, foot, nx, nz, clearance, avoid, next_floor) then
+			return false
+		end
+	end
+	return walk_push_direction(dir, x, y, z)
+end
+function face_near_loot(w, n, x, y, z, retry)
+	local it = w.item
+	if not n or not it or not it.fy or not (it.chest or it.container)
+		or not navigation_item_available(it) then return false end
+	local dx, dz = it.x - x, it.z - z
+	local distance = dx * dx + dz * dz
+	if distance < 0.4^2 or distance > 1.2^2 then return false end
+	local foot = floor_near(n, x, z, y - 409 / 4096, 0.12)
+	if not foot or math.abs(foot - it.fy) > 0.25 then return false end
+	local dir = dir_toward(dx, dz)
+	local _, vx, vz, diagonal = walk_direction_vector(dir)
+	local player = u32(PLAYER_PTR)
+	if not inram(player, 0x56) then return false end
+	local facing = u16(player + 0x54) / 4096
+	local dot = (math.sin(facing) * vx + math.cos(facing) * vz) / (diagonal and math.sqrt(2) or 1)
+	return retry(w, n, dir, x, y, z, dot < 0.98, true)
+end
+end
+function walk_motion_step(w, x, y, z)
+	local previous = w.motion_progress
+	if not previous and not navigation_item_available(w.item) then
+		stop_walk("That destination is no longer available.")
+		return
+	end
+	if not previous or (previous.x - x)^2 + (previous.y - y)^2 + (previous.z - z)^2 >= 0.08^2 then
+		previous = { x = x, y = y, z = z, frame = frame }
+		w.motion_progress = previous
+	elseif frame - previous.frame > 30 then
+		stop_walk(w.motion.lift and "Could not enter the rising wind."
+			or w.motion.level_walk and "Could not walk through the exit." or "Could not take the drop.")
+		return
+	end
+	-- Release horizontal input once the native fall can enter this box.
+	-- The field owns gravity, activation and the map transition.
+	local item, lift = w.item, w.motion.lift
+	local tx, tz = item.x, item.z
+	if lift then
+		local record = motion_lift_marker(lift, w.lift_marker)
+		if not record then
+			stop_walk("That destination is no longer available.")
+			return
+		end
+		w.lift_marker = record
+		w.lift_engaged = w.lift_engaged or motion_lift_engaged(record)
+		if w.lift_engaged then return end
+		tx, tz = lift[1] / 4096, lift[3] / 4096
+	elseif not w.motion.level_walk and y < w.motion.y - 0.2 and box_depth(item, x, z) > 0.3 then
+		return
+	end
+	if not walk_push_direction(dir_toward(tx - x, tz - z), x, y, z) then
+		stop_walk("Another entrance blocks this route.")
+	end
+end
+
+function breakable_in_walk_path(target, x, y, z, dx, dz)
+	local field = u32(0x021D82E4)
+	if not inram(field, 0x36C0) or u8(field + 0x36B4) ~= 5 then return end
+	local action = u32(field + 0x36BC)
+	if target and action == target.container or not selected_container(action) then return end
+	local rx, rz = s32(action + 0x24) / 4096 - x, s32(action + 0x2C) / 4096 - z
+	if math.abs(s32(action + 0x28) / 4096 - y) >= 1 then return end
+	local length = math.sqrt(dx * dx + dz * dz)
+	local dot = rx * dx + rz * dz
+	if dot <= 0 then return end
+	local player = u32(PLAYER_PTR)
+	if not inram(player, 0x68) then return end
+	-- The native container contact radius is half the actor width plus 0.5.
+	-- Check the next movement step before treating the selected action as relevant.
+	local width = u32(player + 0x64)
+	if width <= 0 or width > 4 * 4096 then return end
+	local radius = 0.5 + width / 8192
+	local step = math.min(length, dot / length, 0x324 / 4096) / length
+	if (rx - dx * step)^2 + (rz - dz * step)^2 >= radius^2 then return end
+	for _, item in ipairs(map_items()) do
+		if item.container == action then return item end
+	end
+end
+
+function breakable_in_walk_message(item)
+	return "The " .. item.label .. " in front of you can be broken. Press A, then try the route again."
+end
+
+function walk_replan_blocked(w, x, y, z)
+	local blocked = w.blocked_at
+	if blocked and math.abs(y - blocked.y) < 0.5
+		and (x - blocked.x)^2 + (z - blocked.z)^2 < 0.7^2 then
+		blocked.attempts = blocked.attempts + 1
+	else
+		blocked = { x = x, y = y, z = z, attempts = 1 }
+		w.blocked_at = blocked
+	end
+	return blocked.attempts >= 3
+end
+function item_interaction_near(w, x, y, z, facing)
+	if not w.face or not w.search_height or not y or math.abs(w.search_height - y) > 0.48 or not facing then return false end
+	if w.well and (x <= w.item.x0 or x >= w.item.x1 or z <= w.item.z0 or z >= w.item.z1) then return false end
+	local distance2 = (w.face[1] - x)^2 + (w.face[2] - z)^2
+	return distance2 >= 0.5^2 and distance2 <= (w.approach == "well" and 1.5 or 1.18)^2
+end
+-- The last directional press may still carry the hero past a short-range
+-- action on the next update. Confirm the action after releasing the pad.
+local function interaction_still()
+	local player = u32(PLAYER_PTR)
+	return not inram(player, 0xB4) or u16(player + 0xB2) == 0
+end
+
+-- Short one-frame inputs use the same floor and warp guards as door
+-- approaches. Observe the field between inputs so another object's action
+-- cannot complete the route, and stay close to the original stopping point.
+local function retry_interaction_step(w, terrain, dir, x, y, z, turning, short_step)
+	local step = w.interaction_step
+	if step then
+		if (x - step.x)^2 + (z - step.z)^2 > 0.35^2 or math.abs(y - step.y) > 0.18 then return false end
+		if frame < step.observe_at then return true end
+	else
+		step = {x = x, y = y, z = z, turns = 0, advances = 0}
+	end
+	-- The native heading step can take sixteen input frames for a half-turn.
+	-- Do not keep walking forward once facing is correct.
+	local counter, limit = turning and "turns" or "advances", turning and 18 or 4
+	if step[counter] >= limit or not walk_door_step(terrain, dir, x, y, z, nil, w.plan_avoid, turning, short_step) then return false end
+	step[counter], step.observe_at = step[counter] + 1, frame + (turning and 1 or 3)
+	w.interaction_step = step
+	return true
+end
+
+local function walk_plan_complete(w, n, path, remaining, sx, sy, sz)
+	if w.approach_missing then return false end
+	local last = path and (path[#path] or sx and {sx, sz, sy})
+	if not last or not remaining or remaining > 1.5 then return false end
+	local volume = w.route_trigger or w.door_action_volume
+	if volume and (remaining ~= 0 or not last[3]
+		or not inside_route_trigger(volume, last[1], last[3], last[2])) then return false end
+	local gap = (last[1] - w.x)^2 + (last[2] - w.z)^2
+	if w.sailing then return remaining == 0 and gap < 0.001^2 end
+	if gap > (w.door and w.door.entry and 2^2 or 1.5^2) then return false end
+	-- A volume search selects a supported endpoint in the action's height
+	-- range. The preferred height can differ on steps or a slope.
+	local height = w.route_trigger and w.approach_height or w.search_height or w.front_height
+	if height and (remaining ~= 0 or not last[3] or math.abs(last[3] - height) > 0.55) then return false end
+	if w.approach_height and (not last[3] or math.abs(last[3] - w.approach_height) > 0.55) then return false end
+	-- Compare with the destination's own supporting level. The positional
+	-- hint can be above the ground, and another floor can share its X/Z.
+	local h = height or w.approach_height
+	if n.nfloors and n.nfloors > 0 then
+		if not last[3] then return false end
+		h = h or navigation_arrival_floor(n, w, last[3])
+		if not h or math.abs(last[3] - h) > 0.55 then return false end
+	end
+	if gap < 0.001 and #path > 0 then
+		if h and last[3] and math.abs(last[3] - h) > 0.12 then return false end
+		w.arrival_height = h or last[3]
+		return true
+	end
+	-- A partial path can end just across a wall. Verify the connection to the
+	-- selected point, and give both callers the same exact final waypoint.
+	h = h or last[3] and navigation_arrival_floor(n, w, last[3])
+	if last[3] then
+		if not h or not line_ok3(n, last[1], last[2], last[3], w.x, w.z, 0.24, w.plan_avoid, h) then return false end
+	elseif not line_ok(n, last[1], last[2], w.x, w.z, 0.24, w.plan_avoid) then
+		return false
+	end
+	path[#path + 1] = {w.x, w.z, h}
+	w.arrival_height = h
+	return true
+end
+function navigation_at_goal(target, nav, x, y, z, radius)
+	local distance = (target.x - x)^2 + (target.z - z)^2
+	local height = target.arrival_height or target.approach_height or target.search_height or target.front_height or target.gy
+	if distance >= radius^2 or not height or not y then return false end
+	local volume = target.door_action_volume or target.trigger_point or target.route_trigger
+	if volume and not inside_route_trigger(volume, x, y, z) then return false end
+	if not nav or nav.nfloors == 0 then return math.abs(y - height) < 0.3 end
+	-- The native actor stands 409 fixed-point units above collision terrain.
+	-- Compare the supporting surface at the live position with the endpoint.
+	local foot = floor_near(nav, x, z, y - 409 / 4096, 0.23)
+	return foot ~= nil and math.abs(foot - height) <= 0.065 + 0.5 * math.sqrt(distance)
+end
+function report_walk_failure(w, terrain, x, y, z, message)
+	local item = w.item
+	local volume = item and w.origin_map and item.id and item.id ~= 0 and item.id ~= w.origin_map
+		and (w.route_trigger or item.door_volume or (item.kind == 0 or w.measured_portal) and item)
+	local entered = w.exit_inside == frame - 1 or terrain and volume and volume.y0 and volume.y1
+		and inside_route_trigger(volume, x, y, z)
+		and floor_near(terrain, x, z, y - 409 / 4096, 0.23)
+	if w.exit_input == frame - 1 and not w.motion and volume and entered then
+		-- The native transition can begin after several moving frames.
+		-- Wait on this field without input for a settled failure or a transfer.
+		w.exit_report = {message = message, x = x, y = y, z = z, stable = 0, ready = 0}
+		return
+	end
+	stop_walk(message)
+end
+
+-- These prerequisites name the exact doors whose original
+-- selectors and openings were recorded. The live action must still name
+-- that door before the mod sends its A input.
+function verified_inn_door(gate)
+	local room = u16(MAPID)
+	if room == 1914 then
+		-- The well panel removes component 4. Use the same native selection
+		-- check as the inn and keep the chest selected while it opens.
+		if gate and gate.id == 0 and not gate.locked and not gate.route_key_gate
+			and gate.x == 0.5 and gate.fy == 0.5 and gate.z == 0 and not gdoor_locked(gate)
+			and same_room_door_flags(gate) == 0x300 then return gate.door_volume.marker end
+		return
+	end
+	if room == 4409 then
+		-- The northwest annex panel has two leaves at this original marker.
+		if not gate or gate.id ~= 0 or gate.locked or gate.route_key_gate or gdoor_locked(gate)
+			or gate.x ~= -8.5 or gate.fy ~= 0 or gate.z ~= -22118 / 4096 then return end
+		local flags = same_room_door_flags(gate)
+		return (flags == 0x3 or flags == 0x23) and gate.door_volume.marker or nil
+	end
+
+	if room == 4413 then
+		-- Each loot section uses its own original single gate.
+		if not gate or gate.id ~= 0 or gate.locked or gate.route_key_gate or gdoor_locked(gate)
+			or (gate.x ~= -20 and gate.x ~= -2.5) or gate.fy ~= 4 or gate.z ~= -40 then return end
+		return same_room_door_flags(gate) == 0x423 and gate.door_volume.marker or nil
+	end
+	if not (room >= 50103 and room <= 50403 and room % 100 == 3
+		or room >= 50205 and room <= 50405 and room % 100 == 5) then return end
+	if not gate or gate.id ~= 0 or gate.locked or gate.route_key_gate or gdoor_locked(gate) then return end
+	local flags = same_room_door_flags(gate)
+	local allowed = room == 50303 and 0x400 or room % 100 == 5 and 0x21 or 0
+	return flags and flags & ~allowed == 0 and gate.door_volume.marker
+end
+
+function selected_inn_door(marker)
+	local field = u32(0x021D82E4)
+	if not inram(field, 0x36C4) or u8(field + 0x36B4) ~= 4 then return false end
+	local count = u8(field + 0x36B8)
+	local first, second = u32(field + 0x36BC), u32(field + 0x36C0)
+	local realm_annex = u16(MAPID) == 4409
+	if count == 1 then return not realm_annex and first == marker end
+	if count ~= 2 or first ~= marker and second ~= marker then return false end
+	local peer = first == marker and second or first
+	local base, count_records = u32(GIMMICK_PTR), u32(GIMMICK_COUNT)
+	if count_records > 200 or not inram(base, count_records * 0x74) or peer < base
+		or peer >= base + count_records * 0x74 or (peer - base) % 0x74 ~= 0
+		or u32(peer + 4) ~= 2 or u16(peer + 0x30) ~= 0 then return false end
+	local flags, partner = u16(marker + 0x2E), u16(peer + 0x2E)
+	if realm_annex then
+		return (flags == 0x3 and partner == 0x23 or flags == 0x23 and partner == 0x3)
+			and s32(peer + 8) == s32(marker + 8) and s32(peer + 0xC) == s32(marker + 0xC)
+			and s32(peer + 0x10) == s32(marker + 0x10)
+	end
+	return flags == 1 and partner == 0x21 or flags == 0x21 and partner == 1
+end
+
+function walk_panel_opening(w, room)
+	local opening = w.opening_inn_door
+	local components = nav_scene_components(room)
+	if not components or u8(0x02109DA4) ~= 1 then return end
+	local open
+	if opening.part then
+		open = not components[opening.part]
+	else
+		open = native_same_room_gate_open(nav_ready(), w.inn_door or w.prerequisite, components)
+	end
+	if open then
+		if w.inn_door then
+			stop_walk("The door is open.")
+		else
+			-- The next request samples the hero where the native door action left
+			-- them and plans against the newly published collision.
+			local next_leg = w.room_leg and w.item or nil
+			stop_walk(nil, ROOM_WALK ~= nil)
+			start_walk(false, next_leg)
+		end
+	else
+		opening.ready = opening.ready + 1
+		if opening.ready >= 75 then stop_walk("The door did not open.") end
+	end
+end
+
+-- A replacement route may have started behind the player. Rejoin a short
+-- piece of its next segment only when it is ahead and reachable on this floor.
+function pursuit_join_index(n, path, x, y, z, avoid)
+	local index = 1
+	for next_index = 2, math.min(#path, 4) do
+		local a, b = path[index], path[next_index]
+		local dx, dz = b[1] - a[1], b[2] - a[2]
+		local length = math.sqrt(dx * dx + dz * dz)
+		if length <= 0.5 or not a[3] or not b[3] then break end
+		local along = ((x - a[1]) * dx + (z - a[2]) * dz) / length
+		if along <= 0 or along > length then break end
+		local t = math.min(1, (along + 0.5) / length)
+		local tx, tz, ty = a[1] + dx * t, a[2] + dz * t, a[3] + (b[3] - a[3]) * t
+		if (tx - x)^2 + (tz - z)^2 > 0.8^2
+			or not line_ok3(n, x, z, y - 409 / 4096, tx, tz, 0.24, avoid, ty) then break end
+		index = next_index
+	end
+	return index
+end
+
+do
+local function follow_box_score(door, hop)
+	local box, score = door.door_volume or door
+	if not box.x0 or not box.y0 then return end
+	local margin = door.kind == 0 and 0.65 or 1.45
+	for _, sample in ipairs(hop.trail) do
+		local age = hop.at - sample.at
+		if age <= 36 and sample.fy >= box.y0 - 0.45 and sample.fy <= box.y1 + 0.45 then
+			local depth = box_depth(box, sample.x, sample.z)
+			if depth >= -margin then
+				local weight = math.max(0, -depth) + age * 0.025
+				if not score or weight < score then score = weight end
+			end
+		end
+	end
+	return score
+end
+
+local function follow_exit(hop)
+	-- A destination ID alone cannot distinguish two doors into the same room.
+	-- Compare the remote approach against the source map's live action boxes.
+	local candidates = {}
+	for _, list in ipairs({doors(), town_doors()}) do
+		for _, door in ipairs(list) do
+			if door.id == hop.to and (door.kind == 0 or door.kind == 1) and not door.same_room_door then
+				local box = door.door_volume or door
+				local score = follow_box_score(door, hop)
+				if score then
+					local key = box.marker or string.format("%.2f:%.2f:%.2f", box.x, box.y0, box.z)
+					local old = candidates[key]
+					if not old or score < old.score then candidates[key] = {door = door, score = score} end
+				end
+			end
+		end
+	end
+	local first, second
+	for _, candidate in pairs(candidates) do
+		if not first or candidate.score < first.score then
+			first, second = candidate, first
+		elseif not second or candidate.score < second.score then
+			second = candidate
+		end
+	end
+	if first and (not second or second.score - first.score > 0.22) then return first.door end
+end
+
+local function follow_observe(follow, player)
+	if follow.room ~= player.room then
+		-- Keep a few completed departures while the local player catches up.
+		if #follow.hops == 4 then return false end
+		follow.hops[#follow.hops + 1] = {from = follow.room, to = player.room, trail = follow.trail, at = frame}
+		follow.room, follow.trail = player.room, {}
+	end
+	local trail = follow.trail
+	local previous = trail[#trail]
+	if not previous or frame - previous.at >= 4 then
+		player.at = frame
+		if #trail == 10 then table.remove(trail, 1) end
+		trail[#trail + 1] = player
+	end
+	return true
+end
+
+function multiplayer_follow_toggle()
+	if FOLLOW_PLAYER then stop_walk("Stopped.") return end
+	if not navigation_field_ready() then return end
+	if not sel_item or not sel_item.player_slot then say("Select a player in the Players category first.", true) return end
+	for _, player in ipairs(multiplayer_players()) do
+		if same_multiplayer_player(player, sel_item) then
+			stop_walk()
+			walk_resume, THROUGH_LEG = nil, nil
+			FOLLOW_PLAYER = {player = player, room = player.room, local_room = player.room, trail = {}, hops = {}, seen = frame}
+			follow_observe(FOLLOW_PLAYER, player)
+			say("Following " .. player.label .. ".", true)
+			return
+		end
+	end
+	say(sel_item.label .. " is no longer on this map.", true)
+end
+
+function multiplayer_follow_step(host_pressed)
+	local follow = FOLLOW_PLAYER
+	if not follow then return end
+	if host_pressed then stop_walk("Stopped.") return end
+	-- No peer reads, route work, or injected movement during native loading.
+	if not navigation_field_ready() or access_routes and not navigation_generation() then return end
+	local source, net = follow.player, 0x020FEFEC
+	local owner = multiplayer_controlled_actor()
+	if not owner or u8(net + 0x1038 + source.player_peer) ~= source.player_slot
+		or u8(net + 0x100C) & (1 << source.player_peer) == 0 then
+		stop_walk(source.label .. " disconnected. Follow stopped.")
+		return
+	end
+	local room = u16(owner + 6)
+	if room ~= u16(MAPID) then return end
+	local player = multiplayer_read_player(source.player_slot, source.player_peer, owner)
+	if not player then
+		if walk or WALK_PREPARE then stop_walk() end
+		if frame - follow.seen > 180 then stop_walk("Lost sight of " .. source.label .. ". Follow stopped.") end
+		return
+	end
+	-- The same peer can get a new actor allocation when either client loads a room.
+	if player.label ~= source.label or (player.player_actor ~= source.player_actor
+		and player.room == source.room and room == follow.local_room) then
+		stop_walk("The selected player changed. Follow stopped.")
+		return
+	end
+	follow.player, follow.local_room, follow.seen = player, room, frame
+	if not follow_observe(follow, player) then stop_walk(source.label .. " went too far ahead. Follow stopped.") return end
+	while follow.hops[1] and follow.hops[1].to == room do
+		table.remove(follow.hops, 1)
+		stop_walk()
+	end
+	if walk and walk.ladder then return end
+	if player.room == room then
+		if #follow.hops > 0 then follow.hops = {} stop_walk() end
+		local x, y, z = player_pos()
+		local n = nav_for()
+		if not x or not n or n.nfloors == 0 then return end
+		local distance = (x - player.x)^2 + (z - player.z)^2
+		if distance <= 1.35^2 and math.abs(y - player.fy) < 0.55
+			and not wall_between3(n, x, z, player.x, player.z, y - 409 / 4096) then
+			if walk or WALK_PREPARE then stop_walk() end
+			return
+		end
+		if WALK_PREPARE or walk and (walk.co or frame - walk.start < 12
+			or (walk.tx0 - player.x)^2 + (walk.tz0 - player.z)^2 <= 1 and math.abs(walk.gy - player.fy) < 0.55) then return end
+		local foot = floor_near(n, player.x, player.z, player.fy - 409 / 4096, 0.28)
+		if foot then
+			stop_walk()
+			start_walk(false, {x = player.x, z = player.z, fy = foot, label = player.label,
+				code = here_code(), follow_point = true}, true)
+		end
+		return
+	end
+	local hop = follow.hops[1]
+	if not hop or hop.from ~= room then stop_walk("Could not follow " .. source.label .. " to the next map.") return end
+	if not hop.started then
+		local door = follow_exit(hop)
+		if not door then stop_walk("Could not identify the exit " .. source.label .. " used. Follow stopped.") return end
+		if gdoor_locked(door) then stop_walk("The exit " .. source.label .. " used is locked. Follow stopped.") return end
+		stop_walk()
+		start_walk(false, door, true)
+		hop.started = frame
+		queue("Following " .. source.label .. " through " .. door.label .. ".")
+	elseif not walk and not WALK_PREPARE and frame - hop.started > 90 then
+		stop_walk("Could not use the exit " .. source.label .. " took. Follow stopped.")
+	end
+end
+end
+
+
+local function walk_step(host_pressed)
+	if in_battle() then pause_walk_for_battle() return end
+	room_walk_step(host_pressed)
+	if WALK_PREPARE then walk_prepare_step(host_pressed) end
+	if WALK_PREPARE or not walk then return end
 	-- (not after walking into a monster: that battle was the point)
-	local function keep_resume() if walk and walk.item and not walk.monster and (frame - walk.start) > 60 then walk_resume = { it = walk.item, code = walk.code, frame = frame } end end
-	if host_pressed then keep_resume() stop_walk("Stopped.") return end
+	if host_pressed or not walk.follow and walk.selection ~= sel_item then stop_walk("Stopped.") return end
+	if walk.grotto and walk.grotto ~= DQ9_GROTTO.current and here_code() == walk.code then
+		stop_walk("Grotto floor changed. Pick a destination again.")
+		return
+	end
+	local plan = ROOM_WALK
+	local link = plan and room_plan_link(plan, plan.stage)
+	if room_plan_in_destination(link) then
+		wait_for_room_landing(plan)
+		return
+	end
 	if here_code() ~= walk.code or (walk.place and place_key() ~= walk.place) then   -- went through a door
+		if plan and walk.room_leg and (pending or fading() or access_routes and not navigation_generation()) then
+			wait_for_room_landing(plan)
+			return
+		end
 		-- (through a building on the way: on out of its other door, then on to it)
 		if walk.through and u16(MAPID) == walk.through.id then
-			THROUGH_LEG = { stage = "inside", origin = walk.origin_map, it = walk.through_item or walk.item, frame = frame, inside = u16(MAPID) }
+			THROUGH_LEG = { stage = "inside", origin = walk.origin_map, it = walk.item, frame = frame, inside = u16(MAPID) }
 		end
 		stop_walk() return
 	end
+	if walk_event_started(walk) then
+		local entered = walk.room_entry_frame and frame - walk.room_entry_frame <= 2
+		if link and walk.room_leg and (entered or walk.exit_report or walk.motion_progress
+			or walk.ladder and walk.ladder.since or walk.item.prison_transfer) then
+			wait_for_room_landing(plan)
+		else
+			stop_walk()
+		end
+		return
+	end
+	if pending or fading() or nav_variant_pending() then return end
+	if access_routes then
+		local generation = navigation_generation()
+		if not generation then return end
+		if walk.route_generation ~= generation then
+			if walk.event == nil and not walk.opening_inn_door then stop_walk() return end
+			-- Same room and event stamp, but the native field released a
+			-- resource scope. Discard the old path and request fresh geometry.
+			walk.route_generation = generation
+			walk.path, walk.co, walk.plan_start, walk.plan_avoid = nil, nil, nil, nil
+			walk.checked_from, walk.stale, walk.interaction_step, walk.loot_alignment = nil, nil, nil, nil
+			walk.chase_tail, walk.chase_avoid = nil, nil
+			if walk.realm_baked and walk.realm_step then DQ9_REALM_VINE.follow_step(walk) end
+		end
+	end
+	if walk.exit_report then
+		if not navigation_controls_ready() then return end
+		local report = walk.exit_report
+		local x, y, z = player_pos()
+		if not x then return end
+		report.ready = report.ready + 1
+		if (x - report.x)^2 + (y - report.y)^2 + (z - report.z)^2 < 0.012^2 then
+			report.stable = report.stable + 1
+		else
+			report.x, report.y, report.z, report.stable = x, y, z, 0
+		end
+		if report.stable >= 8 then stop_walk(report.message)
+		elseif report.ready >= 45 then stop_walk() end
+		return
+	end
+	if walk.opening_inn_door then
+		walk_panel_opening(walk, walk.opening_inn_door.room)
+		return
+	end
+	local nv = nav_for()
+	if not nv or nv.nfloors == 0 and not walk.sailing then
+		stop_walk("The collision map is unavailable for this layout.")
+		return
+	end
 	-- (at the door of the building the way goes through: walk on into it, the door takes a
 	-- moment to swing open, which is not being stuck)
-	if walk.through and not in_battle() then
-		local tpx, _, tpz = player_pos()
+	if walk.through and not in_battle() and navigation_controls_ready() then
+		local tpx, tpy, tpz = player_pos()
+		if not tpx then stop_walk() return end
 		local tx, tz = walk.through.x - tpx, walk.through.z - tpz
 		if tx * tx + tz * tz < 2.6 then
 			walk.through.pushing = walk.through.pushing or frame
 			if frame - walk.through.pushing < 240 then
-				pcall(function() joypad.set(DIRS[dir_toward(tx, tz) + 1]) end)
+				if not walk_push_direction(dir_toward(tx, tz), tpx, tpy, tpz) then
+					stop_walk("Another entrance blocks this route.")
+				end
 				return
 			end
 		end
 	end
-	if in_battle() or frame - last_dialogue_frame < 10 then
-		if in_battle() then keep_resume() if walk_resume then walk_resume.battle = true end end
+	-- The standalone's native route gate and control stack own movement
+	-- eligibility. A text page can outlive the window that displayed it.
+	if not navigation_controls_ready() then
 		stop_walk() return
+	end
+	if not access_routes then
+		local dialogue, _, revealing = rendered_dialogue()
+		if dialogue or revealing then stop_walk() return end
+	end
+	if walk.item and ((walk.item.event_requires and not door_cond(walk.item.event_requires))
+		or (walk.interaction or walk.grotto_boss or walk.item.summit_attacker or walk.item.story_variant
+			or walk.item.event_complete or walk.item.event_daylight)
+			and not navigation_item_available(walk.item)) then
+		stop_walk("That destination is no longer available.") return
 	end
 	local px, py_l, pz = player_pos()
 	if not px then stop_walk() return end
+	if walk.item and walk.item.gate_action and inside_route_trigger(walk.item, px, py_l, pz) then
+		stop_walk(walk.item.gate_action:gsub("^%l", string.upper) .. ".")
+		return
+	end
+	local action = current_well_action(walk.item, px, py_l, pz) or current_loot_action(walk.item, px, py_l, pz)
+	if action then
+		if interaction_still() then stop_walk(action) end
+		return
+	end
+	if walk.loot_alignment then
+		if not face_near_loot(walk, nv, px, py_l, pz, retry_interaction_step) then
+			local step = walk.interaction_step
+			log_route_error("autowalk loot alignment", string.format("position %.3f %.3f %.3f, object %.3f %.3f %.3f, turns %d, advances %d",
+				px, py_l, pz, walk.item.x, walk.item.fy, walk.item.z, step.turns, step.advances))
+			stop_walk("Could not reach an interaction position for " .. walk.label .. ".")
+		end
+		return
+	end
 	if walk.ladder then
-		local okl, done = pcall(ladder_step, px, py_l, pz)
+		local okl, done = pcall(ladder_step, px, py_l, pz, nv)
 		if not okl then log_line("ladder: " .. tostring(done)) stop_walk() return end
 		if done then return end
 	end
-	-- a pot or barrel standing in the only way on (the Old School's B2, in the narrow passage in
-	-- the west): face it and press A to lift and smash it, then walk on once its messages are gone
-	if walk.smash then
-		for _, sp in ipairs(walk.smash) do
-			if not sp.done then
-				local sx, sz = sp.x - px, sp.z - pz
-				if sx * sx + sz * sz < 1.4 * 1.4 then
-					sp.t = sp.t or frame
-					local t = frame - sp.t
-					if t < 12 then pcall(function() joypad.set(DIRS[dir_toward(sx, sz) + 1]) end) return end
-					if t < 18 then pcall(function() joypad.set({ A = true }) end) return end
-					if t < 24 + WALK_LAG then return end
-					sp.done = true
-					SMASHED[smashed_key(sp.x, sp.z)] = true
-					local it, code = walk.item, walk.code
-					log_line(string.format("smash at %.1f,%.1f from %.1f,%.1f", sp.x, sp.z, px, pz))
-					stop_walk()
-					say("Smashing the pot in the way. Auto walk goes on after.", false)
-					walk_resume = { it = it, code = code, frame = frame, battle = true }
-					return
-				end
-			end
+	local pursuit = walk.obj and walk.item and walk.item.monster_slot
+	local pursuit_turn_radius = 0.25
+	if pursuit then
+		if not navigation_item_available(walk.item) then
+			stop_walk("That destination is no longer available.")
+			return
 		end
-	end
-	if walk.obj then                                                     -- people move: follow them
+		navigation_monster_approach(walk.obj, walk)
+	elseif walk.obj then                                                 -- people move: follow them
 		local x, z = s32(walk.obj + walk.posoff) / 4096, s32(walk.obj + walk.posoff + 8) / 4096
 		if math.abs(x) < 2000 and math.abs(z) < 2000 then
 			walk.x, walk.z = x, z
-			-- a monster that runs (metal slimes, metal medleys): head for where it is going, not
-			-- where it is, from how it has moved over the last few frames, so you cut it off
-			-- instead of trailing behind it
-			if walk.monster then
-				local h = walk.mhist or {}
-				walk.mhist = h
-				h[#h + 1] = { frame, x, z }
-				while #h > 10 do table.remove(h, 1) end
-				local a, b = h[1], h[#h]
-				local dt = b[1] - a[1]
-				if dt >= 5 then
-					local vx, vz = (b[2] - a[2]) / dt, (b[3] - a[3]) / dt
-					local sp = math.sqrt(vx * vx + vz * vz)
-					local md = math.sqrt((x - px) ^ 2 + (z - pz) ^ 2)
-					if sp > 0.01 and md > 0.8 then
-						-- (you cover about a tenth of a step a frame)
-						local t = math.min(md / 0.1, 40)
-						local ax, az = x + vx * t, z + vz * t
-						local nvm = nav_for()
-						if not nvm or line_ok(nvm, x, z, ax, az, 0.3) then walk.x, walk.z = ax, az
-						else
-							-- (it is running at a wall: aim half as far ahead)
-							ax, az = x + vx * t / 2, z + vz * t / 2
-							if line_ok(nvm, x, z, ax, az, 0.3) then walk.x, walk.z = ax, az end
-						end
-					end
+			if walk.gy and not walk.search_height and not walk.approach_height then
+				local y = s32(walk.obj + walk.posoff + 4) / 4096
+				if math.abs(y - walk.gy) > 0.45 then
+					walk.gy, walk.arrival_height, walk.stale = y, nil, true
 				end
 			end
 		end
 	end
-	if frame - walk.start > 60 * 240 then stop_walk("Could not get there.") return end
 	local dx, dz = walk.x - px, walk.z - pz
 	local d = math.sqrt(dx * dx + dz * dz)
-	if walk.close and d > 4 then walk.close = nil end
-	if walk.face or walk.boss then
-		if not walk.fbest or d < walk.fbest - 0.1 then walk.fbest, walk.fprog = d, frame end
+	local departure = walk.sail_start
+	if departure and walk.path then
+		if sailing_departure_complete(departure, px, pz) then
+			walk.sail_start, walk.sail_started = nil, nil
+			walk.seg0 = {px, pz}
+		else
+			walk.sail_started = walk.sail_started or frame
+			if frame - walk.sail_started > 60 then
+				stop_walk("The ship could not move clear of the boarding point.")
+			else
+				pcall(function() joypad.set(DIRS[dir_toward(departure.dx, departure.dz) + 1]) end)
+			end
+			return
+		end
 	end
 	if WALK_DEBUG and frame % 6 == 0 then
 		local pts = {}
@@ -9431,43 +14669,68 @@ function walk_step_inner(host_pressed)
 		log_line(string.format("y %.2f got %s ", ydbg or -99, gotpad) .. string.format("walk pos %.2f %.2f stage %s tgt %.2f %.2f rem %s push %s dir %s ax %s path %s", px, pz, tostring(walk.stage), walk.x, walk.z, tostring(walk.rem), tostring(walk.pushing and walk.pushing.i), tostring(walk.lastdir), (function() local a, b = screen_axes() return string.format("%.2f,%.2f", a, b) end)() .. " pad " .. (function() local t = {} for k, v in pairs(LAST_PAD or {}) do if v then t[#t + 1] = k end end return table.concat(t, "+") end)(), table.concat(pts, " ")))
 		walk.lastdir = nil
 	end
-	if walk.pushing then exit_push(walk, px, pz, dx, dz, d) return end
-	-- in front of the door (or as near to the spot in front as the route goes: the spot in front
-	-- of a stairway can be too close to a wall to stand on)
-	local route_done = walk.path and not walk.path[walk.pi] and (walk.rem or 0) <= 1.0
-	if walk.stage == "front" and (d < 0.5 or (route_done and d < 1.3)) then
+	if walk.motion and (walk.motion_progress or (walk.path and d < 0.23 and math.abs(py_l - walk.motion.y) < 0.35)) then
+		walk_motion_step(walk, px, py_l, pz)
+		return
+	end
+	if walk.pushing then exit_push(walk, px, py_l, pz, nv) return end
+	local planned = walk.path and not walk.stale
+	local finish_radius = (walk.realm_step or walk.actor_goal or walk.door_action_volume or walk.measured_walk) and 0.16
+		or walk.route_trigger and walk.route_trigger.chest and 0.23
+		or (walk.motion or walk.sailing) and 0.21 or 0.3
+	local require_selected = walk.actor_goal and walk.actor_goal.require_selected
+	local arrived = planned and (walk.interaction_step ~= nil
+		or not require_selected and navigation_at_goal(walk, nv, px, py_l, pz, finish_radius))
+	if planned and not arrived and walk.actor_goal and walk.actor_goal == walk.route_trigger then
+		local foot = actor_action_floor(nv, walk.actor_goal, px, py_l, pz)
+		if foot then
+			-- The safe path may enter the actor's usable area before its last
+			-- waypoint. Face and confirm the live actor from here.
+			walk.x, walk.z, walk.arrival_height = px, pz, foot
+			arrived, d = true, 0
+		end
+	end
+	if walk.realm_step and arrived then
+		if DQ9_REALM_VINE.waiting_for_light(walk) then
+			-- Stay on the qualified tile until the game publishes open collision.
+			walk.realm_light_since = walk.realm_light_since or frame
+			if frame - walk.realm_light_since > 60 then stop_walk("The bridge did not light.") end
+		elseif not DQ9_REALM_VINE.next_step(walk) then
+			if walk.realm_climb then
+				if not DQ9_REALM_VINE.climb(walk) then stop_walk("Could not find the vine.") end
+			else
+				-- Let the ordinary exit plan select and enter the original warp.
+				local room_leg = walk.room_leg and walk.item
+				stop_walk(nil, room_leg)
+				start_walk(true, room_leg or nil)
+			end
+		end
+		return
+	end
+	-- Reach the verified approach before handing movement to the door.
+	local front_height = walk.arrival_height or walk.front_height or walk.approach_height or walk.gy
+	local entry = walk.door and walk.door.entry
+	if walk.stage == "front" and arrived then
 		walk.stage, walk.x, walk.z = "in", walk.door.x - walk.door.nx * 0.6, walk.door.z - walk.door.nz * 0.6
 		-- through the door and on into the exit box behind it
 		if walk.door.wx then walk.x, walk.z = walk.door.wx - walk.door.nx * 0.5, walk.door.wz - walk.door.nz * 0.5 end
-		walk.best, walk.progress, walk.tries, walk.follow, walk.stall, walk.path, walk.co = 1e9, frame, 0, nil, 0, nil, nil
+		if entry then walk.x, walk.z = entry[1], entry[2] end
+		walk.arrival_height = entry and entry[3] or front_height
+		walk.best, walk.progress, walk.path, walk.co = 1e9, frame, nil, nil
 		return
 	end
-	-- a door with no exit behind it (one inside a building, or a town's shop door the map does
-	-- not give a way through for): walk on through it, the way you came at it
-	if walk.doorlike and not walk.door and d < 1.0 and d > 0.05 then
-		local nx, nz = (px - walk.x) / d, (pz - walk.z) / d
-		-- (better, square on to the wall the door is in: come at a door in a slanting row of
-		-- houses from along the row, Bloomingdale's terrace, and the way you came runs into the
-		-- house front beside the door)
-		local wnx, wnz = door_wall_normal(nav_for(), walk.x, walk.z, select(2, player_pos()), px, pz)
-		if wnx and ((px - walk.x) * wnx + (pz - walk.z) * wnz) < 0.6 * d then
-			-- off to one side of it: step round to the front first, then in
-			walk.door = { x = walk.x, z = walk.z, nx = wnx, nz = wnz, flipped = true }
-			walk.stage, walk.x, walk.z = "front", walk.x + wnx * 0.9, walk.z + wnz * 0.9
-			walk.best, walk.progress, walk.tries, walk.push, walk.follow, walk.stall, walk.path, walk.co = 1e9, frame, 0, 0, nil, 0, nil, nil
-			return
-		end
-		if wnx then nx, nz = wnx, wnz end
-		walk.door = { x = walk.x, z = walk.z, nx = nx, nz = nz, flipped = true }
-		walk.stage, walk.x, walk.z = "in", walk.x - nx * 1.2, walk.z - nz * 1.2
-		walk.best, walk.progress, walk.tries, walk.push, walk.follow, walk.stall, walk.path, walk.co = 1e9, frame, 0, 0, nil, 0, nil, nil
+	if walk.doorlike and not walk.door and arrived then
+		stop_walk("At " .. walk.label .. ". Walk into it or press A.")
 		return
 	end
-	if walk.stage == "in" and walk.doorlike and d < 0.4 then
+	if walk.stage == "in" and walk.doorlike and navigation_at_goal(walk, nv, px, py_l, pz, 0.3) then
 		-- (a door into another place, a house: the game is about to take you there and say
 		-- where you are; what is round here now is not what is in there)
 		local it = walk.item
-		if it and it.id and it.id ~= 0 and it.id ~= u16(MAPID) then stop_walk() return end
+		if it and it.id and it.id ~= 0 and it.id ~= u16(MAPID) then
+			if link and walk.room_leg then wait_for_room_landing(plan) else stop_walk() end
+			return
+		end
 		local msg = "Through " .. walk.label .. "."
 		local ok, here = pcall(through_summary, walk.item, px, pz, walk.sx, walk.sz)
 		if ok and here then msg = msg .. " " .. here end
@@ -9476,24 +14739,13 @@ function walk_step_inner(host_pressed)
 	end
 	if walk.stage == "in" then
 		if d < 0.3 then walk.push = walk.push + 1 end
-		if walk.push > 40 + WALK_LAG or (frame - walk.progress > 40 + WALK_LAG) then
-			-- (first, square on: straight up, down, left or right on the screen at it, the way you
-			-- walk into a door yourself - Stornway's Quester's Rest door did not open to auto walk's
-			-- slanting push, and opened at once walking up into it; then the other side)
-			if not door_locked_text() then
-				walk.door.square = walk.door.square or frame
-				if frame - walk.door.square < 90 then
-					local ddx, ddz = walk.door.x - px, walk.door.z - pz
-					pcall(function() joypad.set(DIRS[cardinal_dir(ddx, ddz) + 1]) end)
-					return
-				end
-			end
+		if walk.push > 40 or (frame - walk.progress > 40) then
 			if not walk.door.flipped then
 				-- nothing opened from this side: try the other side of the door
 				local dr = walk.door
 				dr.nx, dr.nz, dr.flipped = -dr.nx, -dr.nz, true
 				walk.stage, walk.x, walk.z = "front", dr.x + dr.nx * 1.8, dr.z + dr.nz * 1.8
-				walk.best, walk.progress, walk.tries, walk.push, walk.follow, walk.stall, walk.path, walk.co = 1e9, frame, 0, 0, nil, 0, nil, nil
+				walk.best, walk.progress, walk.push, walk.path, walk.co = 1e9, frame, 0, nil, nil
 				return
 			end
 			if walk.label == "entrance" then stop_walk("At the entrance. Walk into it or press A.") return end
@@ -9509,43 +14761,55 @@ function walk_step_inner(host_pressed)
 			if frame - walk.giveup < 40 + WALK_LAG then return end
 			stop_walk("At " .. walk.label .. ", but it did not open. Try walking into it yourself.") return
 		end
-	elseif walk.exit and not walk.door and d < 0.7 then
-		start_exit_push(walk, px, pz) return
-	elseif walk.monster and walk.obj and d < 2.5 then
-		-- a monster: walk right into it, and keep after it if it runs (metal slimes do), until the
-		-- battle starts
-		walk.close = walk.close or frame
-		if frame - walk.close > 60 * 8 then
-			stop_walk("Could not catch " .. walk.label .. ". It keeps running away. Try coming at it from behind, or between it and a wall.")
-			return
+	elseif walk.exit and not walk.door and not walk.motion and arrived then
+		if not start_exit_push(walk, px, pz) then
+			report_walk_failure(walk, nv, px, py_l, pz,
+				"At " .. walk.label .. ", but it did not take you through. Try walking into it yourself.")
 		end
-		if d > 0.05 then pcall(function() joypad.set(DIRS[dir_toward(dx, dz) + 1]) end) end
 		return
-	elseif walk.sea and walk.sea_shore and (d < 0.9 or walk.sea_push) then
-		-- just off the coast you can land on: straight into it, until the game asks "Disembark?"
-		-- (that question stops the sailing)
+	elseif (walk.monster or walk.grotto_boss) and arrived then
+		-- The route reached its checked endpoint without starting the encounter.
+		stop_walk("The encounter did not start. Try facing and walking toward it.")
+		return
+	elseif walk.sailing and walk.path and (d < 0.21 or walk.sea_push) then
+		-- Hold the checked heading until the game takes control for its
+		-- disembark prompt. Never select Yes on the player's behalf.
 		walk.sea_push = walk.sea_push or frame
 		if frame - walk.sea_push > 60 * 4 then
-			local it = walk.item
-			stop_walk("At the coast by " .. walk.label .. ", but it did not ask to go ashore. " .. walk.label .. " is " .. directions_to(it.x, it.z) .. ". Sail into the land yourself.") return
+			stop_walk("The ship did not offer to go ashore.")
+			return
 		end
-		local sx, sz = walk.sea_shore[1] - px, walk.sea_shore[2] - pz
-		pcall(function() joypad.set(DIRS[dir_toward(sx, sz) + 1]) end)
+		pcall(function() joypad.set(DIRS[dir_toward(walk.sailing.dx, walk.sailing.dz) + 1]) end)
 		return
-	elseif walk.sea and not walk.sea_shore and d < 3 then
-		stop_walk("Near " .. walk.label .. ". Sail into the land to go ashore.") return
-	-- (not arrived right under or over a thing on another level: a chest up on the ledge over
-	-- Gerzuun's lower path, with you on the path below it)
-	elseif not walk.door and not (walk.item and walk.item.fy and walk.gy and py_l and math.abs(py_l - walk.gy) > 1.5)
-		and (d < (walk.obj and (walk.boss and 3.5 or 1.4) or (walk.face and 0.35 or 0.7))
-		-- (a boss is big: Lleviathan is talked to from a few steps away)
-		or (walk.boss and walk.obj and d < 5 and walk.fbest and frame - walk.fprog > 45 + WALK_LAG)
-		-- (nearly at the spot in front of someone and no closer for a second: a follower or a
-		-- bit of furniture is in the way, and A reaches from here)
-		-- (but a sign only reads from its front: not stuck against its back)
-		or (walk.face and d < 1.1 and walk.fbest and frame - walk.fprog > 60 + WALK_LAG
-			and (not walk.front_side or (px - walk.front_side[1]) * walk.front_side[3] + (pz - walk.front_side[2]) * walk.front_side[4] > 0.2)
-			and (not walk.sign_box or in_sign_box({ walk.sign_box }, px, pz, -0.05)))) then
+	elseif walk.hold_door then
+		if arrived then
+			local door = walk.prerequisite or walk.inn_door
+			local marker = verified_inn_door(door)
+			if marker and walk.door_action_volume then
+				if selected_inn_door(marker) then
+					-- One press on the ordinary field input path. Keep the
+					-- original destination while its panel finishes opening.
+					joypad.set({A = true})
+					-- The Realm gate stays closed until both paired colliders clear.
+					local part = u16(MAPID) ~= 4409 and walk.prerequisite_part or nil
+					walk.opening_inn_door = {room = nv.name, part = part, ready = 0}
+					return
+				end
+				walk.inn_door_turn = walk.inn_door_turn or frame
+				local dir = dir_toward(door.x - px, door.z - pz)
+				if frame - walk.inn_door_turn < 15 and walk_door_step(nv, dir, px, py_l, pz, nil, walk.plan_avoid) then return end
+			end
+			local label = walk.prerequisite and "the door" or walk.label
+			local next_step = (door or walk.measured_door or walk.door_action_volume) and " Face it and press A." or ""
+			local park = walk.item.route_key_gate and ROOM_WALK ~= nil
+			if park then ROOM_WALK.waiting = true end
+			stop_walk("In front of " .. label .. "." .. next_step, park)
+			return
+		end
+	elseif walk.item.follow_point and arrived then
+		stop_walk()
+		return
+	elseif not walk.door and not walk.motion and arrived then
 		-- (across a counter, the talk only reaches straight across: get right in front of them)
 		-- next to someone: turn to them, so A talks to them
 		if walk.obj and not walk.face then walk.face = { walk.x, walk.z } walk.face_msg = "Arrived at " .. walk.label .. "." end
@@ -9560,7 +14824,6 @@ function walk_step_inner(host_pressed)
 			if (d > 0.45 or (walk.sign_box and not in_sign_box({ walk.sign_box }, px, pz, -0.05))) and (walk.resettle or 0) < 3 then
 				walk.resettle = (walk.resettle or 0) + 1
 				walk.path, walk.co = nil, nil
-				walk.fbest, walk.fprog = nil, nil
 			else
 				walk.settled = true
 			end
@@ -9570,6 +14833,8 @@ function walk_step_inner(host_pressed)
 			-- turn to face them across the counter
 			walk.face_end = walk.face_end or frame + 10 + (walk.face_push or 0)
 			local fx, fz = walk.face[1] - px, walk.face[2] - pz
+			local face_volume = walk.face_volume
+			if face_volume then fx, fz = face_volume.nx, face_volume.nz end
 			-- (a chest or sign: straight at it, not on a slant)
 			local fd = (walk.square and not walk.face8) and cardinal_dir(fx, fz) or dir_toward(fx, fz)
 			-- keep turning until you really face it (the game runs a moment behind the pad: a
@@ -9590,530 +14855,285 @@ function walk_step_inner(host_pressed)
 					if wl > 0.01 then facing = (math.sin(r) * wx + math.cos(r) * wz) / wl > 0.9 end
 				end
 			end
-			if frame < walk.face_end or (not facing and frame < walk.face_end + 50) then
-				pcall(function() joypad.set(DIRS[fd + 1]) end)
+			local item = walk.item
+			local loot = item and (item.chest or item.container)
+			if item and item.well_action then
+				if not interaction_still() then return end
+				if retry_interaction_step(walk, nv, fd, px, py_l, pz, not facing) then return end
+				stop_walk("Could not reach an interaction position for " .. walk.label .. ".")
+				return
+			end
+			if loot or face_volume then
+				local selected = face_volume and selected_bookshelf(face_volume.marker)
+					or item and (item.chest and selected_chest(item.chest) or item.container and selected_container(item.container))
+				if selected then
+					if interaction_still() then stop_walk(walk.face_msg) end
+					return
+				end
+				-- Facing the model alone does not mean its action is in range.
+				if face_volume and not inside_route_trigger(face_volume, px, py_l, pz) then
+					fd = dir_toward(face_volume.x - px, face_volume.z - pz)
+				end
+				if retry_interaction_step(walk, nv, fd, px, py_l, pz, not facing) then return end
+				stop_walk("Could not reach an interaction position for " .. walk.label .. ".")
+				return
+			end
+			local actor_area = walk.actor_goal or walk.actor_approach
+			local person = item and not (item.thing or item.vehicle or item.monster or item.boss)
+				and (item.obj or walk.approach == "person" or walk.approach == "counter")
+			if actor_area or person then
+				if facing then
+					if not interaction_still() then return end
+					if walk.interaction_step and frame < walk.interaction_step.observe_at then return end
+					local player = u32(PLAYER_PTR)
+					local actors, index
+					if actor_area then actors, index = field_actor_action_snapshot(item.action_obj or item.obj, actor_area) end
+					local bad_action = actors and (not inram(player, 0x56) or not route_actor_selected(
+						{actors = actors, actor = index}, px, py_l, pz, u16(player + 0x54) / 4096))
+					if bad_action and retry_interaction_step(walk, nv, fd, px, py_l, pz, false) then return end
+					if bad_action or walk.actor_goal and not actors then
+						stop_walk("Could not reach an interaction position for " .. walk.label .. ".")
+						return
+					end
+				else
+					if retry_interaction_step(walk, nv, fd, px, py_l, pz, true) then return end
+					stop_walk("Could not reach an interaction position for " .. walk.label .. ".")
+					return
+				end
+			elseif frame < walk.face_end or (not facing and frame < walk.face_end + 50) then
+				if walk_push_direction(fd, px, py_l, pz) then return end
+				stop_walk("The entrance blocks the approach to " .. walk.label .. ".")
+				return
+			end
+			if walk.search_item and not item_interaction_near(walk, px, py_l, pz, facing) then
+				stop_walk("Could not reach an interaction position for " .. walk.label .. ".")
 				return
 			end
 			local fm = walk.face_msg
 			if type(fm) == "function" then local okf, m = pcall(fm) fm = okf and m or nil end
-			-- someone who walks about on the other side (the Gortress' slaves, going round inside
-			-- their pen): they have moved off since. Wait here, and turn you to them when they
-			-- come by again
-			if walk.obj and inram(walk.obj, 0x70) then
-				local ox, oz = s32(walk.obj + walk.posoff) / 4096, s32(walk.obj + walk.posoff + 8) / 4096
-				if (ox - px) ^ 2 + (oz - pz) ^ 2 > 1.8 * 1.8 then
-					TALK_WAIT = { obj = walk.obj, posoff = walk.posoff, label = walk.label, start = frame, x = px, z = pz }
-					stop_walk("Arrived, but " .. walk.label .. " has walked off, " .. directions_to(ox, oz) .. ". Wait here: when they come back by, I turn you to them and say when to press A.")
-					return
-				end
-			end
 			stop_walk(fm or ("Arrived at " .. walk.label .. ", across the counter. Press A to talk.")) return
 		end
-		-- (a first leg, to the foot of the stairs of light: on to what was picked)
-		if walk.then_item then
-			local nx = walk.then_item
-			stop_walk()
-			sel_item = nx
-			start_walk()
-			return
-		end
-		stop_walk("Arrived at " .. walk.label .. ".") return
+		if walk.approach == "grotto_mark" then
+			stop_walk(navigation_item_available(walk.item) and "Press A to reveal or enter the grotto."
+				or "That destination is no longer available.")
+		elseif walk.approach == "sparkle" or walk.approach == "search_volume" or walk.approach == "board" then
+			local action = walk.item.sparkle and "Press A to pick up the sparkly spot."
+				or walk.item.boarding and "Press A to board the ship." or "Press A to search the " .. walk.label .. "."
+			stop_walk(navigation_item_available(walk.item) and action or "That destination is no longer available.")
+		elseif walk.search_item then stop_walk("Could not reach an interaction position for " .. walk.label .. ".")
+		else stop_walk("Arrived at " .. walk.label .. ".") end
+		return
 	end
 	if math.abs(px - walk.sx) + math.abs(pz - walk.sz) > 0.3 then walk.moved = true end
-	if not walk.moved and frame - (walk.checked_from or walk.start) > 150 and not walk.co then stop_walk("You cannot move right now.") return end
+	if not walk.moved and not walk.co and walk.checked_from and frame - walk.checked_from > 150 then
+		stop_walk("You cannot move right now.")
+		return
+	end
 	if walk.stage == "in" then
 		-- straight into the door
 		if d < walk.best - 0.25 then walk.best, walk.progress = d, frame end
-		pcall(function() joypad.set(DIRS[dir_toward(dx, dz) + 1]) end)
+		local door = walk.door
+		-- At an interactive doorway, keep facing in while the game handles
+		-- the push. Aiming back at a point behind us can cancel the opening.
+		if door.volume and inside_route_trigger(door.volume, px, py_l, pz) then
+			dx, dz = -door.nx, -door.nz
+		end
+		if not walk_door_step(nv, dir_toward(dx, dz), px, py_l, pz, door.volume, walk.plan_avoid) then
+			stop_walk("At " .. walk.label .. ". Walk into it or press A.")
+		end
 		return
 	end
-	-- Follow a planned route when the map's walls are known.
-	local nv = not walk.nopath and nav_for()
-	if nv then
-		-- Nothing in the way: go straight there at once, without waiting for a route to be
-		-- worked out (a metal slime is gone by then). A monster or person on the move is chased
-		-- like this all the way. If something the walls do not show stops you, plan after all.
-		if d < 25 and frame >= (walk.nodirect or 0) and not walk.door then
-			local py0 = select(2, player_pos())
-			nv.py = py0
-			if walk.things == nil then walk.things = (not walk.obj and not walk.monster) and things_in_way(walk.tx0, walk.tz0, px, pz) or false end
-			if (not walk.gy or not py0 or math.abs(walk.gy - 1 - py0) < 1.0) and line_ok(nv, px, pz, walk.x, walk.z, 0.3, walk.things or nil) then
-				if not walk.direct then walk.direct, walk.dbest, walk.dprog = true, d, frame end
-				if d < walk.dbest - 0.2 then walk.dbest, walk.dprog = d, frame end
-				-- (a monster running away: keep after it straight, it is no nearer for a while)
-				if frame - walk.dprog < 45 + WALK_LAG or walk.monster then
-					if walk.obj then walk.co, walk.path = nil, nil end
-					pcall(function() joypad.set(DIRS[dir_toward(dx, dz) + 1]) end)
+	-- Keep a checked route in use while the existing baked search follows
+	-- the target. A new monster request uses its current avoidance endpoint.
+	local goal = walk.goal
+	local goal_shifted = goal and ((walk.x - goal[1])^2 + (walk.z - goal[2])^2 > (pursuit and 0.65^2 or 4)
+		or pursuit and goal[3] and math.abs(walk.gy - goal[3]) > 0.45)
+	if walk.path and walk.obj and not walk.co and goal_shifted then walk.stale = true end
+	-- Finish the current checked turn around terrain before asking for a new
+	-- route. Replacing it while the monster moves can undo the approach.
+	local turn = pursuit and walk.path and walk.path[walk.pi + 1] and walk.path[walk.pi]
+	local following_turn = turn and ((turn[1] - px)^2 + (turn[2] - pz)^2 >= pursuit_turn_radius^2
+		or turn[3] and math.abs(turn[3] - py_l) >= 0.55)
+	if (not walk.path or walk.stale)
+		and (walk.co or not following_turn and (not pursuit or frame >= (walk.next_chase_plan or 0))) then
+		if not walk.co then
+			local sx, sz, gx, gz = px, pz, walk.x, walk.z
+			walk.goal = {gx, gz, walk.gy, walk.hero_height, walk.monster_height}
+			goal, goal_shifted = walk.goal, false
+			if pursuit then walk.next_chase_plan = frame + 6 end
+			walk.plan_start = {sx, py_l, sz}
+			walk.co, walk.plan_avoid = navigation_job(nv, sx, py_l, sz, walk, pursuit and gx or walk.tx0, pursuit and gz or walk.tz0,
+				not walk.realm_step and (not walk.breakable_prerequisite or walk.chest_goal) and walk.item, walk.room_leg)
+		end
+		local ok, p, rem, through, detour, passage = navigation_resume(walk.co)
+		if not ok then
+			log_route_error("autowalk search", p)
+			stop_walk("Could not plan a route.")
+			return
+		elseif coroutine.status(walk.co) == "dead" then
+			if detour then
+				-- The pot is the next action. Keep the selected chest across the room trip.
+				if walk.chest_goal and not passage.terminal then passage.goal = walk.chest_goal end
+				walk, ROOM_WALK = nil, passage
+				if not detour.route_key_gate then
+					local prefix = passage.unlock and route_gate_message({lock_key = passage.unlock.key}) .. " " or ""
+					queue(prefix .. "The route goes through " .. detour.label .. (passage.terminal and "." or " and returns by another entrance."))
+				end
+				start_walk(false, detour)
+				return
+			end
+			local complete = walk_plan_complete(walk, nv, p, rem, table.unpack(walk.plan_start))
+			local chase_again = not complete and pursuit and goal_shifted
+			if chase_again then
+				-- The worker planned against an earlier pose. Follow its
+				-- checked route while the next request uses the live sample.
+				local earlier = {x = goal[1], z = goal[2], gy = goal[3], plan_avoid = walk.plan_avoid,
+					hero_height = goal[4], monster_height = goal[5]}
+				complete = walk_plan_complete(earlier, nv, p, rem, table.unpack(walk.plan_start))
+				if not complete and not walk_replan_blocked(walk, px, py_l, pz) then
+					walk.co, walk.plan_start, walk.plan_avoid = nil, nil, nil
+					walk.stale = true
 					return
 				end
-				walk.nodirect, walk.direct = frame + 240, nil
-			else
-				walk.direct = nil
 			end
-		end
-		-- (someone on the move: work out a new route, but keep to the old one meanwhile)
-		if walk.path and walk.obj and not walk.co and ((walk.x - walk.goal[1]) ^ 2 + (walk.z - walk.goal[2]) ^ 2) > 4 then walk.stale = true end
-		if not walk.path or walk.stale then
-			if not walk.co then
-				local sx, sz, gx, gz = px, pz, walk.x, walk.z
-				walk.goal = { gx, gz }
-				local avoid = avoid_list(walk.tx0, walk.tz0, px, pz)
-				nv.py = select(2, player_pos())
-				local sy = select(2, player_pos())
-				local gy = walk.gy
-				walk.co = coroutine.create(function()
-					local p, rem = plan_path(nv, sx, sy, sz, gx, gz, gy, 0.45, true, 40000, avoid)
-					-- a narrow way (between a wall and a stair rail): try again keeping less room
-					if rem > 1.0 then
-						local p2, rem2 = plan_path(nv, sx, sy, sz, gx, gz, gy, 0.3, true, 20000, avoid)
-						if rem2 < rem - 0.4 then p, rem = p2, rem2 end
-					end
-					-- (a route ending well above or below where you are going is not there: on the
-					-- rise over Batsureg's cave mouth, with the way in down below, auto walk said
-					-- it had arrived)
-					do
-						local q = p and p[#p]
-						if q and q[3] and gy and math.abs(q[3] - gy) > 1.6 and rem < 2.0 then rem = 2.0 end
-					end
-					-- at sea, a narrow channel between coasts you could land on (west of
-					-- Swinedimples, past the little island, on the way to Batsureg): keep less
-					-- room from those coasts
-					if rem > 3.0 and SAILING_NOW() then
-						SEA_AVOID_PAD = 0.7
-						local okA, av2 = pcall(avoid_list, walk.tx0, walk.tz0, px, pz)
-						SEA_AVOID_PAD = nil
-						if okA and av2 then
-							local p2, rem2 = plan_path(nv, sx, sy, sz, gx, gz, gy, 0.3, true, 40000, av2)
-							if rem2 < rem - 1.0 then p, rem, avoid = p2, rem2, av2 end
-						end
-					end
-					-- a narrow winding stair (Brigadoom's eastern tower): less room still (only for
-					-- somewhere near: out in a big field each try is a long search)
-					-- (or anywhere in a map that is not a big field: the Old School library's way
-					-- over the shelf tops, from its far end, is more than 40 steps from the stairs
-					-- as the crow flies, and without this the route came out as one to a dead end)
-					if rem > 1.0 and ((gx - sx) ^ 2 + (gz - sz) ^ 2 < 1600 or not nv.reach_big) then
-						local p2, rem2 = plan_path(nv, sx, sy, sz, gx, gz, gy, 0.2, true, 20000, avoid)
-						if rem2 < rem - 0.4 then p, rem = p2, rem2 end
-					end
-					p, rem = plan_past_doors(nv, sx, sy, sz, gx, gz, gy, avoid, p, rem)
-					-- the pots and barrels a route goes right past: in the way, so lift and smash them
-					-- there (the Old School's B2: "break one pot"; and you would rather they were
-					-- smashed than walked round)
-					local function smash_on(P)
-						local sm, prev = {}, { sx, sz }
-						for _, q in ipairs(P or {}) do
-							for _, a in ipairs(avoid) do
-								if a.thing and a.cx and (a.label or ""):find("pot or barrel", 1, true) then
-									local vx, vz = q[1] - prev[1], q[2] - prev[2]
-									local L2 = vx * vx + vz * vz
-									local t = L2 > 0 and math.max(0, math.min(1, ((a.cx - prev[1]) * vx + (a.cz - prev[2]) * vz) / L2)) or 0
-									local qx, qz = prev[1] + t * vx, prev[2] + t * vz
-									if (qx - a.cx) ^ 2 + (qz - a.cz) ^ 2 < 0.7 * 0.7 then
-										local dup = false
-										for _, o in ipairs(sm) do if o.x == a.cx and o.z == a.cz then dup = true end end
-										if not dup then sm[#sm + 1] = { x = a.cx, z = a.cz, label = a.label } end
-									end
-								end
-							end
-							prev = q
-						end
-						return #sm > 0 and sm or nil
-					end
-					local function plen(P)
-						local L, lx, lz = 0, sx, sz
-						for _, q in ipairs(P or {}) do L = L + math.sqrt((q[1] - lx) ^ 2 + (q[2] - lz) ^ 2) lx, lz = q[1], q[2] end
-						return L
-					end
-					local any_pot = false
-					for _, a in ipairs(avoid) do if a.thing and (a.label or ""):find("pot or barrel", 1, true) then any_pot = true end end
-					-- (still no way: past a pot or barrel in a narrow passage - the Old School's B2,
-					-- where a pot stands in the one way round to the hole in the wall to the classroom -
-					-- and past people and monsters too: they move, and one standing in a narrow part
-					-- of the only way round left none)
-					if rem > 1.5 then
-						local av4, any = {}, false
-						for _, a in ipairs(avoid) do if a.thing or a.person then any = true else av4[#av4 + 1] = a end end
-						if any then
-							local p2, rem2 = plan_path(nv, sx, sy, sz, gx, gz, gy, 0.3, true, 30000, av4)
-							if rem2 > 1.0 then
-								local p3, rem3 = plan_path(nv, sx, sy, sz, gx, gz, gy, 0.2, true, 30000, av4)
-								if rem3 < rem2 then p2, rem2 = p3, rem3 end
-							end
-							if rem2 < rem - 0.4 then
-								p, rem = p2, rem2
-								SMASH_PLAN = smash_on(p2)
-							end
-						end
-					elseif any_pot and p and #p > 0 then
-						-- (a way round pots and barrels much longer than straight through them:
-						-- through them, smashing them)
-						local L1 = plen(p)
-						local straight = math.sqrt((gx - sx) ^ 2 + (gz - sz) ^ 2)
-						if L1 > straight * 1.3 + 3 then
-							local av4 = {}
-							for _, a in ipairs(avoid) do if not (a.thing and (a.label or ""):find("pot or barrel", 1, true)) then av4[#av4 + 1] = a end end
-							local p2, rem2 = plan_path(nv, sx, sy, sz, gx, gz, gy, 0.3, true, 30000, av4)
-							if p2 and rem2 <= rem + 0.3 and plen(p2) < L1 * 0.75 - 2 then
-								local sm = smash_on(p2)
-								if sm then p, rem, SMASH_PLAN = p2, rem2, sm end
-							end
-						end
-					end
-					if rem > 1.5 then
-						local p2, rem2 = find_path(nv, sx, sz, gx, gz, 0.3, false, 20000, avoid)
-						if rem2 < rem - 1 then p, rem = p2, rem2 end
-					end
-					return p, rem
-				end)
-			end
-			local ok, p, rem = plan_resume(walk.co)
-			-- (a long search, before the first route: say it is under way, so it does not seem
-			-- that nothing happened)
-			if ok and walk.co and coroutine.status(walk.co) ~= "dead" and not walk.seg0 and not walk.working_said and frame - walk.start > 150 then
-				walk.working_said = true
-				queue("Working out the way.")
-			end
-			if not ok then
-				walk.nopath, walk.co, walk.stale = true, nil, nil
-			elseif coroutine.status(walk.co) == "dead" and walk.stale and walk.path and walk.path[walk.pi] and (rem or 0) > (walk.rem or 0) + 2 then
-				-- (worked out again because they moved, and this time the search gave out before
-				-- getting there: keep the route you are on, which does)
-				walk.co, walk.stale = nil, nil
-				walk.goal = { walk.x, walk.z }
-			elseif coroutine.status(walk.co) == "dead" then
-				walk.co, walk.path, walk.pi, walk.wbest, walk.wprog, walk.rem = nil, p or {}, 1, 1e9, frame, rem or 0
-				walk.stale = nil
-				-- (not in the Realm of the Mighty, where the "buildings" are whole floors: the way from
-				-- the door to Disc 3 to the foot of the stairs of light was sent in at that door and
-				-- round through Disc 3, when the floor in between is open)
-				if LAST_THROUGH and LAST_THROUGH.id and walk.item and not walk.through and (here_map_code() or ""):sub(1, 3) ~= "X04" then
-					walk.through = LAST_THROUGH
-					say("The way is through the " .. (LAST_THROUGH.label or "building"):gsub(" door$", ""):lower()
-						.. ": in at its door, out by its other door, and on.", false)
-				end
-				LAST_THROUGH = nil
-				walk.smash = SMASH_PLAN or walk.smash
-				SMASH_PLAN = nil
-				-- (the route was worked out over a few frames while you kept walking: start from
-				-- the part of it you have got to, not from where you were, which is behind you)
-				do
-					local P = walk.path
-					local function dd(a, x, z) return math.sqrt((a[1] - x) ^ 2 + (a[2] - z) ^ 2) end
-					-- (never past a point where the way goes up or down: the Magmaroo's L4, where the
-					-- slope down was skipped from right beside it, and the walk went on along the floor
-					-- above, up onto a bridge, and stuck)
-					while P[walk.pi + 1] and dd(P[walk.pi], px, pz) < 3
-						and dd(P[walk.pi + 1], px, pz) <= dd(P[walk.pi], P[walk.pi + 1][1], P[walk.pi + 1][2]) + 0.3
-						and not (py_l and ((P[walk.pi][3] and math.abs(P[walk.pi][3] - py_l) > 0.6)
-							or (P[walk.pi + 1][3] and math.abs(P[walk.pi + 1][3] - py_l) > 0.6))) do
-						walk.pi = walk.pi + 1
-					end
-				end
-				-- just come in by stairs (the bottom of the Gortress' stairs down to the Slurry
-				-- Quay, between the stair rail and the wall): the first step of the route brushed
-				-- the end of the rail, slid along it up the stairs and out again. Step straight
-				-- out from the way in first.
-				if not walk.stepped_out and walk.path[walk.pi] then
-					walk.stepped_out = true
-					local okn, n = pcall(nav_ready)
-					for _, e in ipairs(doors()) do
-						if okn and n and e.x0 and not (walk.x >= e.x0 - 0.5 and walk.x <= e.x1 + 0.5 and walk.z >= e.z0 - 0.5 and walk.z <= e.z1 + 0.5) then
-							local cx = math.max(e.x0, math.min(px, e.x1))
-							local cz = math.max(e.z0, math.min(pz, e.z1))
-							local d = math.sqrt((px - cx) ^ 2 + (pz - cz) ^ 2)
-							if d < 1.8 then
-								local mx, mz = px - (e.x0 + e.x1) / 2, pz - (e.z0 + e.z1) / 2
-								local ml = math.sqrt(mx * mx + mz * mz)
-								if ml > 0.1 then
-									local ax, az = px + mx / ml * 1.2, pz + mz / ml * 1.2
-									if clear_at(n, ax, az, 0.35, true) and not wall_between(n, px, pz, ax, az) then
-										-- (and back to the route's first point: the next one, from out there, can
-										-- cut back across the stairs)
-										walk.pi = 1
-										table.insert(walk.path, 1, { ax, az, py_l })
-										log_line(string.format("walk: step out from %s first, to %.1f,%.1f", e.label or "the way in", ax, az))
-									end
-								end
-								break
-							end
-						end
-					end
-				end
-				walk.wpx, walk.wpz = px, pz
-				walk.plan_d = math.sqrt((walk.x - px) ^ 2 + (walk.z - pz) ^ 2)
-				walk.seg0 = { px, pz }
-				walk.checked_from = frame
-				-- (for working out later why a walk went wrong: where it planned to go)
-				pcall(function()
-					local P, t = walk.path, {}
-					for k = 1, math.min(#P, 14) do t[#t + 1] = string.format("%.1f,%.1f%s", P[k][1], P[k][2], P[k][3] and string.format("@%.1f", P[k][3]) or "") end
-					local _, wy = player_pos()
-					log_line(string.format("walk from %.1f,%.1f,%.1f to %.1f,%.1f rem %.1f: %s", px, wy or 0, pz, walk.x, walk.z, walk.rem or -1, table.concat(t, " ")))
-				end)
-				-- a long way round, setting off away from it (the Old School library's stairs back up:
-				-- north up the book stairs and over the shelves, though they lie south): say so once,
-				-- so it does not seem to be going the wrong way
-				if not walk.long_said and not walk.ladder then
-					walk.long_said = true
-					local P, len, lx, lz = walk.path, 0, px, pz
-					for k = walk.pi or 1, #P do len = len + math.sqrt((P[k][1] - lx) ^ 2 + (P[k][2] - lz) ^ 2) lx, lz = P[k][1], P[k][2] end
-					local straight = walk.plan_d
-					-- (the way it heads: the first turn a few steps off, not one right beside you)
-					local first = P[walk.pi or 1]
-					for k = walk.pi or 1, #P do
-						first = P[k]
-						if (P[k][1] - px) ^ 2 + (P[k][2] - pz) ^ 2 > 16 then break end
-					end
-					local away = first and straight > 3 and ((first[1] - px) * (walk.x - px) + (first[2] - pz) * (walk.z - pz)) < 0
-					if len > 25 and len > straight * 2.2 and away then
-						say("The long way round, about " .. math.floor(len + 0.5) .. " steps: it sets off away from it.", false)
-					elseif len > 25 and len > straight * 3 then
-						say("The long way round, about " .. math.floor(len + 0.5) .. " steps.", false)
-					end
-				end
-			end
-			if not (walk.stale and walk.path) then
-				-- while a long route is still being worked out (a second or so in a big town), make a
-				-- start toward the place when the way straight on is open for a few steps, instead of
-				-- standing and waiting; the route then carries on from wherever you have got to
-				if walk.co and not walk.path and coroutine.status(walk.co) ~= "dead" and d > 3 and frame - walk.start > 6
-					and not walk.door and not walk.through then
-					local ux, uz = dx / d, dz / d
-					if walk.things == nil then walk.things = (not walk.obj and not walk.monster) and things_in_way(walk.tx0, walk.tz0, px, pz) or false end
-					local py0 = select(2, player_pos())
-					if py0 and line_ok3(nv, px, pz, py0, px + ux * 1.5, pz + uz * 1.5, 0.35, walk.things or nil) then
-						pcall(function() joypad.set(DIRS[dir_toward(dx, dz) + 1]) end)
-					end
-				end
-				return
-			end
-		end
-		local wp = walk.path[walk.pi]
-		while wp and ((wp[1] - px) ^ 2 + (wp[2] - pz) ^ 2) < 0.25 do
-			-- (over or under the point, on another floor: work the way out again from here,
-			-- which goes by the slope or stairs between)
-			if wp[3] and py_l and math.abs(wp[3] - py_l) > 0.9 and (walk.lvl_replans or 0) < 4 then
-				walk.lvl_replans = (walk.lvl_replans or 0) + 1
-				walk.path = nil
-				return
-			end
-			walk.seg0 = { wp[1], wp[2] }
-			walk.pi, walk.wbest, walk.wprog = walk.pi + 1, 1e9, frame
-			wp = walk.path[walk.pi]
-		end
-		if wp then
-			local wx, wz = wp[1] - px, wp[2] - pz
-			local wd = math.sqrt(wx * wx + wz * wz)
-			-- Keep to the line between the waypoints: with only eight directions to press, aiming
-			-- straight at a far waypoint drifts sideways (off the top of a stairway). Aim at a
-			-- point on the line a little ahead of you instead.
-			local s0 = walk.pi > 1 and walk.path[walk.pi - 1] or walk.seg0 or { walk.sx, walk.sz }
-			local ax, az = wp[1] - s0[1], wp[2] - s0[2]
-			local L = math.sqrt(ax * ax + az * az)
-			local aimx, aimz = wx, wz
-			if L > 0.5 then
-				local t = ((px - s0[1]) * ax + (pz - s0[2]) * az) / L
-				local ahead = math.min(L, math.max(0, t) + 0.5)
-				aimx, aimz = s0[1] + ax / L * ahead - px, s0[2] + az / L * ahead - pz
-			end
-			if wd < walk.wbest - 0.2 then walk.wbest, walk.wprog, walk.wpx, walk.wpz = wd, frame, px, pz end
-			if frame - walk.wprog > 30 + WALK_LAG then
-				-- something the walls do not show is in the way: remember it and plan around it
-				-- (only when you have stood still against it: sliding along a slanted wall, or round
-				-- a bend, gets no nearer for a moment without anything being there)
-				walk.replans = (walk.replans or 0) + 1
-				-- (stuck over and over: say so and stop, rather than feel along the walls, which in a
-				-- town wanders in circles or in through someone's door)
-				if walk.replans > 12 then
-					local label, tx, tz = walk.label, walk.x, walk.z
-					stop_walk()
-					-- (what can be reached is worked out again next time)
-					REACH, REACH_SHUT = nil, nil
-					-- someone standing or lying in the way (Greygnarl across his lair's doorway at
-					-- the Magmaroo's summit): say who, as talking to them is likely what to do
-					local who = nil
-					local ok, ppl = pcall(nearby_in_category, 1)
-					if ok and ppl then
-						local bd = 4.5
-						for _, it in ipairs(ppl) do
-							local d = math.sqrt((it.x - px) ^ 2 + (it.z - pz) ^ 2)
-							if d < bd and it.label and it.label ~= label then who, bd = it.label, d end
-						end
-					end
-					say("Stuck. " .. label:gsub("^%l", string.upper) .. " is " .. directions_to(tx, tz) .. "."
-						.. (who and (" " .. who:gsub("^%l", string.upper) .. " is close by and may be in the way.") or "")
-						.. " Walk a few steps another way, then try again.", true)
+			if not complete then
+				-- The standing search can miss its chosen waypoint even
+				-- when the live position is already inside the loot's reach.
+				-- Keep the selected action and finish alignment across frames.
+				if face_near_loot(walk, nv, px, py_l, pz, retry_interaction_step) then
+					walk.co, walk.loot_alignment = nil, true
 					return
 				end
-				local moved = walk.wpx and math.sqrt((px - walk.wpx) ^ 2 + (pz - walk.wpz) ^ 2) or 0
-				-- (nor in the first second: setting off can take a moment)
-				if moved < 0.5 and frame - walk.start > 60 then
-					-- (small: a narrow way past it must stay open, as Dourbridge's slanting lane under
-					-- the bridge, where a post stands in the near half of it)
-					nav_block(nv, px + wx / math.max(wd, 0.01) * 0.6, pz + wz / math.max(wd, 0.01) * 0.6, 0.3)
+				local door = walk.door
+				if door and walk.stage == "front" and not door.flipped and not walk.exit then
+					door.nx, door.nz, door.flipped = -door.nx, -door.nz, true
+					walk.x, walk.z = door.x + door.nx * 1.8, door.z + door.nz * 1.8
+					walk.path, walk.co, walk.stale = nil, nil, nil
+					return
 				end
-				walk.path = nil
+				local last = p and p[#p]
+				log_route_error("autowalk arrival", string.format("%s, start %.2f %.2f %.2f, target %.2f %s %.2f, end %s, remaining %s, exclusions %d",
+					nv.name, px, py_l, pz, walk.x, tostring(walk.gy), walk.z,
+					last and table.concat(last, " ") or "none", tostring(rem), #(walk.plan_avoid or {})))
+				report_walk_failure(walk, nv, px, py_l, pz, navigation_failure(walk.item, walk.label, px, pz))
 				return
 			end
-			walk.lastdir = dir_toward(aimx, aimz)
-			pcall(function() joypad.set(DIRS[walk.lastdir + 1]) end)
-			return
-		end
-		-- the route is done: the last bit is straight
-		dx, dz = walk.x - px, walk.z - pz
-		-- (near enough its box, not its middle: out of Batsureg's cave the floor the map gives
-		-- stops short of the way out, and its box's middle was just over 4 steps off)
-		local dbox = d
-		do
-			local it = walk.item
-			if walk.exit and it and it.x0 and it.x1 and it.z0 and it.z1 then
-				local bx, bz = math.max(it.x0, math.min(px, it.x1)), math.max(it.z0, math.min(pz, it.z1))
-				dbox = math.min(d, math.sqrt((bx - px) ^ 2 + (bz - pz) ^ 2))
+			walk.co, walk.path, walk.pi, walk.wbest, walk.wprog, walk.rem = nil, p or {}, 1, 1e9, frame, rem or 0
+			walk.grotto_chest_clearance = nil
+			if nv.grotto_tiles or nv.generated then
+				for _, box in ipairs(walk.plan_avoid or {}) do
+					if box.round then walk.grotto_chest_clearance = true break end
+				end
 			end
+			if walk.breakable_prerequisite and not walk.breakable_announced then
+				walk.breakable_announced = true
+				say(breakable_prerequisite_message(walk.breakable_prerequisite) .. " Press any button to stop walking.", true)
+			elseif walk.prerequisite then
+				if verified_inn_door(walk.prerequisite) then queue("Walking to the door.")
+				else queue(route_gate_message(walk.prerequisite) .. " Walking to the door.") end
+			end
+			if pursuit then walk.chase_tail, walk.chase_avoid = nil, walk.plan_avoid end
+			walk.stale, walk.plan_avoid, walk.plan_start = chase_again or nil, nil, nil
+			if pursuit and not chase_again then walk.goal = {walk.x, walk.z, walk.gy, walk.hero_height, walk.monster_height} end
+			if through and through.id and walk.item and not walk.through then
+				walk.through = through
+				say("The way is through the " .. (through.label or "building"):gsub(" door$", ""):lower()
+					.. ": in at its door, out by its other door, and on.", false)
+			end
+			-- (the route was worked out over a few frames while you kept walking: start from
+			-- the part of it you have got to, not from where you were, which is behind you)
+			if pursuit then
+				walk.pi = pursuit_join_index(nv, walk.path, px, py_l, pz, walk.chase_avoid)
+			elseif walk.obj and not (walk.search_height or walk.front_height) then
+				local P = walk.path
+				local function dd(a, x, z) return math.sqrt((a[1] - x) ^ 2 + (a[2] - z) ^ 2) end
+				while P[walk.pi + 1] and dd(P[walk.pi], px, pz) < 3
+					and dd(P[walk.pi + 1], px, pz) <= dd(P[walk.pi], P[walk.pi + 1][1], P[walk.pi + 1][2]) + 0.3 do
+					walk.pi = walk.pi + 1
+				end
+			end
+			walk.wpx, walk.wpz = px, pz
+			walk.seg0 = { px, pz }
+			walk.checked_from = frame
+			if navigation_at_goal(walk, nv, px, py_l, pz, finish_radius) then return end
 		end
-		if walk.exit and (walk.rem or 0) > 1.0 and dbox < 4 then start_exit_push(walk, px, pz) return end
-		if walk.door and (walk.rem or 0) > 3.0 and walk.stage == "front" and not walk.door.flipped and not walk.exit then
-			-- no way to this side of the door: try its other side
-			local dr = walk.door
-			dr.nx, dr.nz, dr.flipped = -dr.nx, -dr.nz, true
-			walk.x, walk.z = dr.x + dr.nx * 1.8, dr.z + dr.nz * 1.8
-			walk.path, walk.co, walk.best, walk.progress = nil, nil, 1e9, frame
-			return
+	end
+	-- A pending search does not own movement. A moving target can keep using
+	-- its existing route until a replacement has been validated.
+	if not walk.path then return end
+	local wp = walk.path[walk.pi]
+	if pursuit and wp and walk.pi == #walk.path and d >= finish_radius
+		and (walk.chase_tail or (wp[1] - px)^2 + (wp[2] - pz)^2 < finish_radius^2
+			and wp[3] and math.abs(wp[3] - py_l) < 0.55) then
+		-- Keep native movement held while the replacement route is pending.
+		-- Check each step against the floor, route exclusions and live warps.
+		walk.stale, walk.chase_tail = true, walk.chase_tail or frame
+		local foot = py_l - 409 / 4096
+		if frame - walk.chase_tail < 30 and navigation_arrival_floor(nv, walk, foot)
+			and walk_door_step(nv, dir_toward(dx, dz), px, py_l, pz, nil, walk.chase_avoid) then return end
+		walk.path, walk.chase_tail, walk.chase_avoid = nil, nil, nil
+		return
+	end
+	local hold = walk.hold_door and walk.prerequisite and walk.prerequisite.route_key_gate
+	local waypoint_radius = walk.measured_walk and not hold and 0.16 or walk.grotto_chest_clearance and 0.23
+		or pursuit and pursuit_turn_radius or 0.5
+	local waypoint_height = walk.measured_walk and 0.3 or 0.55
+	while wp and ((wp[1] - px) ^ 2 + (wp[2] - pz) ^ 2) < (walk.pi == #walk.path and finish_radius^2 or waypoint_radius^2)
+		and (not wp[3] or math.abs(wp[3] - py_l) < waypoint_height)
+		and (walk.pi < #walk.path or arrived) do
+		walk.seg0 = { wp[1], wp[2] }
+		walk.pi, walk.wbest, walk.wprog = walk.pi + 1, 1e9, frame
+		wp = walk.path[walk.pi]
+	end
+	if wp then
+		local wx, wz = wp[1] - px, wp[2] - pz
+		local wd = math.sqrt(wx * wx + wz * wz)
+		-- Keep to the line between the waypoints: with only eight directions to press, aiming
+		-- straight at a far waypoint drifts sideways (off the top of a stairway). Aim at a
+		-- point on the line a little ahead of you instead.
+		local s0 = walk.pi > 1 and walk.path[walk.pi - 1] or walk.seg0 or { walk.sx, walk.sz }
+		local ax, az = wp[1] - s0[1], wp[2] - s0[2]
+		local L = math.sqrt(ax * ax + az * az)
+		local aimx, aimz = wx, wz
+		if L > 0.5 then
+			local t = ((px - s0[1]) * ax + (pz - s0[2]) * az) / L
+			local ahead = math.min(L, math.max(0, t) + 0.5)
+			aimx, aimz = s0[1] + ax / L * ahead - px, s0[2] + az / L * ahead - pz
 		end
-		if walk.door and (walk.rem or 0) > 3.0 and walk.stage == "front" and walk.door.flipped and not walk.exit then
-			-- a door on the far side of a wall: reached from another part of the place
-			local label = walk.label
-			stop_walk()
-			say("There is no way to " .. label .. " from here. It is reached from another part of this place, through another door.", true)
-			return
-		end
-		-- a long way across a big field: the plan only reaches so far. Got a good way nearer:
-		-- plan on from here instead of stopping
-		local dnow = math.sqrt(dx * dx + dz * dz)
-		if (walk.rem or 0) > 1.0 and dnow > 4 and walk.plan_d and dnow < walk.plan_d - 3 and (walk.extends or 0) < 12 then
-			walk.extends = (walk.extends or 0) + 1
-			walk.path, walk.co, walk.final = nil, nil, nil
-			return
-		end
-		if (walk.rem or 0) > 1.0 and walk.stage ~= "in" then
-			-- the route could not reach it (a shop counter, a fence): turn to face it and stop here
-			-- someone close by, straight up, down, left or right: most likely across a counter,
-			-- and the game lets you talk across one, so face them square on
-			local ux, uz, rx, rz = screen_axes()
-			local f, r = dx * ux + dz * uz, dx * rx + dz * rz
-			local square = walk.person and math.sqrt(dx * dx + dz * dz) < 3.3 and math.min(math.abs(f), math.abs(r)) < 0.8
-			local face = math.abs(f) >= math.abs(r) and (f >= 0 and "up" or "down") or (r >= 0 and "right" or "left")
-			walk.final = walk.final or frame + 12
-			if frame < walk.final then
-				local dir = dir_toward(dx, dz)
-				-- right by it (a treasure chest a step away): face it square on, not on a slant,
-				-- or A goes to whoever stands beside it
-				if square or math.sqrt(dx * dx + dz * dz) < 2.2 then dir = cardinal_dir(dx, dz) end
-				pcall(function() joypad.set(DIRS[dir + 1]) end)
+		if wd < walk.wbest - 0.2 then walk.wbest, walk.wprog, walk.wpx, walk.wpz = wd, frame, px, pz end
+		if frame - walk.wprog > 30 then
+			-- something the walls do not show is in the way: remember it and plan around it
+			-- (only when you have stood still against it: sliding along a slanted wall, or round
+			-- a bend, gets no nearer for a moment without anything being there)
+			-- Allow a local detour, then retire repeated plans from the
+			-- same blocked position.
+			local breakable = breakable_in_walk_path(walk.item, px, py_l, pz, aimx, aimz)
+			if walk.realm_baked or walk_replan_blocked(walk, px, py_l, pz) then
+				if breakable then stop_walk(breakable_in_walk_message(breakable)) return end
+				local label, tx, tz = walk.label, walk.x, walk.z
+				stop_walk()
+				say("Stuck. " .. label:gsub("^%l", string.upper) .. " is " .. directions_to(tx, tz) .. ". Walk a few steps another way, then try again.", true)
 				return
 			end
-			local label, tx, tz = walk.label, walk.x, walk.z
-			stop_walk()
-			if square then
-				pcall(sound.play, "chime", 0, 0, -0.5, 0.8)
-				say("As close as you can get. " .. label:gsub("^%l", string.upper) .. " is " .. directions_to(tx, tz) .. ", most likely across a counter. Facing " .. face .. ". Press A to talk.", true)
-			elseif math.sqrt(dx * dx + dz * dz) < 1.6 then
-				-- a step away and turned to it (a treasure chest against a wall): that is there
-				pcall(sound.play, "chime", 0, 0, -0.5, 0.8)
-				say("In front of " .. label .. ", " .. directions_to(tx, tz) .. ". Press A.", true)
-			else
-				say("As close as you can get. " .. label:gsub("^%l", string.upper) .. " is " .. directions_to(tx, tz) .. ".", true)
+			local moved = walk.wpx and math.sqrt((px - walk.wpx) ^ 2 + (pz - walk.wpz) ^ 2) or 0
+			-- (nor in the first second: setting off can take a moment)
+			if not breakable and moved < 0.5 and frame - walk.start > 60 then
+				-- (small: a narrow way past it must stay open, as Dourbridge's slanting lane under
+				-- the bridge, where a post stands in the near half of it)
+				nav_block(nv, px + wx / math.max(wd, 0.01) * 0.6, pz + wz / math.max(wd, 0.01) * 0.6, 0.3)
 			end
+			walk.path = nil
 			return
 		end
-	end
-	-- Head straight for the target. When a wall stops you, follow the wall (keeping it on one
-	-- side) until you are closer than where you hit it, then head straight again. If one side
-	-- leads nowhere for a long time, try the other side.
-	walk.tick = walk.tick or frame
-	walk.tx = walk.tx or px
-	walk.tz = walk.tz or pz
-	walk.hand = walk.hand or 1
-	walk.dir = walk.dir or dir_toward(dx, dz)
-	if frame - walk.tick >= 8 then
-		local moved = math.sqrt((px - walk.tx) ^ 2 + (pz - walk.tz) ^ 2)
-		walk.tick, walk.tx, walk.tz = frame, px, pz
-		local goal = dir_toward(dx, dz)
-		local f = walk.follow
-		if not f then
-			if moved < 0.2 then walk.stall = (walk.stall or 0) + 1 else walk.stall = 0 end
-			walk.dir = goal
-			if walk.stall >= 2 then
-				walk.stall = 0
-				walk.follow = { h = (goal - 2 * walk.hand) % 8, hit = d, since = frame, best = d, good = 0 }
-				walk.dir = walk.follow.h
-			end
-		else
-			if d < f.best - 0.25 then f.best, f.since = d, frame end
-			if d < f.hit - 1.0 then
-				walk.follow, walk.dir, walk.stall = nil, goal, 0
-			else
-				if moved >= 0.2 then
-					f.good = f.good + 1
-					if f.good >= 2 then f.good = 0 f.h = (f.h + walk.hand) % 8 end   -- lean back toward the wall
-				else
-					f.good = 0
-					f.h = (f.h - walk.hand) % 8                                     -- turn away from it
-				end
-				walk.dir = f.h
-				if frame - f.since > 60 * 20 then
-					walk.flips = (walk.flips or 0) + 1
-					if walk.flips > (walk.max_flips or 3) then stop_walk("Could not find a way there. Try walking part of the way, then press J again.") return end
-					walk.hand = -walk.hand
-					walk.follow = { h = (goal - 2 * walk.hand) % 8, hit = d, since = frame, best = d, good = 0 }
-					walk.dir = walk.follow.h
-				end
-			end
+		walk.lastdir = dir_toward(aimx, aimz)
+		if not walk_push_direction(walk.lastdir, px, py_l, pz) and walk.exit and walk.search_height then
+			stop_walk("An entrance blocks this route.")
 		end
+		return
 	end
-	local b = {}
-	for k, v in pairs(DIRS[walk.dir + 1]) do b[k] = v end	pcall(function() joypad.set(b) end)
+	report_walk_failure(walk, nv, px, py_l, pz, navigation_failure(walk.item, walk.label, px, pz))
 end
 
--- auto walk, a frame: measures WALK_LAG on the walk's first steps, and steers by WALK_PRED
-local function walk_step(host_pressed)
-	if not walk then return end
-	local px, py, pz = player_pos_real()
-	if px then
-		local h = walk.lag_hist or {}
-		walk.lag_hist = h
-		h[#h + 1] = { frame, px, py, pz }
-		while #h > 6 do table.remove(h, 1) end
-		if not walk.lag_done and walk.lag_p0 then                         -- (the first press, till the hero moves)
-			local mx, mz = px - walk.lag_p0[2], pz - walk.lag_p0[3]
-			local t = frame - walk.lag_p0[1]
-			if mx * mx + mz * mz > 0.0004 then
-				walk.lag_done = true
-				-- (a few frames is the game's own way; already walking when auto walk began: no measure)
-				local lag = t - 3
-				if t >= 4 then WALK_LAG = lag >= 8 and math.min(30, lag) or 0 end
-				if WALK_LAG > 0 then log_line("walk lag " .. WALK_LAG .. " frames") end
-			elseif t > 60 then walk.lag_done = true end
-		end
-		if WALK_LAG > 0 and #h >= 3 then
-			local a, b = h[1], h[#h]
-			local dt = b[1] - a[1]
-			if dt > 0 then
-				local vx, vz = (b[2] - a[2]) / dt, (b[4] - a[4]) / dt
-				WALK_PRED = { px + vx * WALK_LAG, py, pz + vz * WALK_LAG }
-			end
-		end
-	end
-	local pad0 = LAST_PAD
-	local ok, err = pcall(walk_step_inner, host_pressed)
-	WALK_PRED = nil
-	local pd = LAST_PAD
-	if walk and not walk.lag_p0 and px and pd ~= pad0 and type(pd) == "table" and (pd.Up or pd.Down or pd.Left or pd.Right) then
-		walk.lag_p0 = { frame, px, pz }                                    -- (its first press)
-	end
-	if not ok then error(err, 0) end
-end
 
 ------------------------------------------------------------------------------ alerts --------
 -- "The door is locked.": the game leaves those words in its message buffer (and lets you go on
@@ -10125,77 +15145,53 @@ function door_locked_text()
 	if t:find("is locked", 1, true) then return t end
 	return nil
 end
-local still_frames, last_px, last_pz, bumped = 0, nil, nil, false
+local last_px, last_pz
 local close_to = {}
+local bump = {}
 
--- the bump sound: a thud from the way you are pushing, a moment after you stop against something
--- (quicker than the spoken "blocked", and it says which side)
-BUMP = { still = 0, done = false, lx = nil, lz = nil }
-function bump_sound(pad)
-	if not BUMP_SOUND_ON or not sound then return end
-	local px, _, pz = player_pos()
-	if not px then return end
-	local push = pad.up or pad.down or pad.left or pad.right
-	local b = BUMP
-	if push and u8(0x02109DA4) == 1 and b.lx and math.abs(px - b.lx) < 0.01 and math.abs(pz - b.lz) < 0.01
-	   and frame - last_dialogue_frame > 60 and frame - last_menu_frame > 120 and not in_battle() and not walk then
-		b.still = b.still + 1
-		if b.still == 5 and not b.done then
-			b.done = true
-			local x = (pad.right and 1 or 0) - (pad.left and 1 or 0)
-			local z = (pad.down and 1 or 0) - (pad.up and 1 or 0)
-			pcall(sound.play, "bump", x * 1.2, -0.3, z * 1.2, 0.9)
-		end
-	else
-		b.still = 0
-		if not push or (b.lx and (math.abs(px - b.lx) > 0.02 or math.abs(pz - b.lz) > 0.02)) then b.done = false end
+-- Require sustained input, negligible movement, and a blocked field step.
+local function field_bump(pad, px, py, pz)
+	local x = (pad.right and 1 or 0) - (pad.left and 1 or 0)
+	local z = (pad.down and 1 or 0) - (pad.up and 1 or 0)
+	if not px or (x == 0 and z == 0) or not (ALERTS_ON or BUMP_SOUND_ON) or not navigation_field_ready()
+		or rendered_page or DIALOGUE_REVEALING or yesno_visible or kb_name or gk.on
+		or (DQ9_REVIEW and DQ9_REVIEW.page) or frame - code_changed_frame <= 60 then
+		bump.x = nil
+		return
 	end
-	b.lx, b.lz = px, pz
+	if not bump.x or bump.dx ~= x or bump.dz ~= z
+		or (px - bump.x)^2 + (py - bump.y)^2 + (pz - bump.z)^2 >= 0.015^2 then
+		bump.x, bump.y, bump.z, bump.dx, bump.dz, bump.frames = px, py, pz, x, z, 0
+		return
+	end
+	bump.frames = bump.frames + 1
+	if bump.frames ~= 8 then return end
+	observe_nav_layout()
+	local n = nav_ready()
+	if not n or n.nfloors == 0 then return end
+	local ux, uz, rx, rz = screen_axes()
+	local length = math.sqrt(x*x + z*z)
+	local dx, dz = (rx*x - ux*z) * 0.35 / length, (rz*x - uz*z) * 0.35 / length
+	if line_ok3(n, px, pz, py, px + dx, pz + dz, 0.15, {}) then return end
+	if BUMP_SOUND_ON then play_cue("bump", cue_level("wall"), x * 1.2, -0.3, z * 1.2, 0.9) end
+	if ALERTS_ON then say("blocked", true) end
 end
 
 local function alerts(pad)
-	-- Battle Records' screens leave the game's "walking" mark on: pushing the D-pad there is not
-	-- walking into anything (until you are seen to move again)
-	do
-		local qx, _, qz = player_pos()
-		if qx and last_px and (math.abs(qx - last_px) > 0.01 or math.abs(qz - last_pz) > 0.01) then
-			if rec then rec.spoke_frame = nil end
-			if ui then ui.spoke_frame = nil end
-		end
-		if (rec and rec.spoke_frame and frame - rec.spoke_frame < 3600) or (ui and ui.spoke_frame and frame - ui.spoke_frame < 3600) then
-			last_px, last_pz = qx, qz
-			return
-		end
-	end
-	pcall(bump_sound, pad)
-	if not ALERTS_ON then return end
-	local px, _, pz = player_pos()
-	if not px then return end
-	local moving_input = pad.up or pad.down or pad.left or pad.right
-	if moving_input and u8(0x02109DA4) == 1 and last_px and math.abs(px - last_px) < 0.01 and math.abs(pz - last_pz) < 0.01
-	   and frame - last_dialogue_frame > 60 and frame - last_menu_frame > 120
-	   and not in_battle() and not pending and kb_name == nil and not gk.on    -- (not while typing a name)
-	   and frame - code_changed_frame > 60 and not fading() then
-		still_frames = still_frames + 1
-		if still_frames == 12 and not bumped then
-			bumped = true
-			-- against a door the game says is locked: say that
-			local lt = door_locked_text()
-			if lt then
-				lt = nil
-				for _, d in ipairs(doors()) do
-					if d.kind == 1 and (d.x - px) ^ 2 + (d.z - pz) ^ 2 < 4 then lt = door_locked_text() break end
-				end
-			end
-			say(lt or "blocked", true)
-		end
-	else
-		still_frames = 0
-		if not moving_input or (last_px and (math.abs(px - last_px) > 0.02 or math.abs(pz - last_pz) > 0.02)) then
-			bumped = false
-		end
+	local px, py, pz = player_pos()
+	-- The records and widget readers may retain their input modes until
+	-- player movement proves that the field has control again.
+	if px and last_px and (math.abs(px - last_px) > 0.01 or math.abs(pz - last_pz) > 0.01) then
+		if rec then rec.spoke_frame = nil end
+		if ui then ui.spoke_frame = nil end
 	end
 	last_px, last_pz = px, pz
+	if (rec and rec.spoke_frame and frame - rec.spoke_frame < 3600) or (ui and ui.spoke_frame and frame - ui.spoke_frame < 3600) then
+		bump.x = nil
+		return
+	end
+	field_bump(pad, px, py, pz)
+	if not px or not ALERTS_ON then return end
 	-- someone right next to you (off: the nearby list is where you hear about people and monsters)
 	if NEARBY_ALERTS and frame % 10 == 0 and not in_battle() and frame - last_dialogue_frame > 60 and not pending then
 		local around = characters()
@@ -12658,84 +17654,17 @@ local function pad_edge(pressed, names)
 	return false
 end
 
--- Following another player (playing together): LT + RB on them in the Players list. Auto walk
--- goes after them whenever they are more than a few steps off, and waits when you are close;
--- battles and talking pause it. Through doors and exits too: where they were last seen in this
--- place, the door or exit nearest it is the one they took, and auto walk goes through it after
--- them. Any button, or LT + RT again, stops it.
-FOLLOW = nil
-function follow_start(it)
-	FOLLOW = { obj = it.obj, label = (it.label or "them"):gsub(",.*$", ""), start = frame, next = frame, trail = {} }
-	say("Following " .. FOLLOW.label .. ". The D-pad stops it.", true)
-end
-function follow_stop(msg)
-	FOLLOW = nil
-	if walk then STOP_WALK() end
-	if msg then say(msg, true) end
-end
-function follow_tick(pressed)
-	local f = FOLLOW
-	if not f then return end
-	-- Your own buttons. In a battle, talking, a menu, or a few seconds after any of them (the A
-	-- presses that see a battle through), they do not stop it: it carries on after. Out in the open,
-	-- a button other than the D-pad (a menu, talking to someone) waits for you a few seconds; the
-	-- D-pad or the stick (walking off yourself) stops it.
-	-- (a menu is up: one read since A or B was last pressed, and not a battle's)
+-- Following another player (playing together): LT + RB, or Shift+J, on them in the Players list
+-- (#9's multiplayer_follow_toggle and multiplayer_follow_step). Your own buttons in a battle, a
+-- talk or a menu, or a few seconds after one, do not stop it; out in the open, the D-pad does.
+function follow_user_took_over()
 	local menu_up = last_menu_spoken > (MENU_AB_FRAME or -1) and last_menu_spoken > (battle_seen_frame or -1000)
 	local busy = in_battle() or frame - (battle_seen_frame or -1000) < 240 or frame - last_dialogue_frame < 120 or menu_up
-	if busy then f.idle = frame end
-	if last_button_frame == frame and frame - f.start > 10 and not lt_held then
-		local n = last_button_name
-		local dir = n == "up" or n == "down" or n == "left" or n == "right"
-		if dir and not busy and frame - (f.idle or -1000) > 60 and frame - (f.btn or -1000) > 240 then
-			follow_stop("Stopped following " .. f.label .. ".") return
-		end
-		if not dir then f.btn = frame end
-	end
-	local p = f.obj
-	if not inram(p, 0x380) or u32(p + 0x37c) == 0 then follow_stop(f.label .. " is no longer here. Stopped following.") return end
-	local theirs, mine = u16(p + 6), u16(MAPID)
-	local x, z = s32(p + 0x44) / 4096, s32(p + 0x4C) / 4096
-	-- where they were last seen in each place (on their way through it)
-	if theirs == mine or not f.trail[theirs] or frame - f.trail[theirs].frame > 2 then
-		f.trail[theirs] = { x = x, z = z, frame = frame }
-	end
-	if mine ~= f.here then f.here, f.tries, f.next = mine, 0, frame + 60 end   -- (just come through: let the place settle)
-	if busy or frame - (f.idle or -1000) < 60 or frame - (f.btn or -1000) < 240 or frame < f.next then return end
-	local px, _, pz = player_pos()
-	if not px then return end
-	if theirs ~= mine then
-		-- gone on: through the door or exit nearest where they were last seen here
-		if walk then return end
-		local seen = f.trail[mine]
-		if not seen then
-			local m = MAPIDS[theirs]
-			follow_stop(f.label .. " is in " .. (m and m[2] or "another place") .. ", and I did not see which way they went. Stopped following.")
-			return
-		end
-		if (f.tries or 0) >= 3 then follow_stop("Could not get through after " .. f.label .. ". Stopped following.") return end
-		local best, bd = nil, 8 * 8
-		for _, it in ipairs(build_nearby_g()) do
-			if (it.kind == 0 or it.kind == 1) and not it.elsewhere and it.x then
-				local dd = (it.x - seen.x) ^ 2 + (it.z - seen.z) ^ 2
-				if dd < bd then best, bd = it, dd end
-			end
-		end
-		if not best then follow_stop(f.label .. " went out of here, but I cannot find the way they took. Stopped following.") return end
-		f.tries = (f.tries or 0) + 1
-		f.next = frame + 60
-		say("After " .. f.label .. ", through " .. (best.label or "the way out") .. ".", true)
-		sel_item = best
-		START_WALK()
-		return
-	end
-	local d = math.sqrt((x - px) ^ 2 + (z - pz) ^ 2)
-	if walk and walk.item and walk.item.player and d < 1.6 then STOP_WALK() return end
-	if not walk and d > 3 then
-		f.next = frame + 30
-		sel_item = { label = f.label, x = x, z = z, obj = p, posoff = 0x44, player = true }
-		START_WALK()
-	end
+	if busy then FOLLOW_BUSY = frame end
+	if last_button_frame ~= frame or lt_held then return false end
+	local n = last_button_name
+	if not (n == "up" or n == "down" or n == "left" or n == "right") then FOLLOW_BTN = frame return false end
+	return not busy and frame - (FOLLOW_BUSY or -1000) > 60 and frame - (FOLLOW_BTN or -1000) > 240
 end
 
 -- The controller:
@@ -12765,7 +17694,7 @@ local function handle_pad_combos(k)
 	if pad_edge(k, DPAD.left) then step_category(-1) end
 	if pad_edge(k, DPAD.down) then step_nearby(1) end
 	if pad_edge(k, DPAD.up) then step_nearby(-1) end
-	if pad_edge(k, L3_NAMES) then if walk then stop_walk("Stopped.") else start_walk() end end
+	if pad_edge(k, L3_NAMES) then toggle_autowalk(controller_pressed) end
 	if pad_edge(k, R3_NAMES) then
 		if BEACON or (sel_item and sel_item.code == here_code()) then beacon_toggle()
 		else say("Pick something on the list first.") end
@@ -12776,9 +17705,7 @@ local function handle_pad_combos(k)
 	if pad_edge(k, RT_NAMES) or pad_edge(k, BACK_NAMES) then say_guide() end
 	if pad_edge(k, RB_NAMES) then
 		-- (on another player, in the Players list: follow them about, till any button)
-		if FOLLOW then follow_stop("Stopped following " .. FOLLOW.label .. ".")
-		elseif sel_item and sel_item.player and not sel_item.elsewhere and sel_item.obj then follow_start(sel_item)
-		else say("Pick another player in the Players list first.") end
+		multiplayer_follow_toggle()
 	end
 end
 
@@ -12787,66 +17714,234 @@ end
 -- as walking there, but you walk it yourself. "Up" and "left" are as on screen right now.
 route = nil
 counter_route = false
-function route_request(beacon)
-	local it = sel_item
+function route_prepare(it, beacon)
+	if pending or fading() then say("Wait for the map to finish loading.", true) return end
+	local original = it
+	local detour, passage_finished
+	if ROOM_DIRECTIONS and not beacon and ROOM_DIRECTIONS.goal == it then
+		local plan = ROOM_DIRECTIONS
+		if plan.story and plan.story ~= story_now() then
+			ROOM_DIRECTIONS = nil
+			say("That route is no longer available.", true)
+			return
+		end
+		if plan.legs then
+			local leg = room_plan_link(plan, plan.stage)
+			if room_plan_in_destination(leg) then
+				local arrived = room_plan_arrived(leg)
+				if arrived == nil then return end
+				if not arrived then
+					ROOM_DIRECTIONS = nil
+					say("This entrance led to a different landing. Plan the route again.", true)
+					return
+				end
+				plan.stage = plan.stage + 1
+				leg = room_plan_link(plan, plan.stage)
+			end
+			if leg then
+				detour = room_itinerary_door(plan, plan.stage)
+				if not detour then ROOM_DIRECTIONS = nil say("The next door is unavailable.", true) return end
+			else
+				ROOM_DIRECTIONS = nil
+				it, passage_finished = room_plan_goal(plan), true
+				if not it then say("That destination is no longer available.", true) return end
+				if (it.chest or it.container or it.obj) and sel_item == original then sel_item, original = it, it end
+			end
+		elseif here_code() == plan.second.from then
+			detour = room_live_warp(plan.second)
+			if not detour then ROOM_DIRECTIONS = nil say("The next door is unavailable.", true) return end
+		elseif here_code() == it.code and plan.last == plan.second.from then
+			ROOM_DIRECTIONS, it.unreachable = nil, nil
+			passage_finished = true
+		elseif plan.regional and here_code() == plan.first.from then
+			detour = room_live_warp(plan.first)
+			if not detour then ROOM_DIRECTIONS = nil say("The next exit is unavailable.", true) return end
+		end
+		plan.last = here_code()
+	else ROOM_DIRECTIONS = nil end
+	if detour then it = detour end
 	if not it then say("Pick something on the list first.") return end
-	if it.code and it.code ~= here_code() then say("Pick something here first.") return end
-	local px, py, pz = player_pos()
-	if not px then say("Cannot plan a route right now.") return end
-	local nv = nav_for()
-	if not nv then say(it.label .. ", " .. directions_to(it.x, it.z) .. ". There is no map of the walls here to plan a route.", true) return end
-	if reach_mark then reach_mark({ it }) end
-	if it.unreachable then say(unreachable_msg(it), true) return end
-	nv.bb = {}
-	local gx, gz = it.x, it.z
-	if it.nx then
-		-- a door: go to just in front of it, on your side
-		local sgn = ((px - it.x) * it.nx + (pz - it.z) * it.nz) >= 0 and 1 or -1
-		if it.facing then sgn = 1 end
-		gx, gz = it.x + it.nx * sgn * 1.2, it.z + it.nz * sgn * 1.2
-	elseif it.thing and not it.item and (it.rot or sign_entry(it)) and sign_front(nv, it) then
-		-- a sign: the route goes to the side it can be read from
-		local fr = sign_front(nv, it)
-		gx, gz, counter_route = fr.x, fr.z, "sign"
-	elseif it.obj and not it.monster and not it.boss then
-		-- someone behind a counter: the route goes to the front of it
-		local ap = counter_approach(nv, it.x, it.z, it.y0 or py or 0, it.obj)
-		if ap then gx, gz, counter_route = ap.x, ap.z, true else counter_route = false end
-	end
-	if math.sqrt((gx - px) ^ 2 + (gz - pz) ^ 2) < 1.2 then
-		if beacon then beacon_stop() end
-		say(it.label .. " is " .. directions_to(it.x, it.z) .. ".", true)
+	if it.elsewhere then say(it.label .. ".", true) return end
+	if it.via_exit and not detour then detour, it = it.via_exit, it.via_exit end
+	if it.sea and it.no_sail then say(it.no_sail .. ".", true) return end
+	if (it.code and it.code ~= here_code()) or (it.grotto and it.grotto ~= DQ9_GROTTO.current) then
+		say("Pick something on this map first.", true)
 		return
 	end
-	local avoid = avoid_list(it.x, it.z, px, pz)
-	nv.py = select(2, player_pos())
+	if pending or fading() then say("Wait for the map to finish loading.", true) return end
+	if not navigation_item_available(it) then say("That destination is no longer available.", true) return end
+	local story_gate, event, passage = navigation_prerequisite(it)
+	if story_gate then
+		if not event or beacon then say(story_gate, true) return end
+		it, detour, passage_finished = event, passage and event, nil
+		if passage then
+			ROOM_DIRECTIONS = passage
+			if passage.legs then story_gate = nil end
+		end
+	end
+	refresh_route_gate(it)
+	if it.locked and detour and not it.route_key_gate then
+		say("The way is blocked by a locked door.", true)
+		return
+	end
+	local px, py, pz = player_pos()
+	if not px then say("Cannot plan a route right now.") return end
+	if it.gate_action and inside_route_trigger(it, px, py, pz) then
+		say((story_gate and story_gate .. " " or "") .. it.gate_action:gsub("^%l", string.upper) .. ".", true)
+		return
+	end
+	local action = it.well_action and current_well_action(it, px, py, pz) or current_loot_action(it, px, py, pz)
+	if action then
+		if beacon then beacon_stop() end
+		say(action, true)
+		return
+	end
+	local nv = nav_for()
+	if not nv or nv.nfloors == 0 and not it.sea then
+		local message = DQ9_GROTTO.is_generated(u16(MAPID))
+			and "This grotto floor has no route geometry ready. Try again after it loads."
+			or "The collision map is unavailable for this layout."
+		say(message, true)
+		return
+	end
+
+	if (nv.name == "X04A1100" or nv.name == "X04A0000" or nv.name == "X04A0400" or nv.name == "X04A0800" or nv.name == "X04A2200" or nv.name == "X04A0300") and not beacon then
+		local step, hint, baked = DQ9_REALM_VINE.direction_step(it, px, py, pz)
+		if hint then say(hint, true) return end
+		if step then
+			local target = {x = step[1], gy = step[2], search_height = step[2], z = step[3]}
+			local co, avoid
+			if baked then
+				avoid = avoid_list(target.x, target.z, px, pz)
+				local foot = floor_near(nv, px, pz, py - 409 / 4096, 0.23)
+				if foot and line_ok3(nv, px, pz, foot, target.x, target.z, 0.24, avoid, target.gy) then
+					co = navigation_coroutine(function() return {{target.x, target.z, target.gy}}, 0 end)
+				end
+			end
+			if not co then co, avoid = navigation_job(nv, px, py, pz, target, target.x, target.z) end
+			target.plan_avoid = avoid
+			route = {it = it, original = original, sx = px, sy = py, sz = pz, gx = target.x, gz = target.z,
+				code = here_code(), grotto = DQ9_GROTTO.current, dialogue = dialogue_serial,
+				realm_direction_step = step, target = target, nav = nv, co = co}
+			return
+		end
+	end
+	if not detour and not beacon and not passage_finished then
+		local door, plan = verified_ascent_reentry(it, px, py, pz)
+		if door then
+			ROOM_DIRECTIONS = plan
+			detour, it = door, door
+		end
+	end
+	local blocker = not detour and not beacon and navigation_breakable_prerequisite(nv, it)
+	if blocker then it = blocker end
+	if not detour and not it.monster_slot then navigation_reach(it, nv, px, py, pz) end
+	local ladder = not detour and (not beacon or it.ladder_destination) and navigation_ladder(it)
+	if it.ladder_destination and not ladder then say("No usable route to " .. it.label .. ".", true) return end
+	if ladder and native_ladder_engaged(ladder) then
+		say("Hold " .. (ladder.up and "up" or "down") .. " to climb.", true)
+		return
+	end
+	if it.unreachable and not detour and not ladder and not beacon and not blocker then
+		local door, plan = room_detour(it, px, py, pz)
+		if door then
+			ROOM_DIRECTIONS = plan
+			detour, it = door, door
+		end
+	end
+	nv.bb = {}
+	local gx, gz = it.x, it.z
+	local approach = { x = gx, z = gz, gy = it.y0 and (it.y0 + 1) or it.fy }
+	counter_route = false
+	if ladder then
+		local entry = ladder.entry
+		gx, gz = entry.x, entry.z
+		approach.x, approach.z, approach.gy = gx, gz, entry.y
+		approach.trigger_point, approach.route_trigger, approach.ladder_volume = ladder.volume, ladder.volume, ladder.volume
+		approach.measured_trigger = ladder.volume.verified_walks and ladder.volume
+	else
+		navigation_approach(nv, it, px, py, pz, approach)
+		allow_gate_approach(nv, it, approach)
+		if approach.approach_missing and not approach.gate_first then say("No usable route to " .. it.label .. ".", true) return end
+		if route_interaction(it) and not (approach.search_height or approach.chest_search or approach.hold_door or approach.gate_first) then
+			say("Could not find a usable approach.", true)
+			return
+		end
+		if approach.hold_door and not approach.approach_height then say("Could not find a usable approach.", true) return end
+		gx, gz = approach.x, approach.z
+		if approach.approach == "sign" then counter_route = "sign"
+		elseif approach.approach == "counter" then counter_route = true end
+	end
+	local near = not approach.gate_first and math.sqrt((gx - px) ^ 2 + (gz - pz) ^ 2)
+		< (approach.well and 0.25 or (approach.interaction or approach.hold_door) and 0.45 or 1.2)
+	local h = approach.search_height or approach.front_height or approach.approach_height
+	if not h and near and approach.gy and nv.nfloors > 0 then
+		h = navigation_arrival_floor(nv, approach, py - 409 / 4096)
+		near = h ~= nil
+	end
+	approach.arrival_height = h
+	if near and not approach.actor_goal and not approach.face_volume and not approach.hold_door
+		and not approach.sailing and not it.door_volume
+		and navigation_at_goal(approach, nv, px, py, pz, approach.motion and 0.23 or 0.3)
+		and (nv.nfloors == 0 and line_ok(nv, px, pz, gx, gz, 0.24, {})
+			or nv.nfloors > 0 and line_ok3(nv, px, pz, py, gx, gz, 0.24, {}, h)) then
+		if beacon then beacon_stop() end
+		if story_gate then say(story_gate .. " " .. navigation_prerequisite_action(it):gsub("^%l", string.upper) .. ".", true)
+		elseif ladder then say("Walk onto the ladder and hold " .. (ladder.up and "up" or "down") .. " to climb.", true)
+		elseif detour then
+			local onward = ROOM_DIRECTIONS and ROOM_DIRECTIONS.stage == 1 and ROOM_DIRECTIONS.onward
+			say("Go through " .. detour.label .. ". " .. (onward or "Ask for directions again after the room loads."), true)
+		elseif blocker then say(breakable_prerequisite_message(blocker) .. " Press A to search.", true)
+		elseif approach.approach == "well" then say("Face the well and press A when the game offers to climb down.", true)
+		elseif approach.motion then say(motion_direction(approach.motion) .. ".", true)
+		elseif approach.approach == "sparkle" then say("Press A to pick up the sparkly spot.", true)
+		elseif approach.approach == "board" then say("Press A to board the ship.", true)
+		elseif approach.approach == "grotto_mark" then say("Press A to reveal or enter the grotto.", true)
+		elseif approach.approach == "search_volume" then say("Press A to search the " .. it.label .. ".", true)
+		elseif it.container then say("The interaction position is " .. directions_to(gx, gz) .. ". Face the " .. it.label .. " and press A.", true)
+		elseif it.chest then say("The opening position is " .. directions_to(gx, gz) .. ". Face the chest and press A.", true)
+		elseif it.kind == 0 then say("Walk through " .. it.label .. ".", true)
+		else say(directions_to(gx, gz):gsub("^%l", string.upper) .. ".", true) end
+		return
+	end
 	if beacon then
 		local ok = sound and select(1, pcall(sound.ready)) and sound.ready()
 		if not ok then
-			say(sound and "No sound: the file openal_soft.dll is missing from the DQ9 access folder." or
+			say(sound and "No 3D sound: the file openal_soft.dll is missing from the DQ9 access folder." or
 				"The beacon needs the new game part of the mod: run Install DQ9 Access.bat once.", true)
 			return
 		end
-		pcall(steam_audio_check)
-		beacon_start(it, gx, gz, nv, avoid, (it.obj or it.rot) and counter_route or nil)
+		beacon_start(it, approach, nv, counter_route)
 		return
 	end
-	route = { it = it, sx = px, sz = pz, gx = gx, gz = gz, start = frame, counter = (it.obj or it.rot) and counter_route or nil,
-		co = coroutine.create(function()
-			local p, rem = plan_path(nv, px, py, pz, gx, gz, it.y0 and (it.y0 + 1) or nil, 0.45, true, 20000, avoid)
-			for _, cl in ipairs({ 0.3, 0.2 }) do
-				if rem > 1.0 and (gx - px) ^ 2 + (gz - pz) ^ 2 < 1600 then
-					local p2, rem2 = plan_path(nv, px, py, pz, gx, gz, it.y0 and (it.y0 + 1) or nil, cl, true, 20000, avoid)
-					if rem2 < rem - 0.4 then p, rem = p2, rem2 end
-				end
-			end
-			p, rem = plan_past_doors(nv, px, py, pz, gx, gz, it.y0 and (it.y0 + 1) or nil, avoid, p, rem)
-			if rem > 1.5 then
-				local p2, rem2 = find_path(nv, px, pz, gx, gz, 0.3, false, 20000, avoid)
-				if rem2 < rem - 1 then p, rem = p2, rem2 end
-			end
-			return p, rem
-		end) }
+	local co, avoid = navigation_job(nv, px, py, pz, approach, (ladder or it.monster_slot) and gx or it.x, (ladder or it.monster_slot) and gz or it.z,
+		not ladder and (blocker and original.chest and blocker
+			or not blocker and ((story_gate or passage_finished or detour) and it or original)), passage_finished or detour)
+	approach.plan_avoid = avoid
+	route = { it = it, original = original, detour = detour, sx = px, sy = py, sz = pz, gx = gx, gz = gz,
+		code = here_code(), grotto = DQ9_GROTTO.current, dialogue = dialogue_serial, counter = counter_route,
+		approach = approach.approach, ladder = ladder, exact = approach.search_height or approach.chest_search,
+		breakable_prerequisite = blocker, story_gate = story_gate, target = approach, nav = nv, co = co }
+end
+function route_request(beacon)
+	local it = sel_item
+	if not it then say("Pick something on the list first.") return end
+	if pending or in_battle() or fading() then say("Wait for the map to finish loading.", true) return end
+	if it.celestrian_cell and navigation_controls_ready() and refresh_celestrian_selection() then it = sel_item end
+	if it.player_slot then
+		if navigation_controls_ready() then read_selected_player(it) end
+		return
+	end
+	observe_nav_layout()
+	local px, py, pz = player_pos()
+	local previous = ROUTE_PREPARE or route
+	if previous and previous.original == it and previous.code == here_code()
+		and previous.grotto == DQ9_GROTTO.current and previous.dialogue == dialogue_serial
+		and previous.sx == px and previous.sy == py and previous.sz == pz then return end
+	route = nil
+	ROUTE_PREPARE = { item = it, original = it, code = here_code(), grotto = DQ9_GROTTO.current, dialogue = dialogue_serial,
+		sx = px, sy = py, sz = pz,
+		co = navigation_coroutine(function() route_prepare(it, beacon) end) }
 end
 local function dirs_between(fx, fz, tx, tz)
 	local ux, uz, rx, rz = screen_axes()
@@ -12857,19 +17952,69 @@ local function dirs_between(fx, fz, tx, tz)
 	if a and b then return math.abs(f) >= math.abs(r) and (a .. ", " .. b) or (b .. ", " .. a) end
 	return a or b
 end
+function motion_direction(motion)
+	local direction = ({"up", "up and right", "right", "down and right", "down", "down and left", "left", "up and left"})
+		[dir_toward(motion.nx, motion.nz) + 1]
+	return "Walk " .. direction .. (motion.lift and " into the wind to rise"
+		or motion.level_walk and " to go through" or " into the opening to drop down")
+end
+
 function route_step()
-	if not route then return end
-	local ok, p, rem = plan_resume(route.co)
-	if not ok then route = nil say("Could not plan a route.") return end
-	if coroutine.status(route.co) ~= "dead" then
-		if frame - route.start > 1800 then route = nil say("Could not plan a route.") end
-		if frame - route.start == 90 then queue("Working out the route.") end
+	if (ROUTE_PREPARE or route) and not navigation_controls_ready() then
+		ROUTE_PREPARE, route = nil, nil
 		return
 	end
+	local job = ROUTE_PREPARE
+	if job then
+		if pending or in_battle() or fading() or job.code ~= here_code() or job.grotto ~= DQ9_GROTTO.current
+			or job.item ~= sel_item or job.dialogue ~= dialogue_serial then
+			ROUTE_PREPARE = nil
+			return
+		end
+		local ok, err = navigation_resume(job.co, "directions")
+		if not ok then log_route_error("directions setup", err) say("Could not plan a route.") end
+		if not ok or coroutine.status(job.co) == "dead" then ROUTE_PREPARE = nil end
+		if ROUTE_PREPARE then return end
+	end
+	if not route then return end
+	if route.code ~= here_code() or route.original ~= sel_item or route.grotto ~= DQ9_GROTTO.current
+		or route.dialogue ~= dialogue_serial or pending then
+		route = nil
+		return
+	end
+	if in_battle() or fading() then route = nil return end
+	if route.exact and not navigation_item_available(route.it) then
+		route = nil
+		say("That destination is no longer available.", true)
+		return
+	end
+	local ok, p, rem, _, detour, passage = navigation_resume(route.co)
+	if not ok then log_route_error("directions search", p) route = nil say("Could not plan a route.") return end
+	if coroutine.status(route.co) ~= "dead" then return end
 	local r = route
 	route = nil
+	if (r.it.sparkle or r.it.use_volume or r.it.motion or r.it.grotto_boss or r.it.monster_slot or r.it.clap_tree)
+		and not navigation_item_available(r.it) then
+		say("That destination is no longer available.", true)
+		return
+	end
+	if detour then
+		if r.breakable_prerequisite and r.original.chest and not passage.terminal then passage.goal = r.original end
+		ROOM_DIRECTIONS = passage
+		route_request()
+		return
+	end
+	if (not r.ladder or r.ladder.entry) and not walk_plan_complete(r.target, r.nav, p, rem, r.sx, r.sy, r.sz) then
+		local last = p and p[#p]
+		log_route_error("directions arrival", string.format("start %.2f %.2f %.2f, target %.2f %s %.2f, end %s, remaining %s",
+			r.sx, r.sy, r.sz, r.gx, tostring(r.target.gy), r.gz, last and table.concat(last, " ") or "none", tostring(rem)))
+		local message = navigation_failure(r.it, r.it.label, r.sx, r.sz)
+		say(r.story_gate and r.story_gate .. " " .. message or message, true)
+		return
+	end
 	local ux, uz, rx, rz = screen_axes()
-	local pts = { { r.sx, r.sz } }
+	local departure = r.target.sail_start
+	local pts = { { departure and departure.x or r.sx, departure and departure.z or r.sz } }
 	for _, q in ipairs(p or {}) do pts[#pts + 1] = q end
 	-- each leg: straight up, down, left or right, or a diagonal
 	local legs = {}
@@ -12878,12 +18023,15 @@ function route_step()
 		if last and last.kind == kind then last.n, last.n2 = last.n + n, (last.n2 or 0) + (n2 or 0)
 		else legs[#legs + 1] = { kind = kind, n = n, n2 = n2 } end
 	end
+	-- Measured cave paths retain the original short input steps. Count
+	-- those steps together before the spoken leg length is rounded.
+	local minimum_step = r.target.measured_walk and r.nav.name and r.nav.name:match("^D06A") and 1/64 or 0.2
 	for i = 2, #pts do
 		local dx, dz = pts[i][1] - pts[i - 1][1], pts[i][2] - pts[i - 1][2]
 		local f, s = dx * ux + dz * uz, dx * rx + dz * rz
 		local af, as = math.abs(f), math.abs(s)
 		local v, h = f >= 0 and "up" or "down", s >= 0 and "right" or "left"
-		if af >= 0.2 or as >= 0.2 then
+		if af >= minimum_step or as >= minimum_step then
 			if as < 0.4 * af then add(v, af)
 			elseif af < 0.4 * as then add(h, as)
 			elseif math.abs(af - as) < 0.35 * math.max(af, as) then add(v .. " and " .. h, math.max(af, as))
@@ -12902,34 +18050,143 @@ function route_step()
 			end
 		end
 	end
-	local label = r.it.label
+	if departure then
+		local direction = ({"up", "up and right", "right", "down and right", "down", "down and left", "left", "up and left"})
+			[dir_toward(departure.dx, departure.dz) + 1]
+		table.insert(words, 1, "sail " .. direction .. " away from the boarding point")
+	end
+
+	if r.realm_direction_step and (rem or 0) <= 0 then
+		local hint = r.realm_direction_step[4] and "The stairs light when you step onto the tile."
+			or "Ask for directions again from there."
+		local spoken_steps = #words > 0 and (table.concat(words, ", then ") .. ". ") or ""
+		say(spoken_steps:gsub("^%l", string.upper) .. hint, true)
+		return
+	end
+	local itinerary = ROOM_DIRECTIONS
+	local onward = r.detour and itinerary and itinerary.goal == r.original and itinerary.stage == 1 and itinerary.onward
+	local next_instruction = onward and (" " .. onward) or ""
+	local unlock = itinerary and itinerary.goal == r.original and itinerary.unlock
+	local lock = r.target.hold_door and (r.it.locked or r.it.lock_key) and r.it
+		or unlock and not flag_bit(STORY_BASE + 0x8C, unlock.flag) and {lock_key = unlock.key}
+	local door_hint = lock and route_gate_message(lock) .. " " or ""
 	local tail, here
 	local last = pts[#pts]
 	local rest = dirs_between(last[1], last[2], r.it.x, r.it.z)
-	if (rem or 0) > 1.5 then
+	local exact_actor = r.target.actor_goal and r.target.actor_goal.require_selected
+	local face_target = (exact_actor or r.target.face_volume) and r.target.face
+	if r.target.actor_prerequisite then
+		local approach = #words > 0 and (table.concat(words, ", then ") .. ", then face the target and press A.")
+			or "Face the target and press A."
+		say(route_actor_prerequisite_message(r.target.actor_prerequisite) .. " " .. approach, true)
+		return
+	elseif r.target.prerequisite then
+		local action = r.target.prerequisite.lock_key and "face the door and press A" or "face the door and examine it"
+		local route_to_door = #words > 0 and (table.concat(words, ", then ") .. ", then " .. action .. ".")
+			or action:gsub("^%l", string.upper) .. "."
+		say(route_gate_message(r.target.prerequisite) .. " " .. route_to_door, true)
+		return
+	elseif r.ladder and (rem or 0) > 1.5 then
 		local person = r.it.obj and not r.it.thing and not r.it.item and not r.it.monster
 		local counter = person and rest and (rem or 0) < 3.3 and not rest:find(",") and ", most likely across a counter; face it and press A to talk" or ""
 		tail = "that is as close as the way goes" .. (rest and ("; it is then " .. rest .. counter) or "")
 		here = "you are as close as the way goes" .. (rest and (". It is " .. rest .. counter) or "")
+	elseif r.ladder then
+		tail = "then walk onto the ladder and hold " .. (r.ladder.up and "up" or "down") .. " to climb"
+	elseif r.story_gate then
+		here = navigation_prerequisite_action(r.it)
+		tail = "then " .. here
+	elseif r.it.gate_action then
+		here = r.it.gate_action
+		tail = "then " .. here
+	elseif r.detour then
+		tail = "then go through it. Ask for directions again after the room loads"
+		here = "go through " .. r.detour.label .. ". Ask for directions again after the room loads"
+	elseif r.it.event_room == 5705 and r.it.event_id == 0 then
+		-- The original region restores the party on entry.
+		here = "walk into the area to restore HP and MP"
+		tail = "then " .. here
 	elseif r.counter == "sign" then
 		tail = rest and ("then it is " .. rest .. "; face it and press A to read it") or "then face it and press A to read it"
 		here = rest and ("it is " .. rest .. "; face it and press A to read it") or "face it and press A to read it"
 	elseif r.counter then
 		tail = rest and ("then it is " .. rest .. " across the counter; face it and press A to talk") or "then talk across the counter"
 		here = rest and ("it is " .. rest .. " across the counter; face it and press A to talk") or "talk across the counter"
+	elseif face_target then
+		-- Use the same facing as autowalk at the planned standing point.
+		local volume = r.target.face_volume
+		local dx = volume and volume.nx or face_target[1] - last[1]
+		local dz = volume and volume.nz or face_target[2] - last[2]
+		local bearing = dir_toward(dx, dz)
+		local direction = ({"up", "up and right", "right", "down and right", "down", "down and left", "left", "up and left"})[bearing + 1]
+		local action = r.target.face_volume and "to read it" or r.it.thing and "to examine it" or "to talk"
+		here = "face " .. direction .. " and press A " .. action
+		tail = "then " .. here
+	elseif r.target.hold_door then
+		tail = (r.target.measured_door or r.target.door_action_volume) and "then face the door and press A" or "then face the door"
+	elseif r.target.sailing then
+		local shore = r.target.sailing
+		local direction = ({"up", "up and right", "right", "down and right", "down", "down and left", "left", "up and left"})
+			[dir_toward(shore.dx, shore.dz) + 1]
+		here = "sail " .. direction .. " into the coast until the game offers to disembark"
+		tail = "then " .. here
+	elseif r.target.motion then
+		here = motion_direction(r.target.motion):lower()
+		tail = "then " .. here
+	elseif r.approach == "well" then
+		tail = "then face the well and press A when the game offers to climb down"
+	elseif r.approach == "sparkle" then
+		tail, here = "then press A to pick it up", "press A to pick it up"
+	elseif r.approach == "board" then
+		tail, here = "then press A to board the ship", "press A to board the ship"
+	elseif r.approach == "grotto_mark" then
+		tail, here = "then press A to reveal or enter the grotto", "press A to reveal or enter the grotto"
+	elseif r.target.grotto_boss then
+		tail, here = "then keep walking toward it to start the battle", "face it and walk toward it to start the battle"
+	elseif r.approach == "search_volume" then
+		tail, here = "then press A to search", "press A to search"
+	elseif r.approach == "item" or r.approach == "front" or r.approach == "person"
+		or r.it.obj and not (r.it.monster or r.it.monster_slot) then
+		-- A direct route to an ordinary field actor can have no approach kind.
+		tail = "then face it and press A"
+	elseif r.target.door and r.target.door.volume then
+		local door = r.target.door
+		local direction = ({"up", "up and right", "right", "down and right", "down", "down and left", "left", "up and left"})
+			[dir_toward(-door.nx, -door.nz) + 1]
+		here = "walk " .. direction .. " into " .. r.it.label
+		tail = "then " .. here
+	elseif r.it.kind == 0 then
+		here = "walk through " .. r.it.label
+		tail = "then " .. here
 	elseif r.it.nx or r.it.kind == 1 then
-		tail = r.it.kind == 1 and "then walk into the door" or "then walk on through"
+		if r.it.kind == 1 then
+			here = "walk into " .. r.it.label
+			tail = "then " .. here
+		else tail = "then walk on through" end
 	else
 		tail = "then you are there"
 	end
-	if #words == 0 then say(label:gsub("^%l", string.upper) .. ": " .. (here or tail) .. ".", true) return end
+	local blocker = r.breakable_prerequisite
+	local prefix = blocker and breakable_prerequisite_message(blocker) .. " " or ""
+	if #words == 0 and r.story_gate then say(r.story_gate .. " " .. navigation_prerequisite_action(r.it):gsub("^%l", string.upper) .. ".", true) return end
+	if #words == 0 and blocker then say(prefix .. "Face it and press A to search.", true) return end
+	if #words == 0 then
+		local instruction = here or tail:gsub("^then ", "")
+		say(door_hint .. instruction:gsub("^%l", string.upper) .. "." .. next_instruction, true)
+		return
+	end
 	local more = ""
 	if #words > 8 then
 		for i = #words, 9, -1 do table.remove(words, i) end
 		more = ", and after that press again for the rest"
 		tail = nil
 	end
-	say("Route to " .. label .. ": " .. table.concat(words, ", then ") .. (tail and (", " .. tail) or more) .. ".", true)
+	local intro = r.story_gate and r.story_gate .. " " or blocker and prefix
+		or (r.detour or r.target.hold_door) and door_hint or ""
+	-- Name this floor's exit even when the walking instructions take more
+	-- than one readout. The original destination can be several rooms away.
+	if r.detour then intro = intro .. "For " .. r.detour.label .. ", " end
+	say(intro .. table.concat(words, ", then ") .. (tail and (", " .. tail) or more) .. "." .. next_instruction, true)
 end
 
 ------------------------------------------------------------------------------ beacon --------
@@ -12941,137 +18198,119 @@ end
 BEACON = nil
 -- the only way passes in front of a house door (Bloomingdale's street past the workshop's two
 -- doors): go by it after all, rather than not at all
-function plan_past_doors(nv, sx, sy, sz, gx, gz, gy, avoid, p, rem)
-	LAST_THROUGH = nil
-	if rem <= 1.0 then return p, rem end
-	local av2, any = {}, false
-	-- (first keeping off just the doorway itself, then not at all)
-	for _, a in ipairs(avoid) do
-		if a.tdoor then
-			any = true
-			local cx, cz = (a.x0 + a.x1) / 2, (a.z0 + a.z1) / 2
-			av2[#av2 + 1] = { x0 = cx - 0.45, x1 = cx + 0.45, z0 = cz - 0.45, z1 = cz + 0.45, y0 = a.y0, y1 = a.y1, pad = 0.05, tdoor = true }
-		else av2[#av2 + 1] = a end
-	end
-	if not any then return p, rem end
-	local p2, rem2 = plan_path(nv, sx, sy, sz, gx, gz, gy, 0.3, true, 30000, av2)
-	if rem2 < rem - 0.4 then p, rem = p2, rem2 end
-	if rem <= 1.0 then return p, rem end
-	local av3 = {}
-	for _, a in ipairs(avoid) do if not a.tdoor then av3[#av3 + 1] = a end end
-	p2, rem2 = plan_path(nv, sx, sy, sz, gx, gz, gy, 0.3, true, 30000, av3)
-	if rem2 < rem - 0.4 then
-		-- (and the route goes in at a door: the way is through that building, Bloomingdale's
-		-- workshop from its yard; say which door, for the walk to go on through it)
-		local prev = { sx, sz }
-		for _, q in ipairs(p2 or {}) do
-			for _, a in ipairs(avoid) do
-				if a.tdoor and not LAST_THROUGH then
-					local cx, cz = (a.x0 + a.x1) / 2, (a.z0 + a.z1) / 2
-					local vx, vz = q[1] - prev[1], q[2] - prev[2]
-					local L2 = vx * vx + vz * vz
-					local t = L2 > 0 and math.max(0, math.min(1, ((cx - prev[1]) * vx + (cz - prev[2]) * vz) / L2)) or 0
-					local qx, qz = prev[1] + t * vx, prev[2] + t * vz
-					if (qx - cx) ^ 2 + (qz - cz) ^ 2 < 0.5 then LAST_THROUGH = { x = cx, z = cz, id = a.door_id, label = a.door_label } end
-				end
-			end
-			prev = q
-		end
-		return p2, rem2
-	end
-	return p, rem
-end
 function beacon_stop(msg)
 	BEACON = nil
 	if msg then say(msg, true) end
 end
 function beacon_plan(b, nv, px, py, pz)
-	local gx, gz, gy, avoid = b.gx, b.gz, b.gy, b.avoid
-	b.co = coroutine.create(function()
-		local p, rem = plan_path(nv, px, py, pz, gx, gz, gy, 0.45, true, 20000, avoid)
-		for _, cl in ipairs({ 0.3, 0.2 }) do
-			if rem > 1.0 and (gx - px) ^ 2 + (gz - pz) ^ 2 < 1600 then
-				local p2, rem2 = plan_path(nv, px, py, pz, gx, gz, gy, cl, true, 20000, avoid)
-				if rem2 < rem - 0.4 then p, rem = p2, rem2 end
-			end
-		end
-		p, rem = plan_past_doors(nv, px, py, pz, gx, gz, gy, avoid, p, rem)
-		if rem > 1.5 then
-			local p2, rem2 = find_path(nv, px, pz, gx, gz, 0.3, false, 20000, avoid)
-			if rem2 < rem - 1 then p, rem = p2, rem2 end
-		end
-		return p, rem
-	end)
-	b.plan_start = frame
+	b.plan_start, b.arrival_height = {px, py, pz}, nil
+	b.co = navigation_job(nv, px, py, pz, b, b.obj and b.x or b.it.x, b.obj and b.z or b.it.z)
 end
-function beacon_start(it, gx, gz, nv, avoid, counter)
+function beacon_start(it, approach, nv, counter)
 	local px, py, pz = player_pos()
-	walk = nil                 -- the beacon takes over from an auto walk: you walk yourself now
-	BEACON = { it = it, label = it.label, gx = gx, gz = gz, gy = it.y0 and (it.y0 + 1) or nil, avoid = avoid, counter = counter,
-	           code = here_code(), path = nil, pi = 1, next_knock = frame, best = 1e9, progress = frame,
-	           obj = (not counter) and it.obj or nil, posoff = it.posoff or 0x24, moved = frame }
+	walk, WALK_PREPARE = nil, nil  -- the beacon takes over from an auto walk
+	BEACON = { it = it, label = it.label, x = approach.x, z = approach.z, gy = approach.gy,
+	           face = approach.face, search_height = approach.search_height, front_height = approach.front_height,
+	           interaction = approach.interaction, well = approach.well, approach = approach.approach, counter = counter,
+	           route_trigger = approach.route_trigger, trigger_point = approach.trigger_point,
+	           motion = approach.motion,
+	           code = here_code(), grotto = DQ9_GROTTO.current, path = nil, pi = 1, next_knock = frame, best = 1e9, progress = frame,
+	           obj = not approach.face and it.obj or nil, posoff = it.posoff or 0x24, moved = frame }
+	if access_routes then BEACON.route_generation = navigation_generation() end
 	beacon_plan(BEACON, nv, px, py, pz)
 	say("Beacon to " .. it.label .. ".", true)
 end
 function beacon_step()
 	local b = BEACON
 	if not b then return end
-	if here_code() ~= b.code then beacon_stop() return end
+	if pending or fading() then return end
+	if here_code() ~= b.code or b.grotto ~= DQ9_GROTTO.current then beacon_stop() return end
+	if access_routes then
+		local generation = navigation_generation()
+		if not generation then return end
+		if b.route_generation ~= generation then beacon_stop() return end
+	end
 	local px, py, pz = player_pos()
 	if not px then return end
 	-- quiet while someone talks, a menu is open, a scene plays or a battle is on; on again after
-	if u8(0x02109DA4) ~= 1 or in_battle() or frame - last_dialogue_frame < 20 then
+	if not navigation_controls_ready() or in_battle() or frame - last_dialogue_frame < 20 then
 		b.next_knock = math.max(b.next_knock, frame + 20)
 		b.progress = frame
 		b.lock_at = nil
 		return
 	end
+	if b.interaction and not navigation_item_available(b.it) then
+		beacon_stop("That destination is no longer available.")
+		return
+	end
 	-- someone who walks about: follow them, working the way out again when they have moved
 	if b.obj and inram(b.obj, 0x80) then
 		local ox, oz = s32(b.obj + b.posoff) / 4096, s32(b.obj + b.posoff + 8) / 4096
-		if (ox - b.gx) ^ 2 + (oz - b.gz) ^ 2 > 2.25 and frame - b.moved > 90 and not b.co then
-			b.gx, b.gz, b.moved = ox, oz, frame
+		if (ox - b.x) ^ 2 + (oz - b.z) ^ 2 > 2.25 and frame - b.moved > 90 and not b.co then
+			b.x, b.z, b.moved = ox, oz, frame
 			local nv = nav_for()
 			if nv then nv.py = py beacon_plan(b, nv, px, py, pz) end
 		end
 	end
 	if b.co then
-		local ok, p, rem = plan_resume(b.co)
-		if not ok then b.co = nil
+		local ok, p, rem = navigation_resume(b.co)
+		if not ok then beacon_stop("Could not plan a route.") return
 		elseif coroutine.status(b.co) == "dead" then
+			if (b.route_trigger or b.motion) and (rem ~= 0 or not navigation_item_available(b.it)) then
+				beacon_stop("No usable route to " .. b.label .. ".")
+				return
+			end
+			local nav = nav_for()
+			if nav then walk_plan_complete(b, nav, p, rem, table.unpack(b.plan_start)) end
+			b.plan_start = nil
 			b.co, b.path, b.pi, b.rem = nil, p or {}, 1, rem or 0
 			b.best, b.progress = 1e9, frame
 		end
 	end
+	if b.co and not b.path then return end
+	if b.interaction and b.path and #b.path == 0 and (b.rem or 0) > 0.45 then
+		beacon_stop("Could not reach the interaction position.")
+		return
+	end
 	-- arrived
-	local gd = math.sqrt((b.gx - px) ^ 2 + (b.gz - pz) ^ 2)
+	local gd = math.sqrt((b.x - px) ^ 2 + (b.z - pz) ^ 2)
 	-- the way ends short of it (a counter, a fence) and you are at that end: stop here
 	local endp = b.path and b.path[#b.path]
-	if not b.co and (b.rem or 0) > 1.5 and endp and ((endp[1] - px) ^ 2 + (endp[2] - pz) ^ 2) < 0.64
+	if not b.co and (b.rem or 0) > (b.interaction and 0.45 or 1.5) and endp and ((endp[1] - px) ^ 2 + (endp[2] - pz) ^ 2) < 0.64
 		and gd >= (b.it.obj and 1.2 or 0.8) then
-		pcall(sound.play, "chime", 0, 0, -0.5, 0.8)
 		local ux, uz, rx, rz = screen_axes()
-		local f, r = (b.gx - px) * ux + (b.gz - pz) * uz, (b.gx - px) * rx + (b.gz - pz) * rz
+		local f, r = (b.x - px) * ux + (b.z - pz) * uz, (b.x - px) * rx + (b.z - pz) * rz
 		local face = math.abs(f) >= math.abs(r) and (f >= 0 and "up" or "down") or (r >= 0 and "right" or "left")
 		local person = b.it.obj and not b.it.thing and not b.it.item and not b.it.monster
-		local msg = "As close as the way goes. " .. b.label:gsub("^%l", string.upper) .. " is " .. directions_to(b.gx, b.gz)
+		local msg = "As close as the way goes. " .. b.label:gsub("^%l", string.upper) .. " is " .. directions_to(b.x, b.z)
 		if person and gd < 3.3 and math.min(math.abs(f), math.abs(r)) < 0.8 then
 			msg = msg .. ", most likely across a counter. Face " .. face .. " and press A to talk"
 		end
 		beacon_stop(msg .. ".")
 		return
 	end
-	if gd < (b.it.obj and 1.2 or 0.8) then
-		pcall(sound.play, "chime", 0, 0, -0.5, 0.8)
+	if b.arrival_height and gd < 0.3 and navigation_at_goal(b, nav_for(), px, py, pz, b.motion and 0.23 or 0.3) then
+		if b.route_trigger and not navigation_item_available(b.it) then
+			beacon_stop("That destination is no longer available.")
+			return
+		end
+		play_cue("chime", cue_level("arrival"), 0, 0, -0.5, 0.8)
 		-- which way to face: up, down, left or right on the screen
 		local ux, uz, rx, rz = screen_axes()
-		local tx, tz = b.gx, b.gz
-		if b.it.x and b.counter then tx, tz = b.it.x, b.it.z end
+		local tx, tz = b.x, b.z
+		if b.face then tx, tz = b.face[1], b.face[2] end
 		local f, r = (tx - px) * ux + (tz - pz) * uz, (tx - px) * rx + (tz - pz) * rz
 		local face = math.abs(f) >= math.abs(r) and (f >= 0 and "up" or "down") or (r >= 0 and "right" or "left")
 		local what
 		if b.counter == "sign" then what = ". Face " .. face .. " and press A to read it"
 		elseif b.counter then what = ". Face " .. face .. " and press A to talk across the counter"
+		elseif b.approach == "well" then what = ". Face " .. face .. " and press A when the game offers to climb down"
+		elseif b.approach == "item" then what = ". Face " .. face .. " and press A when the game offers to search"
+		elseif b.motion then what = ". " .. motion_direction(b.motion)
+		elseif b.approach == "sparkle" then what = ". Press A to pick it up"
+		elseif b.approach == "board" then what = ". Press A to board the ship"
+		elseif b.approach == "grotto_mark" then what = ". Press A to reveal or enter the grotto"
+		elseif b.approach == "search_volume" then what = ". Press A to search"
 		elseif b.it.kind == 1 then what = ". Walk " .. face .. " into the door"
 		elseif b.it.kind == 0 then what = ". Walk " .. face .. " to go through"
 		elseif b.it.monster then what = ". It is " .. face .. " from you; walk into it to fight"
@@ -13087,10 +18326,10 @@ function beacon_step()
 		b.pi = b.pi + 1
 		wp = path[b.pi]
 		b.best, b.progress = 1e9, frame
-		if wp and TURN_CHIME_ON then pcall(sound.play, "chime", 0, 0, -0.5, 0.45 * BEACON_VOL / 10) end
+		if wp and TURN_CHIME_ON then play_cue("chime", cue_level("turn"), 0, 0, -0.5, 0.45) end
 		if wp and TURN_SPEECH_ON then say("Then " .. beacon_leg(px, pz, wp[1], wp[2]) .. ".", true) end
 	end
-	local tx, tz = b.gx, b.gz
+	local tx, tz = b.x, b.z
 	if wp then tx, tz = wp[1], wp[2] end
 	local dx, dz = tx - px, tz - pz
 	local d = math.sqrt(dx * dx + dz * dz)
@@ -13115,14 +18354,12 @@ function beacon_step()
 		local hd = math.max(0.6, math.min(d, 12))
 		local sx, sz = math.sin(ang) * hd, -math.cos(ang) * hd
 		local behind = math.abs(ang) > 1.75
-		local okb, blocked = pcall(sound_blocked, tx, tz)
-		blocked = okb and blocked or 0
-		pcall(sound.play, "knock", sx, 0, sz, 1.25 * BEACON_VOL / 10, behind and 0.7 or 1.0, blocked)
-		if math.abs(ang) < 0.25 then b.lock_at, b.lock_pos, b.lock_blocked = frame + 4, { sx, sz }, blocked end
+		play_cue("knock", BEACON_VOL, sx, 0, sz, 1.25, behind and 0.7 or 1.0)
+		if math.abs(ang) < 0.25 then b.lock_at, b.lock_pos = frame + 4, { sx, sz } end
 		b.next_knock = frame + math.floor(60 * math.max(0.18, math.min(1.1, 0.12 + d * 0.09)) + 0.5)
 	end
 	if b.lock_at and frame >= b.lock_at then
-		pcall(sound.play, "lock", b.lock_pos[1], 0, b.lock_pos[2], 0.9 * BEACON_VOL / 10, 1.0, b.lock_blocked or 0)
+		play_cue("lock", cue_level("lock"), b.lock_pos[1], 0, b.lock_pos[2], 0.9)
 		b.lock_at = nil
 	end
 end
@@ -13154,19 +18391,19 @@ function beacon_status()
 		left = left + math.sqrt((path[i][1] - x) ^ 2 + (path[i][2] - z) ^ 2)
 		x, z = path[i][1], path[i][2]
 	end
-	left = left + math.sqrt((b.gx - x) ^ 2 + (b.gz - z) ^ 2)
+	left = left + math.sqrt((b.x - x) ^ 2 + (b.z - z) ^ 2)
 	local n = math.max(1, math.floor(left + 0.5))
 	local t = b.label .. ", " .. n .. (n == 1 and " step" or " steps") .. " to go. "
 	local wp = path[b.pi]
 	if wp then
 		t = t .. "Next: " .. beacon_leg(px, pz, wp[1], wp[2])
-		local nx = path[b.pi + 1] or { b.gx, b.gz }
+		local nx = path[b.pi + 1] or { b.x, b.z }
 		if (nx[1] - wp[1]) ^ 2 + (nx[2] - wp[2]) ^ 2 > 0.8 then
 			t = t .. ", then " .. beacon_leg(wp[1], wp[2], nx[1], nx[2])
 		end
 		t = t .. "."
 	else
-		t = t .. beacon_leg(px, pz, b.gx, b.gz) .. "."
+		t = t .. beacon_leg(px, pz, b.x, b.z) .. "."
 	end
 	say(t, true)
 end
@@ -13175,12 +18412,11 @@ function beacon_toggle()
 	route_request(true)
 end
 
--- The auto walk beep tells you how near you are, like a parking sensor: slow when you are far
---   from where you are going (about one a second from 25 steps away or more), faster and faster
---   as you get closer (about eight a second for the last step), and higher in pitch too. The
---   distance is along the way, not as the crow flies. It beeps while you are moving; while you are
---   standing still (working out the way, turning, held up by something) a soft low knock about
---   once a second instead, so you know it is still on.
+-- The auto walk beep tells you that you are really moving, and how near you are:
+--   a beep for every step you actually cover (so it goes as fast as you walk, and stops when you
+--   stop), higher in pitch the nearer you are to where you are going (along the way, not as the
+--   crow flies); while you are standing still (working out the way, turning, held up by
+--   something) a soft low knock about once a second instead, so you know it is still on.
 WALK_BEEP_NEXT = 0
 wbeep = { x = nil, z = nil, moved = 0, still = 0, knock_next = 0 }
 -- The auto walk beep, louder than a sound can be played at once: the same beep on two or three
@@ -13621,7 +18857,7 @@ local function handle_keys()
 	if any_key(k, PAGE_DOWN) then if kb_ctrl then step_category(1) else step_nearby(1) end end
 	if kb_ctrl then
 		if k["Home"] then route_request() end
-		if k["End"] then if walk then stop_walk("Stopped.") else start_walk() end end
+		if k["End"] then toggle_autowalk(controller_pressed) end
 		return                          -- Ctrl with a letter is left to the emulator
 	end
 	if k[KEYS.repeat_last] then say(last_said) end
@@ -13637,12 +18873,7 @@ local function handle_keys()
 	if k[KEYS.next_thing] then step_nearby(1) end
 	if k[KEYS.category] then step_category(1) end
 	if k[KEYS.prev_thing] then step_nearby(-1) end
-	if k[KEYS.directions] then
-		if nearby[selected] then
-			local it = nearby[selected]
-			say(it.label .. ", " .. directions_to(it.x, it.z))
-		else say("Pick something on the list first.") end
-	end
+	if k[KEYS.directions] then route_request() end
 	if k[KEYS.mark] and kb_shift then
 		local code = map_code()
 		local x, _, z = player_pos()
@@ -13654,10 +18885,8 @@ local function handle_keys()
 		else say("Cannot mark here.") end
 	end
 	if k[KEYS.walk] and kb_shift then                                   -- Shift+J: follow another player (as LT + RB)
-		if FOLLOW then follow_stop("Stopped following " .. FOLLOW.label .. ".")
-		elseif sel_item and sel_item.player and not sel_item.elsewhere and sel_item.obj then follow_start(sel_item)
-		else say("Pick another player in the Players list first.") end
-	elseif k[KEYS.walk] then if FOLLOW then follow_stop("Stopped following " .. FOLLOW.label .. ".") elseif walk then stop_walk("Stopped.") else start_walk() end end
+		multiplayer_follow_toggle()
+	elseif k[KEYS.walk] then toggle_autowalk(controller_pressed) end
 	if k[KEYS.route] then if BEACON then beacon_status() else route_request() end end
 	if k[KEYS.beacon] then beacon_toggle() end
 	if k[KEYS.alerts] then
@@ -14167,27 +19396,38 @@ while true do
 		PT("mark_searched")
 		if pad.a and not pad_prev_a2 and not in_battle() and frame - last_menu_frame > 30 then pcall(mark_searched) end
 		if SEARCH_PENDING then pcall(confirm_searched) end
-		if frame % 5 == 0 then pcall(watch_not_there) end
 		pad_prev_a2 = pad.a
 		PT("read_name_entry") read_name_entry()
-		PT("track_map") track_map() pcall(reach_map_tick)
+		PT("track_map") track_map()
+		navigation_gate_tick()
+		local field_ready = cur_code ~= nil and not pending and not fading()
+			and not in_battle() and navigation_controls_ready()
+		if access_routes then nav_worker_context(field_ready) end
+		local active_route = walk or WALK_PREPARE or route or ROUTE_PREPARE or ROOM_WALK or BEACON or THROUGH_LEG
+		if refresh_nav_scene(field_ready and (not access_routes or navigation_generation()), active_route) and access_routes then
+			nav_worker_context(false)
+			nav_worker_context(field_ready)
+		end
 		PT("guide_tick") guide_tick()
 		PT("movie_step") pcall(movie_step)
 		PT("talk_wait") pcall(talk_wait_step) pcall(talk_wait_moved)
 		PT("alerts") if not walk then alerts(pad) end
 		PT("handle_keys") handle_keys() pcall(snap_file_step)
 		pcall(watch_tricks, pad)
-		pcall(follow_tick, controller_pressed)
-		PT("walk_step") walk_step(controller_pressed)
+		if FOLLOW_PLAYER then
+			local ok, took = pcall(follow_user_took_over)
+			pcall(multiplayer_follow_step, ok and took or false)
+		end
+		PT("walk_step") walk_step((not FOLLOW_PLAYER) and controller_pressed or false)
 		PT("learn_walls") pcall(learn_walls_tick)
 		PT("learn_locked") pcall(learn_locked_tick)
 		PT("ship") pcall(ship_tick)
-		walk_resume_step()
+		walk_resume_step(controller_pressed)
 		pcall(through_step)
+		pcall(ladder_lookup_step)
 		PT("route_step") route_step()
 		beacon_step()
 		pcall(reach_big_step)
-		pcall(reach_job_step)
 		walk_beep()
 		misc_step()
 		PT("nav_prefetch") nav_prefetch()
