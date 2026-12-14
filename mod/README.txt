@@ -1552,5 +1552,9 @@ The PC version's own menu and boxes
   Battles, talking and menus pause it, and it carries on after them by itself (the buttons you
   press in them do not stop it). Walking off yourself with the D-pad or the stick, or the same
   buttons again, stops it.
-- This needs the PC version's v36.5 (the newest). The mod tells you to run Install DQ9 Access
+- This needs the PC version's v36.5 (the newest).
+
+Fixes from others (thank you, Lethal-Lawnmower)
+- Misc., Quick Save: moving between Yes and No is read (it said only the first answer).
+- The title screen: after "Quick save log found", the Load quick save data / Cancel choice is read. The mod tells you to run Install DQ9 Access
   once after it updates, as it changes the game's part of the mod.
