@@ -2775,6 +2775,24 @@ function grotto_navigation_room(id)
 	if room and (DQ9_GROTTO.is_generated(id) or DQ9_GROTTO.is_boss_room(id)) then return room end
 end
 
+function starflight_actor()
+	local actor = u32(0x020F3708)
+	if inram(actor, 0x19D) then return actor end
+end
+
+function starflight_landing_region()
+	local actor = starflight_actor()
+	if not actor or u16(actor + 0x116) & 0x3E0 == 0 then return end
+	-- The native landing task decodes the region from the current COL2 contact.
+	local contact = u16(actor + 0x114)
+	return 20000 + (contact & 31) * 100 + ((contact >> 5) & 31) * 10 + ((contact >> 10) & 31)
+end
+
+function starflight_delta(x, z, target_x, target_z)
+	-- The native sky mover wraps at both pairs of opposite map edges.
+	return (target_x - x + 144) % 288 - 144, (target_z - z + 112) % 224 - 112
+end
+
 local function map_code()
 	if map_code_frame ~= frame then
 		-- Sea and grotto field IDs identify the room even while the
@@ -2782,7 +2800,7 @@ local function map_code()
 		local id = u16(MAPID)
 		local grotto = grotto_navigation_room(id)
 		map_code_frame = frame
-		map_code_val = id == 10000 and "O00M0000" or grotto and (grotto[1] .. "00") or cstring(MAPCODE, 12)
+		map_code_val = id == 10000 and "O00M0000" or id == 10100 and "O01M0000" or grotto and (grotto[1] .. "00") or cstring(MAPCODE, 12)
 	end
 	local c = map_code_val
 	if c:match("^%u%d%dM%d%d") then return c end
@@ -2792,6 +2810,12 @@ function navigation_controls_ready()
 	-- Sea steering and the grotto field mode leave both stacks empty.
 	-- A menu or event occupies one of them before taking player control.
 	local id = u16(MAPID)
+	if id == 10100 then
+		local actor = starflight_actor()
+		-- The aircraft changes state before descent or a scene switch.
+		return actor and u8(actor + 0x19C) ~= 0 and u32(actor + 0x13C) == 0 and u16(0x02109DA4) == 0
+			and u32(MAPID + 0x424) == 0 and u32(0x020F94A0) == 0
+	end
 	if id == 10000 or grotto_navigation_room(id) then return u16(0x02109DA4) == 0 end
 	return u8(0x02109DA4) == 1
 end
@@ -2800,6 +2824,7 @@ local function map_name()
 	local area = code and code:match("^(F%d%d)M")
 	local id = u16(MAPID)
 	local record = MAPIDS[id]
+	if id == 10100 then return "Starflight Express, flying" end
 	if id == 10000 and record then return record[2] end
 	if record and record[1]:match("^F%d%d$") then
 		-- A regional transition can register its destination while retaining
@@ -2831,8 +2856,9 @@ end
 WALK_LAG = WALK_LAG or 0
 WALK_PRED = nil
 function player_pos_real()
-	local p = hero_obj()
-	if not inram(p, 0x60) then return nil end
+	local p
+	if u16(MAPID) == 10100 then p = starflight_actor() else p = hero_obj() end
+	if not p or not inram(p, 0x60) then return nil end
 	return s32(p + 0x44) / 4096, s32(p + 0x48) / 4096, s32(p + 0x4C) / 4096
 end
 local function player_pos()
@@ -2842,6 +2868,16 @@ end
 
 -- Unit vectors for "up" and "right" on screen, in world x/z.
 local function screen_axes(origin)
+	if u16(MAPID) == 10100 then
+		-- The flight controller adds the active camera yaw to all D-pad headings.
+		local camera = u32(0x020F3788)
+		if inram(camera, 0x74) then
+			local yaw = s32(camera + 0x70) / 4096
+			local sin, cos = math.sin(yaw), math.cos(yaw)
+			return -sin, -cos, cos, -sin
+		end
+		return 0, -1, 1, 0
+	end
 	local px, pz
 	if origin then px, pz = origin.x, origin.z
 	else local x, _, z = player_pos() px, pz = x, z end
@@ -2881,6 +2917,16 @@ local function directions_to(tx, tz, face, origin)
 	else px, py, pz = player_pos() end
 	if not px then return "unknown" end
 	local dx, dz = tx - px, tz - pz
+	if u16(MAPID) == 10100 then
+		dx, dz = starflight_delta(px, pz, tx, tz)
+		local ux, uz, rx, rz = screen_axes()
+		local heading = math.atan(dx * rx + dz * rz, dx * ux + dz * uz)
+		local bearing = math.floor(heading / (math.pi / 4) + 0.5) % 8
+		local names = {"up", "up-right", "right", "down-right", "down", "down-left", "left", "up-left"}
+		local distance = math.floor(math.sqrt(dx * dx + dz * dz) + 0.5)
+		if distance == 0 then return "right below you" end
+		return names[bearing + 1] .. ", " .. distance .. (distance == 1 and " map unit" or " map units")
+	end
 	if dx * dx + dz * dz < 1.2^2 then
 		if face and face.x and face.z and py
 			and (not face.fy or math.abs(face.fy - (py - 409 / 4096)) < 0.55)
@@ -3809,6 +3855,7 @@ local function track_map()
 	local x, y, z = player_pos()
 	if not x then return end
 	if code ~= cur_code then
+		STARFLIGHT_EXIT_ORDER = nil
 		cur_code, code_changed_frame = code, frame
 		if not settled or map_key(code) .. (code:match("#%d+$") or "") ~= map_key(settled.code) .. (settled.code:match("#%d+$") or "") then
 			pending = { sx = x, sz = z, door = near_door }
@@ -3818,9 +3865,9 @@ local function track_map()
 		-- The player is moved to the new map a little after the map code changes; wait for the jump.
 		local jumped = math.abs(x - pending.sx) > 1 or math.abs(z - pending.sz) > 1
 		local waited = frame - code_changed_frame
-		-- The ship can be completely stationary after returning to the
-		-- helm. Its registered ocean identity does not need a position jump.
-		local ocean = u16(MAPID) == 10000
+		-- Neither vehicle requires a position jump to enter active control.
+		local room_id = u16(MAPID)
+		local ocean = room_id == 10000 or room_id == 10100
 		if ocean and (fading() or in_battle() or not navigation_controls_ready()) then return end
 		local name = (waited > 150 or ((jumped or not settled or ocean) and not fading() and waited > 30)) and map_name()
 		if name or waited > 150 then
@@ -6120,7 +6167,85 @@ function palace_treasure_chest_below(it)
 		and math.abs(it.x) < 2.2 and it.z > 3.3 and it.z < 5.9
 end
 
+-- The companion file is generated locally from the player's own ROM.
+do
+local landings
+function starflight_sites()
+	if landings then return landings end
+	landings = {}
+	local file = io.open(DIR .. "dq9-access-starflight.txt", "rb")
+	if not file then return landings end
+	-- The catalogue is small and parsed once. Never execute sidecar content.
+	local raw = file:read(512 * 1024 + 1)
+	file:close()
+	if not raw or #raw > 512 * 1024 or not raw:match("^DQ9%-STARFLIGHT 1\r?\n") then return landings end
+	for line in raw:gmatch("[^\r\n]+") do
+		local id, name, x, z, margin, encoded = line:match("^(%d+)\t([^\t]+)\t([%d%.%-]+)\t([%d%.%-]+)\t([%d%.]+)\t([%d%.%,%-]+)$")
+		if id and #landings < 256 and #name <= 160 and #encoded <= 32768 then
+			local edges = {}
+			for field in encoded:gmatch("[^,]+") do edges[#edges + 1] = tonumber(field) end
+			id, x, z, margin = tonumber(id), tonumber(x), tonumber(z), tonumber(margin)
+			if id >= 20000 and id < 20321 and x and z and margin and margin > 0
+				and math.abs(x) <= 144 and math.abs(z) <= 112 and #edges >= 12 and #edges % 4 == 0 then
+				landings[#landings + 1] = {id, name, x, z, margin, edges}
+			end
+		end
+	end
+	return landings
+end
+end
+
+function starflight_places(px, pz)
+	-- Sorting on each cursor press changes which exit comes next while the
+	-- train coasts. Keep the order throughout this flight.
+	if STARFLIGHT_EXIT_ORDER then return STARFLIGHT_EXIT_ORDER end
+	local list = {}
+	for index, site in ipairs(starflight_sites()) do
+		local region, name, x, z, margin, boundary = table.unpack(site)
+		local dx, dz = starflight_delta(px, pz, x, z)
+		list[#list + 1] = {label = "landing in " .. name, flight = index,
+			region = region, x = x, z = z, margin = margin, boundary = boundary,
+			radius = math.min(1.5, margin * 0.8),
+			d = math.sqrt(dx * dx + dz * dz)}
+	end
+	table.sort(list, function(a, b)
+		if a.d == b.d then return a.flight < b.flight end
+		return a.d < b.d
+	end)
+	STARFLIGHT_EXIT_ORDER = list
+	return list
+end
+
+function starflight_at_landing(it, px, pz, ux, uz, coast)
+	if not px or starflight_landing_region() ~= it.region then return false end
+	local edges = it.boundary
+	local inside = false
+	for i = 1, #edges, 4 do
+		local ax, az, bx, bz = edges[i], edges[i + 1], edges[i + 2], edges[i + 3]
+		local ex, ez = bx - ax, bz - az
+		if (az > pz) ~= (bz > pz) and px < ax + (pz - az) * ex / ez then inside = not inside end
+		if coast then
+			-- Allow for the native fixed-point contact query at shared seams.
+			local length_squared = ex * ex + ez * ez
+			local t = math.max(0, math.min(1, ((px - ax) * ex + (pz - az) * ez) / length_squared))
+			if (px - ax - ex * t)^2 + (pz - az - ez * t)^2 < (1 / 256)^2 then return false end
+			local cross = ux * ez - uz * ex
+			if math.abs(cross) > 0.00001 then
+				local dx, dz = ax - px, az - pz
+				local distance = (dx * ez - dz * ex) / cross
+				local edge_fraction = (dx * uz - dz * ux) / cross
+				if distance >= 0 and distance <= coast and edge_fraction >= 0 and edge_fraction <= 1 then return false end
+			end
+		end
+	end
+	return inside
+end
+
 local function build_nearby()
+	if u16(MAPID) == 10100 then
+		local x, _, z = player_pos()
+		return x and starflight_places(x, z) or {}
+	end
 	observe_nav_layout()
 	local px, py, pz = player_pos()
 	if not px then return {} end
@@ -6723,7 +6848,7 @@ end
 local function category_of(it)
 	if it.player then return "Players" end
 	if it.vehicle then return "Vehicles" end
-	if it.sea then return "Exits" end
+	if it.sea or it.flight then return "Exits" end
 	if it.monster or it.summit_attacker then return "Monsters" end
 	if it.sparkle then return "Sparkly spots" end
 	if it.treasure_map then return "Treasure Maps" end
@@ -6888,6 +7013,10 @@ local function step_nearby(delta)
 		for i, it in ipairs(nearby) do
 			if it.shore == sel_item.shore then at = i break end
 		end
+	elseif sel_item and sel_item.flight then
+		for i, it in ipairs(nearby) do
+			if it.flight == sel_item.flight then at = i break end
+		end
 	elseif sel_item and sel_item.celestrian_cell then
 		for i, it in ipairs(nearby) do
 			if it.celestrian_cell == sel_item.celestrian_cell then at = i break end
@@ -6918,6 +7047,10 @@ end
 -- Next or previous category, skipping the ones with nothing in them right now.
 step_category = function(delta, all, quiet)
 	if not navigation_field_ready() then return end
+	if u16(MAPID) == 10100 and #starflight_sites() == 0 then
+		say("Starflight landing data is unavailable.", true)
+		return
+	end
 	all = all or build_nearby()
 	for _ = 1, #CATEGORIES do
 		category = (category - 1 + delta) % #CATEGORIES + 1
@@ -13187,6 +13320,21 @@ function start_walk(ladder_chain_active, room_leg, follow_request)
 	if not it then say("Pick something on the list first.") return end
 	if pending or in_battle() or fading() then say("Wait for the map to finish loading.", true) return end
 	if not navigation_controls_ready() then return end
+	if it.flight then
+		if u16(MAPID) ~= 10100 or it.code ~= here_code() then
+			say("Pick something on this map first.", true) return
+		end
+		route, ROUTE_PREPARE, BEACON, ROOM_WALK, walk_resume = nil, nil, nil, nil, nil
+		local x, _, z = player_pos()
+		local dx, dz = starflight_delta(x, z, it.x, it.z)
+		walk = {flight = true, code = it.code, selection = it, item = it,
+			actor = starflight_actor(), last_x = x, last_z = z, attempts = 0,
+			deadline = frame + math.ceil(math.sqrt(dx * dx + dz * dz) * 4096 / 491) + 520,
+			event = access_route_event_stamp and access_route_event_stamp(), message = msg_serial}
+		if not access_route_event_stamp then walk.page_start, walk.page_end = u32(PAGE_START), u32(PAGE_END) end
+		say("Flying to " .. it.label .. ". Press any button to stop.", true)
+		return
+	end
 	if not room_leg and it.celestrian_cell and refresh_celestrian_selection() then it = sel_item end
 	if it.player_slot then read_selected_player(it) return end
 	observe_nav_layout()
@@ -14490,6 +14638,94 @@ end
 end
 
 
+do
+local function landing_ray(dx, dz, ux, uz, clearance)
+	local forward, across = dx * ux + dz * uz, dx * uz - dz * ux
+	if forward > 0 and math.abs(across) < clearance then return forward end
+end
+
+local function starflight_turn(dx, dz, heading, stride, turn, clearance)
+	-- Compare both banks from the live pose. The plane moves before
+	-- its next turn, then coasts along the chosen line with the pad up.
+	local direction, best
+	for sign = -1, 1, 2 do
+		local x, z, angle = dx, dz, heading
+		for step = 1, math.ceil(2 * math.pi / turn) do
+			x, z = x - stride * math.sin(angle), z - stride * math.cos(angle)
+			angle = angle + sign * turn
+			local forward = landing_ray(x, z, math.sin(angle), math.cos(angle), clearance)
+			local cost = forward and step + forward / stride
+			if cost and (not best or cost < best) then direction, best = sign, cost end
+			if best and step >= best then break end
+		end
+	end
+	return direction
+end
+
+function starflight_walk_step(state)
+	if here_code() ~= state.code or pending or fading() or not navigation_controls_ready()
+		or state.actor ~= starflight_actor() or walk_event_started(state) then stop_walk() return end
+	local x, _, z = player_pos()
+	local it, actor = state.item, state.actor
+	local dx, dz = starflight_delta(x, z, it.x, it.z)
+	local vx, vz = starflight_delta(state.last_x, state.last_z, x, z)
+	state.last_x, state.last_z = x, z
+	local distance = math.sqrt(dx * dx + dz * dz)
+	local heading = u16(actor + 0xAE) / 4096
+	local ux, uz = math.sin(heading), math.cos(heading)
+	local stride = math.sqrt(vx * vx + vz * vz)
+	local native_step = u32(actor + 0x144) / 4096
+	local turn = u32(actor + 0x148) / 4096
+	if native_step <= 0 or turn < 0.01 or turn > math.pi then stop_walk("Could not start flying.") return end
+	local next_step = math.max(stride, native_step * math.max(1, u32(0x020F379C)))
+	-- The landing owns the entire connected patch. In particular, a live
+	-- valid contact near its edge can finish even after a previous bank.
+	local coast_distance = math.max(next_step + 0.04, math.min(it.margin * 0.75, 1.25))
+	if starflight_at_landing(it, x, z, ux, uz, coast_distance) then
+		stop_walk("Arrived. Press A to land.")
+		return
+	end
+	if frame >= state.deadline or state.attempts >= 3 and not state.bank and not state.coasting then
+		local contact = starflight_landing_region()
+		log_route_error("Starflight approach", string.format("at %.2f %.2f, goal %.2f %.2f, gap %.2f, heading %.2f, stride %.3f, contact %s",
+			x, z, it.x, it.z, distance, heading, stride, tostring(contact)))
+		stop_walk("Could not reach that landing.")
+		return
+	end
+	local clearance = it.radius * 0.65
+	local aligned = landing_ray(dx, dz, ux, uz, clearance)
+	if aligned and distance <= 16 then
+		state.bank, state.coasting = nil, true
+		if not state.warned and aligned >= 4 then
+			state.warned = true
+			say("Landing ahead. Be ready to press A.", false)
+		end
+		return
+	end
+	if state.coasting or state.bank and frame >= state.turn_until then
+		state.bank, state.coasting = nil, nil
+	end
+	if not state.bank and distance > 12 then
+		joypad.set(DIRS[dir_toward(dx, dz) + 1])
+		return
+	end
+	if not state.bank then
+		-- Use measured movement in the bank prediction. The live line and
+		-- contact decide when to release steering and announce arrival.
+		state.attempts = state.attempts + 1
+		state.bank = starflight_turn(dx, dz, heading, math.max(stride, native_step), turn, clearance)
+		state.turn_until = frame + math.ceil(2 * math.pi / turn) + 2
+		if not state.bank then
+			-- The target lies outside the turn circle on this side. Its
+			-- forward tangent remains available even for a very near pass.
+			state.bank = dx * uz - dz * ux > 0 and -1 or 1
+		end
+	end
+	local bearing = heading + state.bank * math.pi / 2
+	joypad.set(DIRS[dir_toward(math.sin(bearing), math.cos(bearing)) + 1])
+end
+end
+
 local function walk_step(host_pressed)
 	if in_battle() then pause_walk_for_battle() return end
 	room_walk_step(host_pressed)
@@ -14497,6 +14733,7 @@ local function walk_step(host_pressed)
 	if WALK_PREPARE or not walk then return end
 	-- (not after walking into a monster: that battle was the point)
 	if host_pressed or not walk.follow and walk.selection ~= sel_item then stop_walk("Stopped.") return end
+	if walk.flight then starflight_walk_step(walk) return end
 	if walk.grotto and walk.grotto ~= DQ9_GROTTO.current and here_code() == walk.code then
 		stop_walk("Grotto floor changed. Pick a destination again.")
 		return
@@ -17607,6 +17844,20 @@ local function say_gold()
 end
 
 local function say_where()
+	if pending or fading() or in_battle() then return end
+	if u16(MAPID) == 10100 then
+		if not navigation_controls_ready() then return end
+		local region = starflight_landing_region()
+		local name
+		if region then
+			for _, site in ipairs(starflight_sites()) do
+				if site[1] == region then name = site[2]:gsub(", landing %d+$", "") break end
+			end
+		end
+		say(name and ("Starflight Express, flying. Press A to land in " .. name .. ".")
+			or (region and "Starflight Express, flying. Press A to land here." or "Starflight Express, flying. Cannot land here."))
+		return
+	end
 	local code = map_code()
 	local px, py, pz = player_pos()
 	local s = (settled and map_key(settled.code) == map_key(code) and settled.label) or map_name() or "Unknown place"
@@ -18044,6 +18295,14 @@ function route_request(beacon)
 	local it = sel_item
 	if not it then say("Pick something on the list first.") return end
 	if pending or in_battle() or fading() then say("Wait for the map to finish loading.", true) return end
+	if it.flight then
+		if u16(MAPID) ~= 10100 or it.code ~= here_code() then say("Pick something on this map first.", true) return end
+		if not navigation_controls_ready() then return end
+		local x, _, z = player_pos()
+		if starflight_at_landing(it, x, z) then say("Press A to land.", true)
+		else say("Fly " .. directions_to(it.x, it.z) .. ". Press A over the landing.", true) end
+		return
+	end
 	if it.celestrian_cell and navigation_controls_ready() and refresh_celestrian_selection() then it = sel_item end
 	if it.player_slot then
 		if navigation_controls_ready() then read_selected_player(it) end
@@ -19569,7 +19828,7 @@ while true do
 		PT("read_name_entry") read_name_entry()
 		PT("track_map") track_map()
 		navigation_gate_tick()
-		local field_ready = cur_code ~= nil and not pending and not fading()
+		local field_ready = u16(MAPID) ~= 10100 and cur_code ~= nil and not pending and not fading()
 			and not in_battle() and navigation_controls_ready()
 		if access_routes then nav_worker_context(field_ready) end
 		local active_route = walk or WALK_PREPARE or route or ROUTE_PREPARE or ROOM_WALK or BEACON or THROUGH_LEG
