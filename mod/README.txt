@@ -1610,3 +1610,5 @@ Line by line, with I
 - K: the list of keys is now read a line at a time, and includes the newest keys.
 
 Battle Records: Press I on Stella's main Records page to review the displayed statistics. Up and Down move by line. Records announces the focused artwork button and newly earned accolade prompts.
+
+At a field quest request, press I to review the quest title and objective while Accept and Decline are on screen.

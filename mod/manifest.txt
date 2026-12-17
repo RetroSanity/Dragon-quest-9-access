@@ -1,11 +1,11 @@
 version 0.61
-patch 11
+patch 12
 file 442 Install DQ9 Access.bat
 file 26434 LICENSE-NVDA.txt
-file 133193 README.txt
+file 133504 README.txt
 file 7409 dq9-access-alchemy.lua
 file 13478 dq9-access-attributes.lua
-file 2510 dq9-access-details.lua
+file 3119 dq9-access-details.lua
 file 46415 dq9-access-doors.lua
 file 6348 dq9-access-grotto.lua
 file 4120 dq9-access-item-details.lua
@@ -15,7 +15,7 @@ file 4536 dq9-access-nav-worker.lua
 file 66847 dq9-access-nav.lua
 file 14018 dq9-access-objects.lua
 file 681 dq9-access-statistics.lua
-file 1052373 dq9-access.lua
+file 1076116 dq9-access.lua
 file 873984 openal_soft.dll
 file 52950168 phonon.dll
 file 1363968 prism.dll
@@ -23,7 +23,9 @@ file 12274 installer/install.ps1
 file 16888 installer/game-patch/access-game-old.patch
 file 38168 installer/game-patch/access-game.patch
 file 3533 installer/game-patch/files/runtime/access-card-observers.inc
-file 27504 installer/game-patch/files/runtime/access.c
+file 2076 installer/game-patch/files/runtime/access-quest-offer.inc
+file 4308 installer/game-patch/files/runtime/access-records-observers.inc
+file 27887 installer/game-patch/files/runtime/access.c
 file 1394 installer/game-patch/files/runtime/access.h
 file 25265 installer/game-patch/files/runtime/access_sound.h
 file 11041 installer/game-patch/files/runtime/speech.c
@@ -88,8 +90,10 @@ file 4552 installer/game-patch/files/third_party/lua/lvm.h
 file 1322 installer/game-patch/files/third_party/lua/lzio.c
 file 1438 installer/game-patch/files/third_party/lua/lzio.h
 file 2235 installer/game-patch/files/third_party/lua/onelua.c
-file 2341 installer/game-patch/files/tools/dq9-access-observers.py
+file 2445 installer/game-patch/files/tools/dq9-access-observers.py
 file 785 installer/game-patch/files/tools/dq9-observers/alchemy.json
+file 558 installer/game-patch/files/tools/dq9-observers/quest-offer.json
+file 2249 installer/game-patch/files/tools/dq9-observers/records.json
 file 26044 openal-licence/COPYING.txt
 file 15860 prism-licences/LICENSE
 file 6006 prism-licences/NOTICE

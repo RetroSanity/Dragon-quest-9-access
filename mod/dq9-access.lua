@@ -6898,6 +6898,11 @@ function quest_giver_index(rom_word)
 			local givers = rooms[room]
 			givers[npc] = givers[npc] or {}
 			local offer = { key = key, number = number }
+			-- Enid can offer the quest again after its original clear.
+			if room == 15300 and npc == 2 and number == 142 then
+				offer.repeat_after_clear = {prior = 113, story = 1902}
+			end
+
 			-- Swinedimples weapon trials carry a live party skill condition.
 			-- Interpret only the two verified layouts of that quest family.
 			if room >= 2100 and room <= 2107 and number >= 63 and number <= 90 then
@@ -6963,7 +6968,13 @@ function current_quest_starts(all)
 				local state = quest_offer_state(offer.key)
 				-- Native interaction can offer an eligible trial while saved status is still zero.
 				local mastery = offer.mastery
-				if (not mastery and state == 1) or (mastery and state <= 1 and mastery_quest_ready(mastery)) then
+				local repeat_offer = offer.repeat_after_clear
+				local offered = state == 1
+				if repeat_offer then
+					offered = (offered or state == 3) and story_now() >= repeat_offer.story
+						and quest_offer_state(repeat_offer.prior) == 3
+				end
+				if (not mastery and offered) or (mastery and state <= 1 and mastery_quest_ready(mastery)) then
 					local quest = {}
 					for key, value in pairs(it) do quest[key] = value end
 					quest.label = it.label .. ", quest marker"
@@ -12038,7 +12049,8 @@ function navigation_approach(n, it, px, py, pz, target, force_actor)
 	local gortress_tour = n.name == "S07A0000" and story_now() == 1404 and navigation_actor_id(it)
 	gortress_tour = gortress_tour == 203 or gortress_tour == 212
 		or gortress_tour == 215 or gortress_tour == 238
-	force_actor = force_actor or it.boss or gortress_tour or it.summit_attacker or upover_grave or upover_woman
+	local academy_priest = n.name == "M11A0400" and navigation_actor_id(it) == 11
+	force_actor = force_actor or academy_priest or it.boss or gortress_tour or it.summit_attacker or upover_grave or upover_woman
 		or summit_dragon or guardian_statue or almighty_statue or almighty_roof or mayor_at_east_wall or church_at_side_aisle
 		or mayor_house_west_visitor or quay_captain or riverside_actor or riverside_visitor
 		or north_bridge_actor or tent_actor or cellar_actor or bank_quest_actor or bloomingdale_east_actor or bloomingdale_roof_object or bloomingdale_house_npc
@@ -12244,6 +12256,18 @@ function navigation_approach(n, it, px, py, pz, target, force_actor)
 		target.x, target.z, target.gy = 0, -77, 79.70
 		target.search_height, target.approach = target.gy, "front"
 		target.sign_box, target.front_side = nil, nil
+	end
+	if academy_priest then
+		force_actor, area.require_selected = true, true
+		if x0 then
+			-- The live service box selects him from the aisle below his model.
+			local x, z = (x0 + x1) / 2, (z0 + z1) / 2
+			local floor = floor_near(n, x, z, target.gy or it.fy, 0.55)
+			if floor then target.x, target.z, target.gy, target.search_height = x, z, floor, floor end
+		else
+			-- Before the service box is published, use ordinary conversation reach.
+			target.x, target.z, target.gy, target.approach = it.x, it.z, it.fy, "person"
+		end
 	end
 	if target.search_height then area.y0, area.y1 = target.search_height - 0.32, target.search_height + 0.32 end
 	local actors, selected = field_actor_action_snapshot(action, area)
@@ -19138,6 +19162,7 @@ HELP_LINES = {
 	"Hold the left trigger and press the right trigger for the story guide.",
 	"Hold the left trigger and press the right bumper to follow another player picked in the Players list. Shift plus J does the same on the keyboard.",
 	"On the Battle Records root page, I reviews the displayed statistics.",
+	"At a quest request, I reviews its title and objective while Accept and Decline are on screen.",
 	"On someone's Attributes, or on Whole Party, I goes through it line by line.",
 	"Without holding the left trigger, press the left stick for party vitals or the right stick for gold.",
 }
@@ -19242,6 +19267,125 @@ ACCESS_ALCHEMY = dofile(DIR .. "dq9-access-alchemy.lua")({
 	enabled = function() return u8(0x02109DA4) > 0 and not in_battle() and not pending and not fading() end,
 })
 ACCESS_DETAILS.sources[#ACCESS_DETAILS.sources + 1] = ACCESS_ALCHEMY
+
+do
+local function quest_offer()
+	local renderer = access_alchemy_pointer(u32(0x0210781C), 0x1E24)
+	if not renderer or u32(renderer + 0x9A0) ~= 6 or u32(renderer + 0x98C) ~= 1 then return end
+	-- The popup owns its own selector and window. The message renderer's
+	-- general window pointer has already been restored by the end of the frame.
+	local popup = renderer + 0x90
+	local selector, window = popup + 0x20, popup + 0xB4
+	if u8(renderer + 0x19BA) == 0 or u32(window + 8) ~= 2 or u8(popup + 0x233) ~= 1
+		or u8(popup + 0x234) ~= 1 or u8(popup + 0xB0) ~= 1
+		or u32(selector + 8) ~= 1 or u32(selector + 0xC) ~= 2 then return end
+	local row = u32(selector + 0x1C)
+	if row > 1 then return end
+	local card = access_alchemy_pointer(u32(renderer + 0x8C), 0xDC)
+	local selection = card and u16(card + 0xD2)
+	if selection then
+		local number = selection & 255
+		if selection == 9999 or number == 0 or number > 184 then card, selection = nil, nil end
+	end
+	return window, row, card, selection
+end
+
+local function quick_save_confirmation()
+	local menu = access_alchemy_pointer(u32(0x021D83AC), 0x1C30)
+	if not menu or u16(menu + 0x1C28) ~= 0x125C then return end
+	local mode = u32(menu + 0x1BB8)
+	if mode < 36 or mode > 38 then return end
+	if mode ~= 37 or u32(menu + 0x1BC0) ~= 1 then return menu end
+	local selector = access_alchemy_pointer(u32(menu + 4), 0x24)
+	local window = selector and access_alchemy_pointer(u32(selector + 0xC), 0x40)
+	if not window or u8(window + 0x3F) & 1 == 0 then return menu end
+	-- 0216A474 reads the selected row through 020E2910. The cursor at
+	-- +0x14 is independent of the answer latch and the field/event cursors.
+	local row = u8(selector + 0x14)
+	if row > 1 then return menu end
+	return menu, {kind = "answers", index = row, a = "Yes", b = "No"}
+end
+
+local function quest_rows(card, selection)
+	local count = u16(card + 0x20)
+	local base = count > 0 and count <= 512 and access_alchemy_pointer(u32(card + 0x1C), count * 0x18)
+	if not base then return end
+	local number = selection & 255
+	for offset = 0, (count - 1) * 0x18, 0x18 do
+		local record = base + offset
+		if u16(record) == selection then
+			local label = access_alchemy_pointer(u32(record + 4), 1)
+			local source = access_alchemy_pointer(u32(record + 8), 1)
+			if not label or not source then return end
+			local body = access_visible_quest_offer and access_visible_quest_offer(card, selection)
+			if not body or body == "" then
+				body = cstring(source, 0x960)
+				-- Wait for the native formatted draw if the visible text depends on substitutions.
+				if body:find("<val_", 1, true) or body:find("<IF_", 1, true) then return end
+			end
+			local title, text = clean(cstring(label, 128)), clean(body)
+			if title == "" or text == "" then return end
+			local rows = {("%03d %s"):format(number, title), text}
+			local question = rendered_dialogue()
+			if question and question:sub(-2) == "\8\255" then
+				local text = clean(question)
+				if text ~= "" then rows[#rows + 1] = text end
+			end
+			return rows
+		end
+	end
+end
+
+ACCESS_FIELD_PROMPTS = {defer = true}
+local prompt = ACCESS_FIELD_PROMPTS
+local card, selection, window, row, kind, rows, key, last, last_owner
+function prompt:observe()
+	if not pending and not fading() and not in_battle() then
+		local owner, selected, selected_card, selected_record = quest_offer()
+		if owner then
+			if window ~= owner or selected_card ~= card or selected_record ~= selection then
+				rows, self.next_lookup = nil, nil
+			end
+			window, row, card, selection, kind = owner, selected, selected_card, selected_record, "quest"
+			key = "quest:" .. window
+			self.active = true
+			return
+		end
+		local menu, quick = quick_save_confirmation()
+		if menu then
+			window, row, kind = menu, quick and quick.index, "save"
+			self.active = true
+			return
+		end
+	end
+	self.active, window, row, kind, card, selection, rows, key, last, last_owner =
+		false, nil, nil, nil, nil, nil, nil, nil, nil, nil
+end
+
+function prompt:announce()
+	if row == nil then last = nil return end
+	local opening = last_owner ~= window or last == nil
+	if opening or last ~= row then
+		local text
+		if kind == "quest" then text = row == 0 and "Accept" or "Decline"
+		else text = row == 0 and "Yes" or "No" end
+		if opening then queue(text) else say(text, true) end
+		last, last_owner = row, window
+	end
+end
+
+function prompt:current()
+	if not self.active or kind ~= "quest" then return end
+	if card and not rows and frame >= (self.next_lookup or 0) then
+		self.next_lookup = frame + 6
+		rows = quest_rows(card, selection)
+	end
+	return key, rows, true
+end
+
+table.insert(ACCESS_DETAILS.sources, 1, prompt)
+end
+
 function access_detail_input(k)
 	ACCESS_ITEM_DETAILS.read_at = frame
 	if kb_ctrl or kb_shift then return false end
@@ -19800,25 +19944,29 @@ while true do
 		ACCESS_DETAILS:observe(frame, last_button_frame == frame and last_button_name or nil)
 		if not ACCESS_STATISTICS:owns() and not ACCESS_ALCHEMY:owns_prompt() then
 			PT("read_dialogue") read_dialogue()
-			PT("spell_cost_tick") spell_cost_tick()
-			PT("read_menu") read_menu()
+			if not ACCESS_FIELD_PROMPTS.active then
+				PT("spell_cost_tick") spell_cost_tick()
+				PT("read_menu") read_menu()
+			end
 		end
 		pcall(watch_target_sub, menu_items, menu_cursor, menu_raw_seen)
 		PT("watch_spinner") watch_spinner()
 		PT("read_greeting_entry") read_greeting_entry()
-		if not ACCESS_ALCHEMY:owns_prompt() then PT("read_yesno") read_yesno() end
+		if ACCESS_FIELD_PROMPTS.active then
+			ACCESS_FIELD_PROMPTS:announce()
+		elseif not ACCESS_ALCHEMY:owns_prompt() then PT("read_yesno") read_yesno() end
 		PT("read_battle_phase") read_battle_phase()
 		PT("watch_battle_actor") watch_battle_actor()
 		PT("read_title") read_title()
 		PT("read_equip_screen") read_equip_screen()
 		if not ACCESS_STATISTICS:owns() then
-			if not ACCESS_ALCHEMY:owns_prompt() then PT("read_layout") read_layout() end
+			if not ACCESS_ALCHEMY:owns_prompt() and not ACCESS_FIELD_PROMPTS.active then PT("read_layout") read_layout() end
 			PT("watch_mon_page") watch_mon_page()
 			PT("read_ui_screen") read_ui_screen()
 		end
 		PT("read_records_menu") read_records_menu(pad)
-		if not ACCESS_ALCHEMY:owns_prompt() then PT("read_choice") read_choice() end
-		PT("watch_two_choice") watch_two_choice()
+		if not ACCESS_ALCHEMY:owns_prompt() and not ACCESS_FIELD_PROMPTS.active then PT("read_choice") read_choice() end
+		if not ACCESS_FIELD_PROMPTS.active then PT("watch_two_choice") watch_two_choice() end
 		PT("read_create") read_create()
 		PT("watch_events") if frame % 15 == 0 then watch_events() end
 		PT("mark_searched")

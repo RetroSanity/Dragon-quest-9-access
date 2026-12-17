@@ -118,6 +118,11 @@ local function new(mod)
   function host:records(focus, summary)
     env.access_visible_records_focus, env.access_visible_records_summary = focus, summary
   end
+  function host:quest_offer(card, selection, body)
+    env.access_visible_quest_offer = function(candidate, record)
+      if candidate == card and record == selection then return body end
+    end
+  end
   function host:recipe(owner, record, mask)
     env.access_visible_alchemy_card = function() return owner end
     env.access_visible_recipe_vocations = function(card, item)
