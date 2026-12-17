@@ -27,13 +27,22 @@ static int records_summary_owner(uint32_t owner) {
 
 void access_records_summary_text(uint32_t owner, unsigned part, uint32_t text) {
     uint32_t offset;
-    if (part >= 6u || !records_summary_owner(owner) || !guest_main_ram_offset(text, 1, &offset)) return;
-    char *out = records_summary.text[part];
-    for (unsigned i = 0; i < sizeof records_summary.text[part] - 1u; ++i) {
-        out[i] = offset + i < MAIN_RAM_SIZE ? (char)g_main_ram[offset + i] : 0;
-        if (!out[i]) return;
+    if (part >= 6u || !records_summary_owner(owner)) return;
+    const uint8_t *memory = g_main_ram;
+    uint32_t limit = MAIN_RAM_SIZE;
+    if (!guest_main_ram_offset(text, 1, &offset)) {
+        offset = text - g_dtcm_base;
+        if (!g_dtcm_enabled || offset >= DTCM_SIZE) return;
+        memory = g_dtcm;
+        limit = DTCM_SIZE;
     }
-    out[sizeof records_summary.text[part] - 1u] = 0;
+    char *out = records_summary.text[part];
+    out[0] = 0;
+    for (unsigned i = 0; i + 1 < sizeof records_summary.text[part] && i < limit - offset; ++i) {
+        out[i] = (char)memory[offset + i];
+        if (!out[i]) return;
+        out[i + 1] = 0;
+    }
 }
 
 void access_records_summary_values(uint32_t owner, unsigned section, uint32_t formatter) {
