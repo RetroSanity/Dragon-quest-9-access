@@ -1,0 +1,71 @@
+{
+  "ov008_00.c": [
+    {
+      "address": "021842a0",
+      "function": "access_records_retire",
+      "parameters": "uint32_t",
+      "call": "access_records_retire(c->r[0]);"
+    },
+    {
+      "address": "021845ac",
+      "function": "access_records_retire",
+      "parameters": "uint32_t",
+      "call": "access_records_retire(c->r[0]);"
+    },
+    {
+      "address": "021876fc",
+      "function": "access_records_summary_text",
+      "parameters": "uint32_t, unsigned, uint32_t",
+      "call": "access_records_summary_text(c->r[4], 0u, c->r[1]);"
+    },
+    {
+      "address": "021871d0",
+      "function": "access_records_summary_text",
+      "parameters": "uint32_t, unsigned, uint32_t",
+      "call": "access_records_summary_text(c->r[5], 1u, c->r[1]);"
+    },
+    {
+      "address": "0218726c",
+      "function": "access_records_summary_text",
+      "parameters": "uint32_t, unsigned, uint32_t",
+      "call": "access_records_summary_text(c->r[5], 2u, c->r[1]);"
+    },
+    {
+      "address": "02187b14",
+      "function": "access_records_summary_text",
+      "parameters": "uint32_t, unsigned, uint32_t",
+      "call": "access_records_summary_text(c->r[4], 3u, c->r[1]);"
+    },
+    {
+      "address": "02188350",
+      "function": "access_records_summary_text",
+      "parameters": "uint32_t, unsigned, uint32_t",
+      "call": "access_records_summary_text(c->r[5], 4u, c->r[1]);"
+    },
+    {
+      "address": "021883f0",
+      "function": "access_records_summary_text",
+      "parameters": "uint32_t, unsigned, uint32_t",
+      "call": "access_records_summary_text(c->r[5], 5u, c->r[1]);"
+    },
+    {
+      "address": "02187dd4",
+      "function": "access_records_summary_values",
+      "parameters": "uint32_t, unsigned, uint32_t",
+      "call": "access_records_summary_values(c->r[10], 0u, c->r[5]);"
+    },
+    {
+      "address": "021886d0",
+      "function": "access_records_summary_values",
+      "parameters": "uint32_t, unsigned, uint32_t",
+      "call": "access_records_summary_values(c->r[10], 1u, c->r[11]);"
+    },
+    {
+      "address": "021888a4",
+      "function": "access_records_focus",
+      "parameters": "uint32_t, uint32_t",
+      "call": "access_records_focus(c->r[5], c->r[0]);",
+      "after": true
+    }
+  ]
+}

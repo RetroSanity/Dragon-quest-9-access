@@ -32,7 +32,8 @@ def install(output, regions):
                 raise ValueError(f"Unexpected observer address: {anchor}")
             pattern = rb"(?m)^(    /\* " + anchor.encode() + rb" [^\r\n]+)(?=\r?$)"
             call = ("    " + change["call"] + "\n").encode("ascii")
-            code, count = re.subn(pattern, lambda match: call + match[0], code)
+            code, count = re.subn(pattern, lambda match: (match[0] + b"\n" + call.rstrip(b"\n"))
+                                  if change.get("after") else (call + match[0]), code)
             if count != 1:
                 raise ValueError(f"{unit}: expected one observer site at {anchor}, found {count}")
         includes = re.search(rb"(?m)^#include [^\r\n]+", code)
