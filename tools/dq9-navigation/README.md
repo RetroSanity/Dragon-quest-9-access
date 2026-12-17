@@ -26,3 +26,7 @@ Some transitions, floor contacts, and generated-grotto and sailing cases depende
 Set `DQ9_TEST_MOD` and `DQ9_BAKE_DIR` to the candidate stage. Set `NAV_LOCAL` to its local map catalogue path. The Lua fixtures accept a Lua 5.4 interpreter. The Python launcher can use a compatible Lua 5.4 DLL named by `DQ9_LUA_DLL`. The fixtures that exercise exact live maps and landings require their qualified local data from step 5.
 
 Start with `tests/nav_layout_fixture.lua`, `tests/nearby_loot_turn_fixture.lua` and `tests/room_arrival_fixture.lua`. Then exercise `tests/autowalk_fixture.lua` with and without `DQ9_COOPERATIVE_ONLY=1`. The mock host uses the actual Lua field loop. Further fixtures cover varied event states, light bridges and stairs, grotto stairs and chests, and distinct sailing landings. These are offline replays. End-to-end gameplay and live frame pacing on upstream main still need testing.
+
+## Starflight Express
+
+Generate the named landing sites with `python -B tools/dq9-navigation/bake_starflight_landings.py ROM OUTPUT/dq9-access-starflight.txt`. Place the resulting data file beside the installed Lua scripts. The ROM and generated catalogue stay local. With the aircraft in flight, select a landing in Exits and use the usual Directions or Autowalk control. Its list order remains stable while the aircraft moves. W reports whether the aircraft can land over the current point. The aircraft continues coasting at arrival. Press A to land manually.

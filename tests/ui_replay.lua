@@ -192,7 +192,11 @@ local function new(mod)
     set = function(pad) host.pad_writes[#host.pad_writes + 1] = {frame = host.frame, pad = pad} end,
   }
   env.emu = {frameadvance = function() coroutine.yield("frame") end}
-  local action_catalog
+  local action_catalog, flight_catalog
+  function host:use_flight_catalog(content)
+    assert(self.frame == 0, "Set the flight catalogue before the mod starts")
+    flight_catalog = content
+  end
   function host:use_action_catalog(path)
     assert(self.frame == 0, "Set the action catalog before the mod starts")
     action_catalog = path
@@ -211,6 +215,9 @@ local function new(mod)
       return io.open(path, mode)
     end
     if env.access_routes and path == mod .. "/dq9-access-local-maps.bin" then return io.open(path, mode) end
+    if flight_catalog and path == mod .. "/dq9-access-starflight.txt" then
+      return {read = function() return flight_catalog end, close = function() end}
+    end
     if action_catalog and path == mod .. "/dq9-access-actions.txt" then return io.open(action_catalog, mode) end
     return nil
   end}, {__index = io})
