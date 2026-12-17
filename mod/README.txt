@@ -17,7 +17,7 @@ ROM with its BUILD.bat or its installer (github.com/sackchief/dqix-enhanced). Th
    it is), adds the mod to it, builds the game again (a few minutes) and puts the mod in its
    own folder, "DQ9 access" in your Documents. Your save and settings are not touched.
 3. Run Dragon Quest IX as usual (your shortcut, or dqix.exe in the game folder). After a moment
-   you hear "Dragon Quest 9 access 0.61 for the PC version is running. Press K for keys."
+   you hear "Dragon Quest 9 access 0.62 for the PC version is running. Press K for keys."
 
 You can run "Install DQ9 Access.bat" again at any time (there is a copy in the DQ9 access
 folder): for example after updating the PC version itself, which builds the game again
@@ -1609,6 +1609,28 @@ Line by line, with I
   the description, and each ingredient with how many it needs and how many you have.
 - K: the list of keys is now read a line at a time, and includes the newest keys.
 
-Battle Records: Press I on Stella's main Records page to review the displayed statistics. Up and Down move by line. Records announces the focused artwork button and newly earned accolade prompts.
 
-At a field quest request, press I to review the quest title and objective while Accept and Decline are on screen.
+
+CHANGES IN 0.62
+---------------
+
+Once the mod has updated itself to 0.62, close the game and run Install DQ9 Access.bat once (the
+mod reminds you): the Battle Records and quest request reading is in the game's own code.
+
+All of these are from bladestorm360. Thank you!
+
+Battle Records
+- The buttons on Stella's main Records page are read as you move, with where you are in the list.
+- I on that page goes through the statistics shown, a line at a time: Up and Down move by line.
+- Newly earned accolades are read when they pop up, and the artwork button is read.
+
+Quests
+- At a quest request, I goes through the quest's title and objective while Accept and Decline are
+  on screen.
+
+Getting around
+- The Starflight Express: auto walk (J) takes you to a landing it knows is safe.
+- Stornway's Academy: the chapel priest can now be reached.
+
+Menus
+- Misc., Quick Save: Yes and No are read as you move between them.
