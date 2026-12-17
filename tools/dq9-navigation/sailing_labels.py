@@ -18,6 +18,11 @@ def map_registrations(rom_path, rooms, area_names=()):
         start, end = dict(nitro_files(rom, fnt, fat))["data/map/maplist9.bin"]
         data = table_data(rom[start:end])
 
+    # The US registry uses a full-width space in one sky-region name.
+    # Keep the byte offsets of all registered names intact.
+    strings, = unpack_from("<I", data, 4)
+    data = data[:strings] + data[strings:].replace(b"\x81\x40", b"  ")
+
     for _, tag, count, arguments in table_records(data):
         if (tag, count) == (0x67, 22):
             room = unpack_from("<I", data, arguments)[0]
