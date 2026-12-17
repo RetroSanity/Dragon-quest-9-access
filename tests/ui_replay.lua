@@ -115,6 +115,9 @@ local function new(mod)
       end
     end
   end
+  function host:records(focus, summary)
+    env.access_visible_records_focus, env.access_visible_records_summary = focus, summary
+  end
   function host:recipe(owner, record, mask)
     env.access_visible_alchemy_card = function() return owner end
     env.access_visible_recipe_vocations = function(card, item)

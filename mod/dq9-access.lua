@@ -16697,10 +16697,21 @@ function read_ui_screen()
 end
 
 
--- Battle Records (Stella's book): big picture buttons with no text in memory. The menu keeps a
--- small block: the ids of the buttons on show (+0, one byte each), how many (+8) and the cursor
--- (+0x28), followed by pointers back into itself (+0x2C = +0x14, +0x34 = +0x24, +0x38 = +0x28).
-REC_LABELS = { [0] = "Defeated Monster List", "Wardrobe", "Item List", "Alchenomicon", "Accolades Earnt", "Quest List" }
+-- The root buttons are artwork. These are the captions from each game's
+-- cell_jrm atlas, indexed by the sprite ID the renderer uses, independent
+-- of scroll position and which buttons are unlocked.
+REC_ATLAS_CAPTIONS = {
+	[1] = {"Defeated Monster List", "Wardrobe", "Item List", "Alchenomicon",
+		"Accolades Earnt", "Quest List", "Pals Past & Present", "First Completion Records"},
+	[2] = {"Liste de monstres vaincus", "Armoire", "Liste d'objets", "Alchimanach",
+		"Distinctions reçues", "Liste de quêtes", "Amis d'hier et d'aujourd'hui", "Résultats 1re partie term."},
+	[3] = {"Besiegte Monster", "Garderobe", "Gegenstände", "Alchenomikon",
+		"Erhaltene Auszeichnungen", "Missionen", "Kumpel-Chronik", "Spielende-Statistiken"},
+	[4] = {"Elenco dei mostri sconfitti", "Guardaroba", "Elenco degli oggetti", "Alchenomicon",
+		"Titoli conseguiti", "Elenco delle missioni", "Amici presenti e passati", "Risultati del primo completamento"},
+	[5] = {"Lista de monstruos derrotados", "Armario", "Lista de objetos", "Alquinomicón",
+		"Galardones obtenidos", "Lista de misiones", "Amistades", "Récords del primer pase"},
+}
 -- The Quest List: rows "<number> <name>" ("??????" for one not found yet), and the quest's
 -- words in the text box below (0x0211995C) once the cursor is on it: the request while you are
 -- on it, the "You gave..." line once it is done. The game's quest strings, kept as name, request
@@ -16732,15 +16743,127 @@ function quest_box_step()
 	queue(lead .. t)
 end
 rec = { addr = nil, until_frame = -1, last = nil, next_scan = 0 }
+do
+-- The award panel opens before the root cursor exists. The active field
+-- task owns the records object throughout that modal and the root menu.
+local function menu_record_text(bank, id)
+	if not inram(bank, 8) then return end
+	local count, entries = u32(bank) & 0xFFF, u32(bank + 4)
+	if count == 0 or not inram(entries, count * 8) then return end
+	local lo, hi = 0, count - 1
+	while lo <= hi do
+		local mid = (lo + hi) // 2
+		local entry = entries + mid * 8
+		local key = u16(entry)
+		if key >= 0x8000 then key = key - 0x10000 end
+		if key < id then lo = mid + 1
+		elseif key > id then hi = mid - 1
+		else
+			local text = u32(entry + 4)
+			if inram(text, 128) then return cstring(text, 128) end
+			return
+		end
+	end
+end
+
+local function records_owner()
+	local field = access_alchemy_pointer(u32(0x021D82E4), 0x3B88)
+	if not field then return end
+	local controller = access_alchemy_pointer(u32(field + 0x36FC), 4)
+	local task = controller and access_alchemy_pointer(u32(controller), 0x24)
+	if not task or u8(task + 2) ~= 1 then return end
+	if u8(task) == 0x29 and u32(task + 0x20) == 3 then
+		return access_alchemy_pointer(u32(task + 0x1C), 0xB48)
+	end
+	if u8(task) == 0x3A and u8(task + 8) == 1 then
+		local book = access_alchemy_pointer(u32(task + 0x20), 0xECC)
+		if book and u8(book + 0xE9B) == 1 then return book + 0x2A8 end
+	end
+end
+
+local function read_records_accolade(owner)
+	if not owner or u8(owner + 0xB10) ~= 2 then
+		rec.accolade_card = nil
+		return false
+	end
+	local popup = access_alchemy_pointer(u32(owner + 0xB08), 0x44C)
+	local card = access_alchemy_pointer(u32(owner + 0xB0C), 0x244)
+	if not popup or not card or access_alchemy_pointer(u32(popup + 0x20), 0x244) ~= card
+		or u32(popup + 0x24) ~= 1 then return true end
+	-- Overlay 23 uses step 4 and bit 0x100 for the finished award card.
+	-- Resolve its own localized prompt and title. The renderer scratch
+	-- buffer is shared with Stella and can already contain other text.
+	if rec.accolade_card ~= card and u8(popup + 0x432) == 4 and u16(popup + 0x438) & 0x100 ~= 0 then
+		local template = menu_record_text(popup + 4, 100)
+		local title = clean(cstring(card + 0x0C, 0x38))
+		local hero = clean(cstring(0x020F3888, 12))
+		if template and title ~= "" and hero ~= "" then
+			local prompt = clean((template:gsub("<ACTOR>", function() return hero end)
+				:gsub("<str_2>", function() return title end)))
+			if prompt ~= "" then
+				queue(prompt)
+				rec.accolade_card, rec.accolade_owner = card, owner
+			end
+		end
+	end
+	return true
+end
 function rec_valid(m)
 	return inram(m, 0x40) and u32(m + 0x38) == m + 0x28 and u32(m + 0x2C) == m + 0x14 and u32(m + 0x34) == m + 0x24
 end
 function read_records_menu(pad)
+	pcall(quest_box_step)
+	local language = u8(0x020F33DD)
+	local captions = REC_ATLAS_CAPTIONS[language] or REC_ATLAS_CAPTIONS[1]
+	if access_visible_records_focus then
+		local live_owner = records_owner()
+		if rec.accolade_owner ~= live_owner then rec.accolade_owner = nil end
+		if read_records_accolade(live_owner) then
+			rec.last, rec.waiting = nil, nil
+			return
+		end
+		local owner, cur, opening = access_visible_records_focus()
+		rec.active = owner ~= nil or live_owner ~= nil
+		if not owner or not inram(owner, 0xB48) or u8(owner + 0xB10) >= 5 then
+			rec.addr, rec.opening, rec.last, rec.caption, rec.waiting = nil, nil, nil, nil, nil
+			return
+		end
+		local n = u8(owner + 0x74C)
+		if n == 0 or n > 8 or cur >= n then return end
+		local sprite = u8(owner + 0x744 + cur)
+		local label = captions[sprite + 1]
+		if not label then return end
+		local focus = (language << 16) | (sprite << 8) | cur
+		if rec.addr ~= owner or rec.opening ~= opening then
+			rec.addr, rec.opening, rec.last, rec.caption, rec.waiting = owner, opening, nil, nil, nil
+		end
+		local rendered_page, _, revealing = rendered_dialogue()
+		if rec.accolade_owner == owner or rendered_page or revealing
+			or frame - last_dialogue_frame < 5 then rec.caption = true end
+		if revealing then
+			-- Preserve the first unspoken highlight while Stella's caption
+			-- finishes publishing. Read the current highlight after it too.
+			if focus ~= rec.last and not rec.waiting then rec.waiting = {focus, label, cur, n} end
+			return
+		end
+		local waiting = rec.waiting
+		if waiting then
+			rec.last, rec.spoke_frame = waiting[1], frame
+			queue(waiting[2] .. ", " .. (waiting[3] + 1) .. " of " .. waiting[4])
+			rec.waiting = nil
+		end
+		if rec.last ~= focus then
+			rec.last, rec.spoke_frame = focus, frame
+			local line = label .. ", " .. (cur + 1) .. " of " .. n
+			if rec.caption then queue(line) else say(line, true) end
+			rec.accolade_owner = nil
+		end
+		return
+	end
 	if pad.a and not rec.pad_a and last_menu_item == "Battle Records" and frame - last_menu_spoken < 1200 then
 		rec.until_frame, rec.addr, rec.last, rec.active = frame + 400, nil, nil, true
 	end
 	rec.pad_a = pad.a
-	pcall(quest_box_step)
 	-- the play time on show (only on this screen) also says you are in it (the mod may have been
 	-- restarted inside, missing the A press)
 	local clock = menu_raw_seen:match("^<PLTT=%d+><Y=%d+><XR=%d+>%d+</XR><X=%d+>:<XR=%d+>%d+</XR>$")
@@ -16765,28 +16888,22 @@ function read_records_menu(pad)
 	local n, cur = u32(m + 8), u32(m + 0x28)
 	if n == 0 or n > 8 then n = u32(m + 0x0C) end
 	if n == 0 or n > 8 or cur >= n then return end
-	local label = REC_LABELS[u8(m + cur)] or ("option " .. (cur + 1))
+	local ids = {}
+	for i = 0, n - 1 do
+		local sprite = u8(m + i)
+		if ids[sprite] or not captions[sprite + 1] then return end
+		ids[sprite] = true
+	end
+	local label = captions[u8(m + cur) + 1]
 	local line = label .. ", " .. (cur + 1) .. " of " .. n
 	if line ~= rec.last then
-		-- coming in: the time played (the clock on show) and how complete the lists are (the
-		-- page's <val_1>% <val_2>% <val_3>% numbers)
-		if rec.summary_for ~= m then
-			rec.summary_for = m
-			local parts = {}
-			local h, mi = menu_raw_seen:match("^<PLTT=%d+><Y=%d+><XR=%d+>(%d+)</XR><X=%d+>:<XR=%d+>(%d+)</XR>$")
-			if h then parts[#parts + 1] = "Time played " .. tonumber(h) .. " hours " .. tonumber(mi) .. " minutes" end
-			local v1, v2, v3 = u32(MSG_VALS + 4), u32(MSG_VALS + 8), u32(MSG_VALS + 12)
-			if v1 <= 100 and v2 <= 100 and v3 <= 100 then
-				parts[#parts + 1] = "Defeated Monster List " .. v1 .. " percent, Wardrobe " .. v2 .. " percent, Item List " .. v3 .. " percent complete"
-			end
-			if #parts > 0 then line = "Battle Records. " .. table.concat(parts, ". ") .. ". " .. line end
-		end
-		rec.last = label .. ", " .. (cur + 1) .. " of " .. n
+		rec.last = line
 		rec.spoke_frame = frame
 		if frame - last_dialogue_frame < 5 then queue(line) else say(line, true) end
 	end
 end
 
+end
 
 -- Yes or no boxes that are neither the field's yes / no box nor a menu (Allocate Skill Points:
 -- "End skill point allocation?"): a small two-choice control (the kind read_choice uses) that
@@ -18761,6 +18878,7 @@ HELP_LINES = {
 	"Hold the left trigger and press the top face button for the route.",
 	"Hold the left trigger and press the right trigger for the story guide.",
 	"Hold the left trigger and press the right bumper to follow another player picked in the Players list. Shift plus J does the same on the keyboard.",
+	"On the Battle Records root page, I reviews the displayed statistics.",
 	"On someone's Attributes, or on Whole Party, I goes through it line by line.",
 	"Without holding the left trigger, press the left stick for party vitals or the right stick for gold.",
 }
@@ -18770,6 +18888,57 @@ HELP_LINES = {
 ACCESS_DETAILS = dofile(DIR .. "dq9-access-details.lua")(say)
 ACCESS_STATISTICS = access_statistics_source()
 ACCESS_DETAILS.sources[#ACCESS_DETAILS.sources + 1] = ACCESS_STATISTICS
+
+do
+local function records_rows(summary)
+	if not summary then return end
+	local title = clean(summary[1])
+	if title == "" then return end
+	local rows = { title }
+	-- The two clock captions are in the background artwork. The
+	-- localized numeric readout comes from its own texture builder.
+	for i, label in ipairs({"Time spent playing", "Time spent in multiplayer"}) do
+		local clock = clean(summary[i + 1]):gsub("%s*:%s*", ":")
+		if clock:match("^%d+:%d%d$") then rows[#rows + 1] = label .. ", " .. clock end
+	end
+	for section = 4, 5 do
+		local values = summary[section + 3]
+		local markup = section == 5 and (summary[5] .. summary[6]) or summary[4]
+		local text = markup:gsub("<val_(%d+)>", function(id)
+			return tostring(values[tonumber(id)] or "")
+		end)
+		-- Labels and right-aligned numbers can be written in separate
+		-- passes. Join the pieces at the same screen row.
+		local order, lines = {}, {}
+		text = text:gsub("<XY=%-?%d+,(%-?%d+)>", "<Y=%1>")
+		text = text:gsub("<Y=(%-?%d+)>", "\1%1\2")
+		for y, piece in text:gmatch("\1(%-?%d+)\2([^\1]*)") do
+			if not lines[y] then order[#order + 1], lines[y] = y, {} end
+			local label = clean(piece)
+			if label ~= "" then lines[y][#lines[y] + 1] = label end
+		end
+		for _, y in ipairs(order) do
+			local line = table.concat(lines[y], " "):gsub(":%s*(%d)", ", %1"):gsub("(%d)%s*%%", "%1 percent")
+			if line ~= "" then rows[#rows + 1] = line end
+		end
+	end
+	if #rows > 1 then return rows end
+end
+local key, rows
+ACCESS_DETAILS.sources[#ACCESS_DETAILS.sources + 1] = {current = function()
+	if not access_visible_records_focus or not access_visible_records_summary or in_battle() or pending or fading() then return end
+	local owner, _, opening = access_visible_records_focus()
+	if not owner or u8(owner + 0xB10) < 3 or u8(owner + 0xB10) >= 5
+		or u32(owner + 0xB08) ~= 0 or u32(owner + 0xB24) == 1 or u32(owner + 0xB34) ~= 0 then
+		key, rows = nil, nil
+		return
+	end
+	local current = owner .. ":" .. opening
+	if current ~= key then key, rows = current, nil end
+	if not rows then rows = records_rows(access_visible_records_summary(owner)) end
+	return current, rows, true
+end}
+end
 ACCESS_HELP = {current = function() return "help", HELP_LINES, true end}
 ACCESS_ITEM_DETAILS = dofile(DIR .. "dq9-access-item-details.lua")({
 	u8 = u8, u16 = u16, u32 = u32, inram = inram, clean = clean, cstring = cstring,
