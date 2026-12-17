@@ -1,0 +1,22 @@
+{
+  "main_08.c": [
+    {
+      "address": "0208c724",
+      "function": "access_quest_offer_text",
+      "parameters": "uint32_t, uint32_t",
+      "call": "access_quest_offer_text(c->r[5], c->r[3]);"
+    },
+    {
+      "address": "0208bee8",
+      "function": "access_quest_offer_retire",
+      "parameters": "uint32_t",
+      "call": "access_quest_offer_retire(c->r[4]);"
+    },
+    {
+      "address": "0208bf38",
+      "function": "access_quest_offer_retire",
+      "parameters": "uint32_t",
+      "call": "access_quest_offer_retire(c->r[4]);"
+    }
+  ]
+}

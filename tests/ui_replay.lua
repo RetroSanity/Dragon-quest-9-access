@@ -115,6 +115,11 @@ local function new(mod)
       end
     end
   end
+  function host:quest_offer(card, selection, body)
+    env.access_visible_quest_offer = function(candidate, record)
+      if candidate == card and record == selection then return body end
+    end
+  end
   function host:recipe(owner, record, mask)
     env.access_visible_alchemy_card = function() return owner end
     env.access_visible_recipe_vocations = function(card, item)

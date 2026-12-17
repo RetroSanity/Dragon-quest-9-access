@@ -1609,3 +1609,5 @@ Line by line, with I
   the description, and each ingredient with how many it needs and how many you have.
 - K: the list of keys is now read a line at a time, and includes the newest keys.
 
+
+At a field quest request, press I to review the quest title and objective while Accept and Decline are on screen.
