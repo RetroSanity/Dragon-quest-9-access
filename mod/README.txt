@@ -1634,3 +1634,16 @@ Getting around
 
 Menus
 - Misc., Quick Save: Yes and No are read as you move between them.
+
+
+CHANGES IN 0.63
+---------------
+
+Treasure maps
+- The Treasure Maps list (Ctrl+Page Up / Page Down) now works. Once you have picked "Go
+  treasure-hunting!" for a map (menu, Items, Treasure Maps), it has the map's spot: when you are
+  out in the area the spot is in, it is "Treasure map spot" with the map's name, and auto walk (J)
+  takes you there; then press A to uncover the grotto. Anywhere else it says which area to go to,
+  such as "in Western Stornway Region".
+- The Treasure Maps screen reads its choices properly: "Go treasure-hunting!" and "Discard" (it
+  read parts of other messages before, such as the one asking whether to discard the map).

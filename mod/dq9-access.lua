@@ -1706,6 +1706,23 @@ function read_greeting_entry()
 	if key and key ~= gk.key then gk.key = key say(shown, true) end
 end
 ------------------------------------------------------------------------------ places --------
+-- The treasure map mark the game checks when you press A in the field (ov017 0x02198AA0): the
+-- record at 0x020F33D8 + 0x63E4. +0 is set while a map is marked, +5 its grotto theme, +0x0C the
+-- region it is in, +0x10/+0x14/+0x18 its x, y and z (fixed point /4096). The game opens the grotto
+-- when you stand within 2.4 of it across and 1 up or down.
+TREASURE_MARK = 0x020F97BC
+DQ9_PANELS = {}
+function DQ9_PANELS:field_map()
+	local m = TREASURE_MARK
+	if u8(m) == 0 then return nil end
+	local region = u32(m + 0x0C)
+	if region == 0 or region > 0xFFFF then return nil end
+	-- (+0x2C: the map's name, "Granite Tunnel of Woe")
+	local name = clean(cstring(m + 0x2C, 64))
+	return { region = region, x = s32(m + 0x10) / 4096, y = s32(m + 0x14) / 4096, z = s32(m + 0x18) / 4096,
+		name = name ~= "" and printable(name) and name or nil }
+end
+
 MAPCODE, MAPNAME, MAPID = 0x020FB3FC, 0x022A4266, 0x020FB3F0
 CAMERA = 0x0210A134
 OBJ_TABLE, OBJ_COUNT = 0x02107600, 0x02107680
@@ -4562,6 +4579,7 @@ function navigation_item_available(it)
 			and s32(it.container + 0x28) / 4096 == it.fy
 	end
 	if it.treasure_map then
+		if it.elsewhere then return true end
 		local map = DQ9_PANELS and DQ9_PANELS:field_map()
 		return map and map.region == u16(MAPID) and map.x == it.x and map.y == it.fy and map.z == it.z
 	end
@@ -6267,7 +6285,13 @@ local function build_nearby()
 	local mark = DQ9_PANELS and DQ9_PANELS:field_map()
 	if mark and mark.region == u16(MAPID) then
 		list[#list + 1] = { x = mark.x, z = mark.z, fy = mark.y, treasure_map = true,
-			label = "Treasure map mark", code = here_code(), use_volume = DQ9_GROTTO.entrance_volume(mark) }
+			label = "Treasure map spot" .. (mark.name and (", " .. mark.name) or ""), code = here_code(),
+			use_volume = DQ9_GROTTO.entrance_volume(mark) }
+	elseif mark then
+		-- The spot is in another part of the world: say which, so you know where to go.
+		local where = MAPIDS[mark.region] and MAPIDS[mark.region][2] or ("area " .. mark.region)
+		list[#list + 1] = { x = px, z = pz, treasure_map = true, elsewhere = true,
+			label = "Treasure map spot" .. (mark.name and (", " .. mark.name) or "") .. ", in " .. where .. ". When you are out in that area, it is in this list and auto walk takes you there" }
 	end
 	local ds = {}
 	for _, d in ipairs(doors()) do
@@ -13177,6 +13201,7 @@ local function prepare_walk(it, ladder_chain_active, room_leg)
 	end
 	if pending or fading() then say("Wait for the map to finish loading.", true) return end
 	if not navigation_item_available(it) then say("That destination is no longer available.", true) return end
+	if it.treasure_map and it.elsewhere then say(it.label .. ".", true) return end
 	if DQ9_GROTTO.is_generated(u16(MAPID)) and not nav_ready() then
 		say("This grotto floor has no route geometry ready. Try again after it loads.", true)
 		return
@@ -16685,15 +16710,23 @@ function dqvc_detail()
 end
 ui = { lists = {}, texts = {}, table = nil, focus = nil, said = {}, checked = -1000 }
 ui_cache, ui_cache_table = {}, nil
-function ui_string(sid)
-	local h = u32(UI_STRINGS)
-	if h ~= ui_cache_table then ui_cache, ui_cache_table = {}, h end
-	-- found strings are kept; a miss is only trusted for a second (the table may still be loading)
-	local c = ui_cache[sid]
+-- A screen can have more than one string table (the Treasure Map screen: 50 has the buttons,
+-- "Go treasure-hunting!" and "Discard", 51 its messages). Each is a box in the screen's chain;
+-- its +0x20 is the table (entries, count). A text box names its table at +0x36.
+UI_TABLE_FN = 0x021FEA34
+function ui_string(sid, h)
+	local main = u32(UI_STRINGS)
+	h = h or main
+	if main ~= ui_cache_table then ui_cache, ui_cache_table = {}, main end
+	-- found strings are kept (per table, until the screen's main table changes); a miss is only
+	-- trusted for a second (the table may still be loading)
+	local cache = ui_cache[h]
+	if not cache then cache = {} ui_cache[h] = cache end
+	local c = cache[sid]
 	if type(c) == "string" then return c end
 	if type(c) == "number" and frame - c < 60 then return nil end
 	local v = ui_string_raw(sid, h)
-	ui_cache[sid] = v or frame
+	cache[sid] = v or frame
 	return v
 end
 function ui_string_raw(sid, h)
@@ -16717,7 +16750,9 @@ function ui_text(e)
 		if s ~= "" then return (s:gsub("^%l", string.upper)) end
 		return nil
 	end
-	local s = ui_string(u16(e + 0x38))
+	local s = ui_string(u16(e + 0x38), ui.tables and ui.tables[u16(e + 0x36)])
+	-- (an unused row of the Treasure Map list keeps its placeholder)
+	if s == "Map name goes here." then return nil end
 	if s and s:match("^%?%?%?+$") then return "not found yet" end
 	-- (the Quest List's first screen: its two choices have no words the table gives)
 	if not s and rec and rec.active then s = QUEST_UI_SIDS[u16(e + 0x38)] end
@@ -16862,7 +16897,7 @@ function read_ui_screen()
 		return
 	end
 	-- boxes and lists come and go as the screen changes: walk the chain every time
-	ui.lists, ui.texts, ui.nums, ui.groups = {}, {}, {}, {}
+	ui.lists, ui.texts, ui.nums, ui.groups, ui.tables = {}, {}, {}, {}, {}
 	local order, nums = {}, {}
 	local e, guard = ui.head, 0
 	while inram(e, 0x40) and guard < 400 do
@@ -16870,7 +16905,8 @@ function read_ui_screen()
 		if f == UI_TEXT_FN then ui.texts[u16(e + 6)] = e order[#order + 1] = e
 		elseif f == UI_LIST_FN then ui.lists[#ui.lists + 1] = e
 		elseif f == UI_NUM_FN then nums[#nums + 1] = u32(e + 0x2C) ui.nums[u16(e + 6)] = e
-		elseif f == UI_GROUP_FN then ui.groups[u16(e + 6)] = e end
+		elseif f == UI_GROUP_FN then ui.groups[u16(e + 6)] = e
+		elseif f == UI_TABLE_FN then ui.tables[u16(e + 6)] = e + 0x20 end
 		e, guard = u32(e + 0x18), guard + 1
 	end
 	-- nothing to read in it any more (the screen was closed and its boxes cleared): look again
@@ -17919,6 +17955,34 @@ local function capture(quiet)
 		for _, d in ipairs(ds) do
 			f:write(string.format("door kind %d id %d at %.1f %.1f label %s\n", d.kind or -1, d.id or -1, d.x or 0, d.z or 0, tostring(d.label)))
 		end
+	end)
+	pcall(function() -- the screen's boxes and lists (what the screen reader sees)
+		local e, guard = ui.head, 0
+		f:write(string.format("ui head %08X table %08X focus %s\n", ui.head or 0, u32(UI_STRINGS), tostring(ui.focus and u16(ui.focus))))
+		while e and inram(e, 0x40) and guard < 400 do
+			local fn = u32(e)
+			local kind = fn == UI_TEXT_FN and "text" or fn == UI_LIST_FN and "list" or string.format("%08X", fn)
+			local line = string.format("box %08X %s id %d", e, kind, u16(e + 6))
+			if fn == UI_TEXT_FN then
+				local p = u32(e + 0x20)
+				line = line .. string.format(" ptr %08X sid %d ptrtext [%s] sidtext [%s]", p,
+					u16(e + 0x38), inram(p, 1) and cstring(p, 120) or "", tostring(ui_text(e)))
+			elseif fn == UI_LIST_FN then
+				local n, cur, arr = u16(e + 0x24), u16(e + 0x28), u32(e + 0x20)
+				local ids = {}
+				if n <= 64 and inram(arr, n * 2) then for k = 0, n - 1 do ids[#ids + 1] = u16(arr + k * 2) end end
+				line = line .. string.format(" n %d cur %d cols %d items %s desc [%s]", n, cur, u16(e + 0x26),
+					table.concat(ids, ","), tostring(ui_describe(e)))
+			end
+			f:write(line .. "\n")
+			e, guard = u32(e + 0x18), guard + 1
+		end
+	end)
+	pcall(function()
+		local m, h = TREASURE_MARK, hero_obj()
+		f:write(string.format("treasure mark on %d theme %d region %d at %.2f %.2f %.2f; map %d hero map %d; raw %s\n",
+			u8(m), u8(m + 5), u32(m + 0x0C), s32(m + 0x10) / 4096, s32(m + 0x14) / 4096, s32(m + 0x18) / 4096,
+			u16(MAPID), h and u16(h + 6) or -1, (mem_str(m, 0x80):gsub(".", function(c) return string.format("%02X ", c:byte()) end))))
 	end)
 	-- with a file called dq9-access-dump-ram.txt saying "on" in the access folder: all of main RAM to ram.bin (for working out the game)
 	do local df = io.open(DIR .. "dq9-access-dump-ram.txt", "r")
