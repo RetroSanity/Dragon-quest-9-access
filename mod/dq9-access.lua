@@ -2078,6 +2078,19 @@ MAP_NAMES_FROM_GAME = {
 for id, name in pairs(MAP_NAMES_FROM_GAME) do
 	if MAPIDS[id] and not MAPIDS[id][2] then MAPIDS[id][2] = name end
 end
+-- Field areas the table above has no name for, from the game's own place names (the same names
+-- the Starflight Express landings use)
+for id, name in pairs({ [20001] = "Angel Falls Region", [20003] = "Zere Region", [20041] = "Newid Isle",
+	[20042] = "Djust Desert (small island)", [20043] = "Slime Hill, Angel Falls Region",
+	[20044] = "Eastern Stornway Region", [20045] = "Western Coffinwell Region", [20046] = "Djust Desert",
+	[20047] = "Hermany", [20048] = "Cringle Coast", [20049] = "Urdus Marshland", [20050] = "Ondor Cliffs",
+	[20051] = "Eastern Wormwood Region", [20052] = "Western Wormwood Region", [20053] = "Wyrmtail Region",
+	[20054] = "Bloomingdale (small island)", [20055] = "Western Coffinwell Region (small island)",
+	[20056] = "Lonely Coast", [20058] = "Pluvi Isle (small island)", [20059] = "Mt Ulzuun (South)",
+	[20060] = "Wyrmtail Region (west)", [20061] = "Western Wormwood Region (small island)",
+	[20062] = "Newid Isle (west)" }) do
+	if MAPIDS[id] and not MAPIDS[id][2] then MAPIDS[id][2] = name end
+end
 
 AREAS = {
 	C01="Stornway", C02="Gleeba", C04="Gittingham Palace", D01="The Hexagon", D04="Quarantomb",
@@ -6287,7 +6300,7 @@ local function build_nearby()
 		list[#list + 1] = { x = mark.x, z = mark.z, fy = mark.y, treasure_map = true,
 			label = "Treasure map spot" .. (mark.name and (", " .. mark.name) or ""), code = here_code(),
 			use_volume = DQ9_GROTTO.entrance_volume(mark) }
-	elseif mark then
+	elseif mark and not (DQ9_GROTTO.is_generated(u16(MAPID)) or DQ9_GROTTO.is_boss_room(u16(MAPID))) then
 		-- The spot is in another part of the world: say which, so you know where to go.
 		local where = MAPIDS[mark.region] and MAPIDS[mark.region][2] or ("area " .. mark.region)
 		list[#list + 1] = { x = px, z = pz, treasure_map = true, elsewhere = true,
