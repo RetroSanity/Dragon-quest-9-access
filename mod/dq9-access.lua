@@ -48,7 +48,7 @@
 -- Anything read from memory is checked before it is spoken; a check that fails stays silent.
 
 ------------------------------------------------------------------------------ settings ------
-MOD_VERSION = "0.62"
+MOD_VERSION = "0.63"
 MENU_DEBUG = false   -- true: log the menu buffer and look for the yes/no box in snapshots
 WALK_DEBUG = false   -- true: log auto walk's route and position (in the speech log)
 -- (what the mod last pressed for you, for that log)
@@ -1967,15 +1967,15 @@ MAPIDS = {
 	[20057]={"F57","Hermany (Starflight)"}, [20058]={"F58"}, [20059]={"F59"}, [20060]={"F60"},
 	[20061]={"F61"}, [20062]={"F62"}, [20063]={"F63","Zere Region"}, [20101]={"F01M01"},
 	[20102]={"F01M02"}, [20111]={"F10M01","Bloomingdale (ending)"}, [20207]={"F07M02","Newid Isle (ending)"},
-	[20341]={"F34M01","The Gittish Empire (ending)"}, [40001]={"Z00M01","Treasure Map -"},
-	[40002]={"Z00M02","Treasure Map - Lv 2"}, [40003]={"Z00M03","Treasure Map - Lv 3"},
-	[40004]={"Z00M04","Treasure Map - Lv 4"}, [40005]={"Z00M05","Treasure Map - Lv 5"},
-	[40006]={"Z00M06","Treasure Map - Lv 6"}, [40007]={"Z00M07","Treasure Map - Lv 7"},
-	[40008]={"Z00M08","Treasure Map - Lv 8"}, [40009]={"Z00M09","Treasure Map - Lv 9"},
-	[40010]={"Z00M10","Treasure Map - Lv 10"}, [40011]={"Z00M11","Treasure Map - Lv 11"},
-	[40012]={"Z00M12","Treasure Map - Lv 12"}, [40013]={"Z00M13","Treasure Map - Lv 13"},
-	[40014]={"Z00M14","Treasure Map - Lv 14"}, [40015]={"Z00M15","Treasure Map - Lv 15"},
-	[40016]={"Z00M16","Treasure Map - Lv 16"}, [40021]={"Z00M21"}, [40022]={"Z00M22"},
+	[20341]={"F34M01","The Gittish Empire (ending)"}, [40001]={"Z00M01","Grotto, floor 1"},
+	[40002]={"Z00M02","Grotto, floor 2"}, [40003]={"Z00M03","Grotto, floor 3"},
+	[40004]={"Z00M04","Grotto, floor 4"}, [40005]={"Z00M05","Grotto, floor 5"},
+	[40006]={"Z00M06","Grotto, floor 6"}, [40007]={"Z00M07","Grotto, floor 7"},
+	[40008]={"Z00M08","Grotto, floor 8"}, [40009]={"Z00M09","Grotto, floor 9"},
+	[40010]={"Z00M10","Grotto, floor 10"}, [40011]={"Z00M11","Grotto, floor 11"},
+	[40012]={"Z00M12","Grotto, floor 12"}, [40013]={"Z00M13","Grotto, floor 13"},
+	[40014]={"Z00M14","Grotto, floor 14"}, [40015]={"Z00M15","Grotto, floor 15"},
+	[40016]={"Z00M16","Grotto, floor 16"}, [40021]={"Z00M21"}, [40022]={"Z00M22"},
 	[40023]={"Z00M23"}, [40024]={"Z00M24"}, [40025]={"Z00M25"}, [40026]={"Z00M26"},
 	[40027]={"Z00M27"}, [40028]={"Z00M28"}, [40029]={"Z00M29"}, [40030]={"Z00M30"},
 	[40031]={"Z00M31"}, [40032]={"Z00M32"}, [40033]={"Z00M33"}, [40034]={"Z00M34"},
@@ -6866,6 +6866,8 @@ function vehicles()
 	local id = u16(MAPID)
 	local code = map_code() or ""
 	if id == 10000 or code:match("^S09") then return out end
+	-- (no ship to get to from inside a grotto)
+	if DQ9_GROTTO.is_generated(id) or DQ9_GROTTO.is_boss_room(id) then return out end
 	local marker = ship_boarding_marker()
 	if marker then
 		local volume = door_interaction_volume(marker)

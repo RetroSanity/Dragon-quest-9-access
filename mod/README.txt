@@ -17,7 +17,7 @@ ROM with its BUILD.bat or its installer (github.com/sackchief/dqix-enhanced). Th
    it is), adds the mod to it, builds the game again (a few minutes) and puts the mod in its
    own folder, "DQ9 access" in your Documents. Your save and settings are not touched.
 3. Run Dragon Quest IX as usual (your shortcut, or dqix.exe in the game folder). After a moment
-   you hear "Dragon Quest 9 access 0.62 for the PC version is running. Press K for keys."
+   you hear "Dragon Quest 9 access 0.63 for the PC version is running. Press K for keys."
 
 You can run "Install DQ9 Access.bat" again at any time (there is a copy in the DQ9 access
 folder): for example after updating the PC version itself, which builds the game again
@@ -1639,6 +1639,8 @@ Menus
 CHANGES IN 0.63
 ---------------
 
+The mod updates itself; there is no need to run Install DQ9 Access this time.
+
 Treasure maps
 - The Treasure Maps list (Ctrl+Page Up / Page Down) now works. Once you have picked "Go
   treasure-hunting!" for a map (menu, Items, Treasure Maps), it has the map's spot: when you are
@@ -1655,3 +1657,7 @@ Getting around
   D-pad) goes back to what you were walking to, so J carries on there. In a grotto J now carries
   on after a battle too.
 - The Starflight Express landings work: the list of landing sites is now part of the mod.
+- In a grotto, each floor is named as you arrive ("Grotto, floor 2"), and the ship is no longer
+  in the list.
+- More field areas have their names, such as Angel Falls Region and Zere Region (they said only
+  a number before).
