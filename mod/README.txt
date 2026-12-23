@@ -1647,3 +1647,11 @@ Treasure maps
   such as "in Western Stornway Region".
 - The Treasure Maps screen reads its choices properly: "Go treasure-hunting!" and "Discard" (it
   read parts of other messages before, such as the one asking whether to discard the map).
+
+Getting around
+- Grottos: auto walk follows each floor's real walls, and no longer gets stuck on them (from
+  bladestorm360, thank you).
+- After a battle that stopped auto walk, the first list key (Page Up or Page Down, or LT with the
+  D-pad) goes back to what you were walking to, so J carries on there. In a grotto J now carries
+  on after a battle too.
+- The Starflight Express landings work: the list of landing sites is now part of the mod.
