@@ -231,7 +231,7 @@ function nav_from_bake(name, raw, scale)
 	local generated_floor = n.variant and name:match("^Z0[1-5]A0000$") ~= nil
 	-- The fixed arenas use the same face directions as generated floors.
 	-- Their collision is a single scene mesh without a generated tile grid.
-	n.directed_walls = generated_floor or scale == 0 and name:match("^Z0[1-5]A9900$") ~= nil
+	n.directed_walls = generated_floor or name:match("^Z0[1-5]A9900$") ~= nil
 	if generated_floor then n.grotto_tiles = {} end
 	local gittish_empire = name == "F34A0000"
 	local min_x, min_z, max_x, max_z = math.huge, math.huge, -math.huge, -math.huge

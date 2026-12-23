@@ -151,4 +151,113 @@ function grotto.floor_bake(tiles, neighbours, width, height, mesh, stair_pose)
 	return #parts > 0 and table.concat(parts) or nil
 end
 
+-- Copy the collision already attached to each loaded tile. The game owns
+-- the placements and resources. Only the resulting bytes reach the planner.
+function grotto.live_floor_bake(tiles, width, height, placements, models, stair_pose, read, checkpoint)
+	if #tiles ~= 256 or width < 8 or width > 16 or height < 8 or height > 16 then return end
+	local meshes, parts = {}, {}
+	local model_count, bake_bytes = 0, 0
+	local function word(address)
+		local data = read(address, 4)
+		return data and string.unpack("<I4", data)
+	end
+	local function part(model, turn)
+		if model == 0 then return end
+		local mesh = meshes[model]
+		if not mesh then
+			model_count = model_count + 1
+			if model_count > 19 then return end
+			local placement = word(model + 0x44)
+			local collider = placement and placement ~= 0 and word(placement + 0x2c)
+			if not collider or collider == 0 then return end
+			local resource = word(collider + 0x24)
+			local object = resource and resource ~= 0 and word(resource + 4)
+			local raw = object and object ~= 0 and word(object)
+			local node = collider
+			for _ = 1, 16 do
+				local flags = read(node + 2, 2)
+				if not flags or string.unpack("<I2", flags) & 4 ~= 0 then return end
+				node = word(node + 0x28)
+				if not node then return end
+				if node == 0 then break end
+			end
+			if node ~= 0 or not raw or raw == 0 then return end
+			local header = read(raw, 40)
+			if not header then return end
+			local version, shift = string.unpack("<I4I4", header)
+			local count = string.unpack("<I4", header, 21)
+			local offset = string.unpack("<I4", header, 37)
+			if version < 1 or version > 3 or shift > 12 or count < 1 or count > 512
+				or offset < 40 or offset + count * 28 > 65536 then return end
+			local rows = {}
+			for start = 0, count - 1, 32 do
+				checkpoint()
+				local bytes = read(raw + offset + start * 28, math.min(32, count - start) * 28)
+				if not bytes then return end
+				rows[#rows + 1] = bytes
+			end
+			mesh = {shift = shift, count = count, rows = table.concat(rows), orientations = {}}
+			meshes[model] = mesh
+		end
+		if mesh.orientations[turn] then return mesh end
+		local faces = {}
+		for i = 1, #mesh.rows, 28 do
+			if #faces % 32 == 0 then checkpoint() end
+			local vertices = {string.unpack("<i2i2i2i2i2i2i2i2i2", mesh.rows, i)}
+			for j = 1, 9, 3 do
+				local x, z = vertices[j], vertices[j + 2]
+				if turn == 1 then vertices[j], vertices[j + 2] = z, -x
+				elseif turn == 2 then vertices[j], vertices[j + 2] = -x, -z
+				elseif turn == 3 then vertices[j], vertices[j + 2] = -z, x end
+				if vertices[j] > 32767 or vertices[j + 2] > 32767 then return end
+			end
+			faces[#faces + 1] = string.pack("<i2i2i2i2i2i2i2i2i2", table.unpack(vertices, 1, 9))
+				.. mesh.rows:sub(i + 20, i + 21) .. mesh.rows:sub(i + 24, i + 27)
+		end
+		mesh.orientations[turn] = table.concat(faces)
+		return mesh
+	end
+	local function add(model, x, z, yaw, flag)
+		local angle = yaw % 25736
+		local quarter = math.floor(angle / 6434 + 0.5)
+		if math.abs(angle - quarter * 6434) > 2 then return end
+		local turn = quarter % 4
+		local mesh = part(model, turn)
+		if not mesh then return end
+		local faces = mesh.orientations[turn]
+		bake_bytes = bake_bytes + 16 + #faces
+		if bake_bytes > 2 * 1024 * 1024 then return end
+		parts[#parts + 1] = string.pack("<I2I2i4i4i4", mesh.shift | flag, mesh.count, x, 0, z) .. faces
+		return true
+	end
+	for z = 0, height - 1 do
+		for x = 0, width - 1 do
+			local index = x + 16 * z
+			local kind = tiles:byte(index + 1)
+			if kind > 8 then return end
+			if passable[kind] then
+				checkpoint()
+				local tile = placements + index * 0x48
+				local model, pose = word(tile), read(tile + 0x38, 16)
+				if not model or not pose then return end
+				local yaw, tx, _, tz = string.unpack("<i4i4i4i4", pose)
+				if tx ~= x * 32768 or tz ~= z * 32768 or not add(model, tx, tz, yaw, 0x8000) then return end
+			end
+		end
+	end
+	if stair_pose and #stair_pose == 16 then
+		local x, _, z, yaw = string.unpack("<i4i4i4i4", stair_pose)
+		if grotto.standing_on_floor(tiles, width, height, x / 4096, z / 4096) then
+			-- The supplemental stair uses the fifth model in the loaded list.
+			local model = models
+			for _ = 1, 4 do
+				model = word(model + 0x54)
+				if not model or model == 0 then return end
+			end
+			if not add(model, x, z, yaw, 0xc000) then return end
+		end
+	end
+	return #parts > 0 and table.concat(parts) or nil
+end
+
 return grotto
