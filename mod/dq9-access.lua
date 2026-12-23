@@ -7211,6 +7211,10 @@ function grotto_nav_tick(id)
 	end
 	if current and current.id ~= id then grotto.current, doors_cache.list = nil, nil current = nil end
 	if pending or in_battle() or not navigation_controls_ready() or fading() then return end
+	if current and current.placements and (current.placements ~= u32(MAPID + 0x420)
+		or current.models ~= u32(MAPID + 0x41c) or current.floor_data ~= u32(MAPID + 0x25b4)) then
+		grotto.current, doors_cache.list, current = nil, nil, nil
+	end
 	if current then
 		if current.co then
 			local ok, generated = plan_resume(current.co)
@@ -7223,19 +7227,21 @@ function grotto_nav_tick(id)
 	end
 	if frame < (grotto.retry or 0) and grotto.retry_id == id then return end
 	grotto.retry, grotto.retry_id = frame + 30, id
-	local catalog = prepared_grotto()
-	-- The US grotto archive loader selects theme one for the special map type.
+	-- The grotto archive loader selects theme one for the special map type.
 	local theme = u8(0x020F9828) == 2 and 1 or u8(0x020F97C1)
-	if not boss then theme = math.max(1, math.min(5, theme)) end
-	local mesh = catalog and catalog[theme]
 	if boss then
-		if mesh then
+		if theme >= 1 and theme <= 5 then
 			grotto.current = {id = id, co = coroutine.create(function()
-				return nav_from_bake(("Z0%dA9900"):format(theme), mesh.boss, 0)
+				local name = ("Z0%dA9900"):format(theme)
+				local arena = nav_build(name)
+				if arena then return arena end
+				local catalog = prepared_grotto()
+				return catalog and nav_from_bake(name, catalog[theme].boss, 0)
 			end)}
 		end
 		return
 	end
+	theme = math.max(1, math.min(5, theme))
 	local floor = MAPID + 0x25B4 -- embedded FloorMap used by the US field loader
 	local width, height, data = u32(floor + 8), u32(floor + 12), u32(floor)
 	if width < 8 or width > 16 or height < 8 or height > 16 or not inram(data, 256) then return end
@@ -7244,15 +7250,31 @@ function grotto_nav_tick(id)
 	local tiles = mem_str(data, 256)
 	if #tiles ~= 256 or not grotto.standing_on_floor(tiles, width, height, x, z) then return end
 	local stairs = grotto.stairs(tiles, width, height, u32(floor + 0x10))
-	local adjacent = mesh and u32(floor + 4)
-	if mesh and not inram(adjacent, 256) then return end
-	local neighbours = mesh and mem_str(adjacent, 256)
-	local stair_pose = mesh and mem_str(floor + 0x38, 16)
-	grotto.current = { id = id, stairs = stairs, co = coroutine.create(function()
-		if mesh then
-			local bake = grotto.floor_bake(tiles, neighbours, width, height, mesh, stair_pose)
-			return nav_from_bake(("Z0%dA0000"):format(theme), bake, 0)
+	local placements, models = u32(MAPID + 0x420), u32(MAPID + 0x41c)
+	local live = inram(placements, 256 * 0x48) and inram(models, 0x58)
+	local stair_pose = live and mem_str(floor + 0x38, 16)
+	if live and #stair_pose ~= 16 then return end
+	local name = ("Z0%dA0000"):format(theme)
+	grotto.current = {id = id, stairs = stairs, placements = live and placements or nil,
+		models = models, floor_data = data, co = coroutine.create(function()
+		if live then
+			local function read(address, size)
+				local bytes = mem_str(address, size)
+				return #bytes == size and bytes or nil
+			end
+			local bake = grotto.live_floor_bake(tiles, width, height, placements, models, stair_pose, read, nav_checkpoint)
+			if bake then return nav_from_bake(name, bake, 0) end
 		end
+		-- Older installations can still use a supplied catalogue when the
+		-- host cannot expose the loaded collision layout.
+		local catalog = prepared_grotto()
+		if catalog then
+			local adjacent = u32(floor + 4)
+			local bake = grotto.floor_bake(tiles, mem_str(adjacent, 256), width, height,
+				catalog[theme], mem_str(floor + 0x38, 16))
+			if bake then return nav_from_bake(name, bake, 0) end
+		end
+		if live then return end
 		local n = grotto.build("generated grotto " .. id, tiles, width, height, y, bucket_add)
 		if n then n.floor_snapshot = { tiles = tiles, width = width, height = height, y = y } end
 		return n

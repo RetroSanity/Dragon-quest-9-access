@@ -16,10 +16,16 @@ Use an owned US cartridge and a separate output directory outside Git. The exist
 2. Run `python -B tools/dq9-navigation/bake_base_maps.py OUTPUT/scene-components.zip OUTPUT/root-candidates.bin --provenance OUTPUT/root-provenance.json --compare mod/dq9-access-maps.bin`.
 3. Run `python -B tools/dq9-navigation/bake_room_overrides.py OUTPUT/scene-components.zip OUTPUT/legacy-room-overrides.bin`.
 4. Run `python -B tools/dq9-navigation/bake_scene_variants.py OUTPUT/scene-components.zip mod/dq9-access-maps.bin OUTPUT/legacy-room-overrides.bin OUTPUT/dq9-access-local-maps.bin`. The catalogue retains component identity so the live scene can select each active floor and door state.
-5. Put the resulting local map catalogue beside the candidate scripts in a local staging directory. Add any already qualified motion links, room routes, live door bounds, walk surfaces, grotto mesh catalogue and sailing chart for the corresponding regression cases.
+5. Put the resulting local map catalogue beside the candidate scripts in a local staging directory. Add any already qualified motion links, room routes, live door bounds, walk surfaces and sailing chart for the corresponding regression cases.
 6. If a qualified local Access build already has the verified event volumes, export them with `python -B tools/dq9-navigation/event_volumes.py LOCAL_ACCESS_LUA OUTPUT/dq9-access-event-volumes.txt`. This reads the numeric records as data. For a qualified sailing chart use `python -B tools/dq9-navigation/sailing_labels.py ROM CHART OUTPUT/dq9-access-sailing-labels.txt`.
 
 Some transitions, floor contacts, and generated-grotto and sailing cases depended on separate local native replays. Keep those verified data files and inputs in local staging. The general collision generator does not qualify those route-specific sidecars. The submission does not introduce the executable, cartridge data, generated native game source or the additional private sidecars to Git.
+
+## Grotto routing
+
+A standard installation reads the current grotto's tile models and supplemental stair collision after the game publishes the floor. The planner uses the actual placements, including their quarter turns. The five boss arenas use the installed base map catalogue. Players can start Directions and Autowalk with a normal Access installation.
+
+The existing Lua navigation timer budgets the snapshot and discards it when the room or its underlying layout changes. The pathfinder consumes copied triangle data. The optional legacy mesh file can still help hosts that lack the live layout. The dedicated live-mesh fixture checks rotation, the native stair model list and invalid data without game assets.
 
 ## Offline replay
 
