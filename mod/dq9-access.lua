@@ -7039,8 +7039,75 @@ local step_category
 local function navigation_field_ready()
 	return not pending and not in_battle() and navigation_controls_ready() and not fading()
 end
+-- Where a thing picked earlier is in a list made again (it is re-sorted by distance every time,
+-- and rebuilt after a battle): its place, or 0.
+function find_listed(list, ref)
+	local at = 0
+	if ref and ref.player_slot then
+		for i, it in ipairs(list) do
+			if same_multiplayer_player(it, ref) then at = i break end
+		end
+	elseif ref and ref.mark_record then
+		for i, it in ipairs(list) do
+			if it.mark_record == ref.mark_record then at = i break end
+		end
+	elseif ref and ref.shore then
+		for i, it in ipairs(list) do
+			if it.shore == ref.shore then at = i break end
+		end
+	elseif ref and ref.flight then
+		for i, it in ipairs(list) do
+			if it.flight == ref.flight then at = i break end
+		end
+	elseif ref and ref.celestrian_cell then
+		for i, it in ipairs(list) do
+			if it.celestrian_cell == ref.celestrian_cell then at = i break end
+		end
+	elseif ref and ref.warp_slot then
+		-- Stacked exits can share a label and horizontal position. The native
+		-- slot and original volume identify the selected departure.
+		for i, it in ipairs(list) do
+			if it.warp_slot == ref.warp_slot and it.id == ref.id and it.x == ref.x
+				and it.z == ref.z and it.y0 == ref.y0 and it.y1 == ref.y1 then
+				at = i
+				break
+			end
+		end
+	elseif ref then
+		-- The same thing again: same name, and the closest to where it was (people move a little).
+		local bestd = 2.5
+		for i, it in ipairs(list) do
+			local d = math.abs(it.x - ref.x) + math.abs(it.z - ref.z)
+			if it.label == ref.label and d < bestd then at, bestd = i, d end
+		end
+	end
+	return at
+end
+-- After a battle that stopped auto walk, the first list key goes back to where you were walking.
+HIGHLIGHT_AFTER_BATTLE = nil
+local function highlight_walk_target()
+	local h = HIGHLIGHT_AFTER_BATTLE
+	if not h then return false end
+	HIGHLIGHT_AFTER_BATTLE = nil
+	if h.code ~= here_code() then return false end
+	local all = build_nearby()
+	-- (its own category first, then any other it is in now)
+	for n = 0, #CATEGORIES do
+		local cat = n == 0 and h.category or n
+		local items = nearby_in_category(cat, all)
+		local at = find_listed(items, h.it)
+		if at > 0 then
+			category, nearby, selected, sel_item = cat, items, at, items[at]
+			if walk_resume and walk_resume.it == h.it then walk_resume.it = items[at] end
+			announce_selected(CATEGORIES[cat] .. ", where you were walking")
+			return true
+		end
+	end
+	return false
+end
 local function step_nearby(delta)
 	if not navigation_field_ready() then return end
+	if highlight_walk_target() then return end
 	local all = build_nearby()
 	nearby = nearby_in_category(category, all)
 	if #nearby == 0 then
@@ -7048,45 +7115,7 @@ local function step_nearby(delta)
 		if #nearby == 0 then return end
 	end
 	-- keep your place in the list even though it is re-sorted by distance every time
-	local at = 0
-	if sel_item and sel_item.player_slot then
-		for i, it in ipairs(nearby) do
-			if same_multiplayer_player(it, sel_item) then at = i break end
-		end
-	elseif sel_item and sel_item.mark_record then
-		for i, it in ipairs(nearby) do
-			if it.mark_record == sel_item.mark_record then at = i break end
-		end
-	elseif sel_item and sel_item.shore then
-		for i, it in ipairs(nearby) do
-			if it.shore == sel_item.shore then at = i break end
-		end
-	elseif sel_item and sel_item.flight then
-		for i, it in ipairs(nearby) do
-			if it.flight == sel_item.flight then at = i break end
-		end
-	elseif sel_item and sel_item.celestrian_cell then
-		for i, it in ipairs(nearby) do
-			if it.celestrian_cell == sel_item.celestrian_cell then at = i break end
-		end
-	elseif sel_item and sel_item.warp_slot then
-		-- Stacked exits can share a label and horizontal position. The native
-		-- slot and original volume identify the selected departure.
-		for i, it in ipairs(nearby) do
-			if it.warp_slot == sel_item.warp_slot and it.id == sel_item.id and it.x == sel_item.x
-				and it.z == sel_item.z and it.y0 == sel_item.y0 and it.y1 == sel_item.y1 then
-				at = i
-				break
-			end
-		end
-	elseif sel_item then
-		-- The same thing again: same name, and the closest to where it was (people move a little).
-		local bestd = 2.5
-		for i, it in ipairs(nearby) do
-			local d = math.abs(it.x - sel_item.x) + math.abs(it.z - sel_item.z)
-			if it.label == sel_item.label and d < bestd then at, bestd = i, d end
-		end
-	end
+	local at = find_listed(nearby, sel_item)
 	selected = at + delta
 	if selected < 1 then selected = #nearby elseif selected > #nearby then selected = 1 end
 	announce_selected()
@@ -7095,6 +7124,7 @@ end
 -- Next or previous category, skipping the ones with nothing in them right now.
 step_category = function(delta, all, quiet)
 	if not navigation_field_ready() then return end
+	if not quiet and highlight_walk_target() then return end
 	if u16(MAPID) == 10100 and #starflight_sites() == 0 then
 		say("Starflight landing data is unavailable.", true)
 		return
@@ -14091,6 +14121,7 @@ local function pause_walk_for_battle()
 	if item and not item.monster then
 		walk_resume = { it = item, code = current.code, grotto = current.grotto,
 			room = ROOM_WALK, leg = ROOM_WALK and (walk and walk.item or WALK_PREPARE.leg) }
+		HIGHLIGHT_AFTER_BATTLE = { it = item, code = current.code, category = category }
 	end
 	stop_walk()
 end
@@ -14104,7 +14135,11 @@ function walk_resume_step(host_pressed)
 		local dialogue, _, incomplete = rendered_dialogue()
 		if dialogue or incomplete then return end
 	end
-	if sel_item ~= r.it or here_code() ~= r.code or DQ9_GROTTO.current ~= r.grotto then walk_resume = nil return end
+	local same = sel_item == r.it or sel_item and find_listed({ sel_item }, r.it) == 1
+	if not same or here_code() ~= r.code or DQ9_GROTTO.current ~= r.grotto and not DQ9_GROTTO.is_generated(u16(MAPID)) then
+		walk_resume = nil
+		return
+	end
 	walk_resume = nil
 	ROOM_WALK = r.room
 	doors_cache.frame, doors_cache.town_frame = -1000, -1000
@@ -14117,6 +14152,8 @@ function toggle_autowalk(host_pressed)
 		stop_walk("Stopped.")
 	elseif walk_resume then
 		walk_resume_step(host_pressed)
+		-- (it could not carry on as it was: walk to what is picked now)
+		if not walk_resume and not walk and not WALK_PREPARE and sel_item then start_walk() end
 	else
 		start_walk()
 	end
